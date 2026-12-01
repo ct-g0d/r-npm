@@ -845,3 +845,198 @@ fn test_bundle_dependencies_object_form_capture_raw_parity() {
     );
 }
 
+#[test]
+fn test_save_hidden_streaming_byte_for_byte_parity_and_mtime() {
+    use rnpm_core::PlatformList;
+
+    // Build a lockfile exercising:
+    // - root "" entry (must be omitted)
+    // - raw_value populated with directories/deprecated/unnormalized flags
+    // - devOptional: true with dev: true & optional: true (must normalize to devOptional only)
+    // - optional platform-incompatible package NOT on disk (must be omitted)
+    // - optional platform-incompatible package PRESENT on disk (must be kept!)
+    // - optional platform-compatible package absent on disk when node_modules exists (omitted)
+    // - extra fields ("directories", "deprecated": false, "funding")
+    let raw_json = r#"{
+  "name": "hidden-parity-app",
+  "version": "2.1.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "hidden-parity-app",
+      "version": "2.1.0"
+    },
+    "node_modules/@scope/pkg-a": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/@scope/pkg-a/-/pkg-a-1.0.0.tgz",
+      "integrity": "sha512-aaa==",
+      "dev": false,
+      "directories": { "bin": "bin" },
+      "deprecated": false,
+      "funding": "https://example.com/fund"
+    },
+    "node_modules/dev-opt-pkg": {
+      "version": "1.2.3",
+      "dev": true,
+      "optional": true,
+      "devOptional": true,
+      "os": [],
+      "cpu": []
+    },
+    "node_modules/platform-skip-absent": {
+      "version": "2.3.3",
+      "optional": true,
+      "os": ["never-match-os-xyz"]
+    },
+    "node_modules/platform-skip-on-disk": {
+      "version": "2.3.4",
+      "optional": true,
+      "os": ["never-match-os-xyz"]
+    }
+  }
+}"#;
+    let mut lockfile = LockfileV3::from_json_str(raw_json).expect("parse parity lockfile");
+    lockfile.insert_package(
+        "node_modules/synthetic-extra",
+        LockfilePackage {
+            version: Some("0.5.0".to_string()),
+            dev: Some(false),
+            os: Some(PlatformList::from(Vec::new())),
+            extra: BTreeMap::from([
+                ("directories".to_string(), serde_json::json!({ "lib": "lib" })),
+                ("deprecated".to_string(), serde_json::Value::Bool(false)),
+                ("customKey".to_string(), serde_json::json!("kept")),
+            ]),
+            ..Default::default()
+        },
+    );
+
+    // Reference implementation matching pre-streaming behavior (clone + normalize_flags + retain).
+    let reference_hidden_bytes = |lf: &LockfileV3,
+                                  project_dir: &std::path::Path,
+                                  fmt: &ManifestFormat,
+                                  root_metadata: bool|
+     -> String {
+        let mut hidden = lf.clone();
+        hidden.lockfile_version = 3;
+        hidden.packages.remove("");
+        for pkg in hidden.packages.values_mut() {
+            pkg.normalize_flags();
+        }
+        let nm_is_dir = project_dir.join("node_modules").is_dir();
+        hidden.packages.retain(|pkg_key, pkg| {
+            if pkg_key.is_empty() {
+                return false;
+            }
+            let is_opt = pkg.optional.unwrap_or(false)
+                || pkg.dev_optional.unwrap_or(false)
+                || pkg.is_effective_optional();
+            if !is_opt {
+                return true;
+            }
+            let disk = project_dir.join(pkg_key);
+            if disk.exists() || std::fs::symlink_metadata(&disk).is_ok() {
+                return true;
+            }
+            if pkg.os.as_deref().is_some_and(|os| os.iter().any(|s| s == "never-match-os-xyz")) {
+                return false;
+            }
+            !nm_is_dir
+        });
+        hidden
+            .to_npm_json_string_formatted(fmt, root_metadata)
+            .unwrap()
+    };
+
+    for (fmt, pkg_json_text) in [
+        (
+            ManifestFormat {
+                indent: "\t".to_string(),
+                newline: "\n".to_string(),
+                ..Default::default()
+            },
+            "{\n\t\"name\": \"hidden-parity-app\"\n}\n",
+        ),
+        (
+            ManifestFormat {
+                indent: "    ".to_string(),
+                newline: "\r\n".to_string(),
+                ..Default::default()
+            },
+            "{\r\n    \"name\": \"hidden-parity-app\"\r\n}\r\n",
+        ),
+        (
+            ManifestFormat {
+                indent: "  ".to_string(),
+                newline: "\n".to_string(),
+                ..Default::default()
+            },
+            "{\n  \"name\": \"hidden-parity-app\"\n}\n",
+        ),
+    ] {
+        for root_metadata in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            std::fs::write(dir.join("package.json"), pkg_json_text).unwrap();
+            std::fs::create_dir_all(dir.join("node_modules/@scope/pkg-a")).unwrap();
+            std::fs::create_dir_all(dir.join("node_modules/platform-skip-on-disk")).unwrap();
+            std::fs::create_dir_all(dir.join("node_modules/dev-opt-pkg")).unwrap();
+
+            lockfile
+                .save_hidden_with_root_metadata(dir, root_metadata)
+                .unwrap();
+
+            let hidden_path = dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+            let actual = std::fs::read_to_string(&hidden_path).unwrap();
+            let expected = reference_hidden_bytes(&lockfile, dir, &fmt, root_metadata);
+            assert_eq!(
+                actual, expected,
+                "byte-for-byte parity mismatch for indent={:?}, newline={:?}, root_metadata={root_metadata}",
+                fmt.indent, fmt.newline
+            );
+
+            // Verify hidden_mtime >= nm_mtime invariant
+            let nm_mtime = std::fs::metadata(dir.join("node_modules"))
+                .unwrap()
+                .modified()
+                .unwrap();
+            let hidden_mtime = std::fs::metadata(&hidden_path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert!(
+                hidden_mtime >= nm_mtime,
+                "hidden_mtime ({hidden_mtime:?}) must be >= nm_mtime ({nm_mtime:?})"
+            );
+        }
+    }
+
+    // Fallback sniff from package-lock.json (> 4KB) when package.json is compact single-line
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"compact"}"#).unwrap();
+        // Multi-KB package-lock.json with 4-space CRLF
+        let mut big_lock = String::from("{\r\n    \"name\": \"compact\",\r\n    \"lockfileVersion\": 3,\r\n    \"packages\": {\r\n");
+        for i in 0..100 {
+            let comma = if i + 1 < 100 { "," } else { "" };
+            big_lock.push_str(&format!(
+                "        \"node_modules/p-{i:03}\": {{ \"version\": \"1.0.0\" }}{comma}\r\n"
+            ));
+        }
+        big_lock.push_str("    }\r\n}\r\n");
+        assert!(big_lock.len() > 4096);
+        std::fs::write(dir.join("package-lock.json"), &big_lock).unwrap();
+
+        let only_root = LockfileV3::new("compact", Some("1.0.0".to_string()));
+        only_root.save_hidden_with_root_metadata(dir, true).unwrap();
+        let hidden = std::fs::read_to_string(dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH)).unwrap();
+        assert_eq!(
+            hidden,
+            "{\r\n    \"name\": \"compact\",\r\n    \"version\": \"1.0.0\",\r\n    \"lockfileVersion\": 3,\r\n    \"requires\": true,\r\n    \"packages\": {}\r\n}\r\n"
+        );
+    }
+}
+

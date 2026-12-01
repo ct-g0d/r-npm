@@ -1523,31 +1523,33 @@ pub fn create_package_shims_with_force(
     manifest: &Manifest,
     force: bool,
 ) -> Result<()> {
-    let entries = manifest.bin_entries();
+    let entries = generator::deduplicate_bin_entries(manifest.bin_entries());
     if entries.is_empty() {
         return Ok(());
     }
     fs::create_dir_all(bin_dir)
         .with_context(|| format!("Failed to create bin dir {}", bin_dir.display()))?;
     let node_modules_dir = bin_dir.parent().unwrap_or(bin_dir);
-    for (bin_name, rel_script) in entries {
-        let script_full_path = pkg_dir.join(&rel_script);
-        let target_rel = match script_full_path.strip_prefix(node_modules_dir) {
-            Ok(rel) => rel.to_string_lossy().to_string(),
-            Err(_) => {
-                let pkg_name = manifest.name.as_deref().unwrap_or("unknown");
-                format!("{pkg_name}/{rel_script}")
-            }
-        };
+    let pkg_name = manifest.name.as_deref().unwrap_or("unknown");
+    generator::run_parallel_shim_ops(
+        &entries,
+        |(bin_name, rel_script)| {
+            let script_full_path = pkg_dir.join(rel_script);
+            let target_rel = match script_full_path.strip_prefix(node_modules_dir) {
+                Ok(rel) => rel.to_string_lossy().into_owned(),
+                Err(_) => format!("{pkg_name}/{rel_script}"),
+            };
 
-        create_shims_with_options(
-            bin_dir,
-            &bin_name,
-            &target_rel,
-            force,
-            Some(&script_full_path),
-            true,
-        )?;
-    }
+            create_shims_with_options(
+                bin_dir,
+                bin_name,
+                &target_rel,
+                force,
+                Some(&script_full_path),
+                true,
+            )
+        },
+        || anyhow::anyhow!("Shim generator worker thread panicked"),
+    )?;
     Ok(())
 }

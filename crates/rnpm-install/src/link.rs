@@ -819,15 +819,18 @@ pub(crate) fn link_tree_bins_with_headers(
         }
     };
 
-    if shims_to_link.len() <= 8 {
+    if shims_to_link.len() < 4 {
         for item in &shims_to_link {
             link_entry(item)?;
         }
     } else {
-        let num_threads = 16.min(shims_to_link.len().div_ceil(8));
+        let num_threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 8)
+            .min(shims_to_link.len().div_ceil(4));
         let chunk_size = shims_to_link.len().div_ceil(num_threads);
         std::thread::scope(|scope| {
-            let mut handles = Vec::new();
+            let mut handles = Vec::with_capacity(num_threads);
             for chunk in shims_to_link.chunks(chunk_size) {
                 handles.push(scope.spawn(move || {
                     for item in chunk {

@@ -235,8 +235,10 @@ fn prepare_shim_for_atomic_replace(path: &Path) {
     }
 }
 
-fn write_trio_shim_file(path: &Path, data: &[u8]) -> Result<(), ShimError> {
-    prepare_shim_for_atomic_replace(path);
+fn write_trio_shim_file(path: &Path, data: &[u8], needs_prepare: bool) -> Result<(), ShimError> {
+    if needs_prepare {
+        prepare_shim_for_atomic_replace(path);
+    }
     rnpm_core::atomic_write_file_with_options(
         path,
         data,
@@ -364,7 +366,12 @@ pub(crate) fn write_shim_trio_atomically(targets: [(&Path, &[u8]); 3]) -> Result
     ];
 
     for (idx, (path, data)) in targets.iter().enumerate() {
-        if let Err(err) = write_trio_shim_file(path, data) {
+        let needs_prepare = match &backups[idx] {
+            ShimBackup::Missing => false,
+            ShimBackup::File { permissions, .. } => permissions.readonly(),
+            ShimBackup::Symlink { .. } => cfg!(windows),
+        };
+        if let Err(err) = write_trio_shim_file(path, data, needs_prepare) {
             for prev_idx in (0..=idx).rev() {
                 restore_shim_target(targets[prev_idx].0, &backups[prev_idx]);
             }
@@ -431,14 +438,75 @@ fn create_shim_trio_with_precreated_dir(
     })
 }
 
-/// Generates executable shims for all binaries declared in a package `Manifest`.
-/// Handles both single bin string (`"bin": "./cli.js"`) and map (`"bin": { "tool": "./tool.js" }`).
-pub fn create_package_shims(
+pub(crate) const PARALLEL_SHIM_THRESHOLD: usize = 4;
+
+pub(crate) fn deduplicate_bin_entries(entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    if entries.len() <= 1 {
+        return entries;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    let mut unique = Vec::with_capacity(entries.len());
+    for (bin_name, script_rel) in entries {
+        if seen.insert(bin_name.clone()) {
+            unique.push((bin_name, script_rel));
+        }
+    }
+    unique
+}
+
+pub(crate) fn run_parallel_shim_ops<T, R, E, F, P>(
+    items: &[T],
+    op: F,
+    on_panic: P,
+) -> std::result::Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    F: Fn(&T) -> std::result::Result<R, E> + Sync,
+    P: Fn() -> E + Sync,
+{
+    if items.len() < PARALLEL_SHIM_THRESHOLD {
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            results.push(op(item)?);
+        }
+        return Ok(results);
+    }
+
+    let num_threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, 8)
+        .min(items.len().div_ceil(4));
+    let chunk_size = items.len().div_ceil(num_threads);
+
+    let op = &op;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(num_threads);
+        for chunk in items.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(chunk.len());
+                for item in chunk {
+                    out.push(op(item)?);
+                }
+                Ok::<Vec<R>, E>(out)
+            }));
+        }
+        let mut results = Vec::with_capacity(items.len());
+        for handle in handles {
+            let part = handle.join().map_err(|_| on_panic())?;
+            results.extend(part?);
+        }
+        Ok(results)
+    })
+}
+
+fn create_shims_batch(
     pkg_dir: &Path,
     bin_dir: &Path,
-    manifest: &Manifest,
+    entries: Vec<(String, String)>,
 ) -> Result<Vec<ShimTrio>, ShimError> {
-    let entries = manifest.bin_entries();
+    let entries = deduplicate_bin_entries(entries);
     if entries.is_empty() {
         return Ok(Vec::new());
     }
@@ -446,15 +514,28 @@ pub fn create_package_shims(
         path: bin_dir.to_path_buf(),
         source: e,
     })?;
-    let mut shims = Vec::with_capacity(entries.len());
 
-    for (bin_name, script_rel) in entries {
-        let target_script = pkg_dir.join(&script_rel);
-        let trio = create_shim_trio_with_precreated_dir(&target_script, bin_dir, &bin_name, true)?;
-        shims.push(trio);
-    }
+    run_parallel_shim_ops(
+        &entries,
+        |(bin_name, script_rel)| {
+            let target_script = pkg_dir.join(script_rel);
+            create_shim_trio_with_precreated_dir(&target_script, bin_dir, bin_name, true)
+        },
+        || ShimError::Io {
+            path: bin_dir.to_path_buf(),
+            source: std::io::Error::other("Shim generator worker thread panicked"),
+        },
+    )
+}
 
-    Ok(shims)
+/// Generates executable shims for all binaries declared in a package `Manifest`.
+/// Handles both single bin string (`"bin": "./cli.js"`) and map (`"bin": { "tool": "./tool.js" }`).
+pub fn create_package_shims(
+    pkg_dir: &Path,
+    bin_dir: &Path,
+    manifest: &Manifest,
+) -> Result<Vec<ShimTrio>, ShimError> {
+    create_shims_batch(pkg_dir, bin_dir, manifest.bin_entries())
 }
 
 /// Generates executable shims from a `PackageBin` enum directly.
@@ -486,19 +567,5 @@ pub fn create_shims_from_bin(
         }
     }
 
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    std::fs::create_dir_all(bin_dir).map_err(|e| ShimError::Io {
-        path: bin_dir.to_path_buf(),
-        source: e,
-    })?;
-    let mut shims = Vec::with_capacity(entries.len());
-    for (bin_name, script_rel) in entries {
-        let target_script = pkg_dir.join(&script_rel);
-        let trio = create_shim_trio_with_precreated_dir(&target_script, bin_dir, &bin_name, true)?;
-        shims.push(trio);
-    }
-
-    Ok(shims)
+    create_shims_batch(pkg_dir, bin_dir, entries)
 }

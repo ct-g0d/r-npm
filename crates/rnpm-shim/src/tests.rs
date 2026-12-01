@@ -2051,3 +2051,114 @@ fn test_create_shim_trio_rolls_back_on_partial_failure() {
         .collect();
     assert!(leftovers.is_empty(), "leftover .tmp files: {leftovers:?}");
 }
+
+#[test]
+fn test_create_package_shims_and_from_bin_parallel_dedup() {
+    let dir = tempdir().unwrap();
+    let pkg_dir = dir.path().join("node_modules").join("multi-bin");
+    let bin_dir = dir.path().join("node_modules").join(".bin");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+
+    let mut bin_map = std::collections::BTreeMap::new();
+    for i in 0..16 {
+        let script_rel = format!("bin/tool-{i:02}.js");
+        fs::write(
+            pkg_dir.join(&script_rel),
+            format!("#!/usr/bin/env node\nconsole.log({i});\n"),
+        )
+        .unwrap();
+        bin_map.insert(format!("tool-{i:02}"), script_rel);
+    }
+
+    let manifest = Manifest {
+        name: Some("multi-bin".to_string()),
+        version: Some("1.0.0".to_string()),
+        bin: Some(rnpm_core::manifest::PackageBin::Map(bin_map.clone())),
+        ..Default::default()
+    };
+
+    let trios = generator::create_package_shims(&pkg_dir, &bin_dir, &manifest).unwrap();
+    assert_eq!(trios.len(), 16);
+    for i in 0..16 {
+        let name = format!("tool-{i:02}");
+        assert!(bin_dir.join(&name).is_file());
+        assert!(bin_dir.join(format!("{name}.cmd")).is_file());
+        assert!(bin_dir.join(format!("{name}.ps1")).is_file());
+    }
+
+    // Also test create_shims_from_bin and create_package_shims_with_force into a second bin_dir
+    let bin_dir_2 = dir.path().join("bin2");
+    let trios_2 = generator::create_shims_from_bin(
+        &pkg_dir,
+        &bin_dir_2,
+        Some("multi-bin"),
+        &rnpm_core::manifest::PackageBin::Map(bin_map),
+    )
+    .unwrap();
+    assert_eq!(trios_2.len(), 16);
+
+    let bin_dir_3 = dir.path().join("node_modules").join(".bin3");
+    create_package_shims_with_force(&pkg_dir, &bin_dir_3, &manifest, true).unwrap();
+    for i in 0..16 {
+        let name = format!("tool-{i:02}");
+        assert!(
+            bin_dir_3.join(&name).exists() || fs::symlink_metadata(bin_dir_3.join(&name)).is_ok()
+        );
+        #[cfg(not(unix))]
+        {
+            assert!(bin_dir_3.join(format!("{name}.cmd")).is_file());
+            assert!(bin_dir_3.join(format!("{name}.ps1")).is_file());
+        }
+    }
+}
+
+#[test]
+fn bench_rnpm_shim_50_bins_seq_vs_parallel() {
+    let bin_count = if cfg!(debug_assertions) { 8 } else { 50 };
+    let rounds = if cfg!(debug_assertions) { 2 } else { 7 };
+
+    let dir = tempdir().unwrap();
+    let pkg_dir = dir.path().join("node_modules").join("bench-pkg");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+
+    let mut bin_map = std::collections::BTreeMap::new();
+    for i in 0..bin_count {
+        let script_rel = format!("bin/tool-{i:02}.js");
+        fs::write(
+            pkg_dir.join(&script_rel),
+            format!("#!/usr/bin/env node\nconsole.log({i});\n"),
+        )
+        .unwrap();
+        bin_map.insert(format!("tool-{i:02}"), script_rel);
+    }
+    let manifest = Manifest {
+        name: Some("bench-pkg".to_string()),
+        version: Some("1.0.0".to_string()),
+        bin: Some(rnpm_core::manifest::PackageBin::Map(bin_map.clone())),
+        ..Default::default()
+    };
+
+    let mut seq_samples = Vec::with_capacity(rounds);
+    let mut par_samples = Vec::with_capacity(rounds);
+    for r in 0..rounds {
+        let seq_bin = dir.path().join(format!("seq-bin-{r}"));
+        let t0 = std::time::Instant::now();
+        fs::create_dir_all(&seq_bin).unwrap();
+        for (bin_name, rel) in &bin_map {
+            generator::create_shim_trio(&pkg_dir.join(rel), &seq_bin, bin_name).unwrap();
+        }
+        seq_samples.push(t0.elapsed());
+
+        let par_bin = dir.path().join(format!("par-bin-{r}"));
+        let t1 = std::time::Instant::now();
+        generator::create_package_shims(&pkg_dir, &par_bin, &manifest).unwrap();
+        par_samples.push(t1.elapsed());
+    }
+    seq_samples.sort();
+    par_samples.sort();
+    println!(
+        "create_package_shims (bins={bin_count}, median): seq={:.3} ms, par={:.3} ms",
+        seq_samples[seq_samples.len() / 2].as_secs_f64() * 1000.0,
+        par_samples[par_samples.len() / 2].as_secs_f64() * 1000.0,
+    );
+}

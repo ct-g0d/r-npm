@@ -7723,3 +7723,383 @@ async fn test_ci_unstaged_packed_dir_cleaned_up_when_later_package_fails() {
     );
     assert!(!project_dir.join("node_modules").exists());
 }
+
+
+#[tokio::test]
+async fn bench_stage11_step5_drift_and_link_tree_bins() {
+    use std::time::{Duration, Instant};
+
+    fn median_dur(mut v: Vec<Duration>) -> Duration {
+        v.sort();
+        v[v.len() / 2]
+    }
+
+    let pkg_count = if cfg!(debug_assertions) { 60 } else { 500 };
+    let bin_count = if cfg!(debug_assertions) { 10 } else { 50 };
+    let rounds = if cfg!(debug_assertions) { 3 } else { 11 };
+
+    // 1. Synthetic 500-package nested lockfile with multi-level scopes (~4 deps per pkg = ~2000 edges)
+    let tmp_ci = tempdir().unwrap();
+    let ci_dir = tmp_ci.path();
+    let mut lockfile = rnpm_lockfile::LockfileV3::new("step5-bench", Some("1.0.0".to_string()));
+    let mut root_deps = BTreeMap::new();
+    for i in 0..40.min(pkg_count) {
+        root_deps.insert(format!("pkg-{i:04}"), "^1.0.0".to_string());
+    }
+    if let Some(root) = lockfile.root_package_mut() {
+        root.dependencies = Some(root_deps.clone());
+    }
+    for i in 0..pkg_count {
+        let name = format!("pkg-{i:04}");
+        // Create 1..3 levels of nested node_modules scopes to exercise ancestor walking
+        let loc = if i >= 40 && i % 4 == 0 {
+            let p1 = i - 1;
+            let p2 = i - 2;
+            format!("node_modules/pkg-{p2:04}/node_modules/pkg-{p1:04}/node_modules/{name}")
+        } else if i >= 40 && i % 2 == 0 {
+            let p1 = i - 1;
+            format!("node_modules/pkg-{p1:04}/node_modules/{name}")
+        } else {
+            format!("node_modules/{name}")
+        };
+        let mut deps = BTreeMap::new();
+        for offset in [1usize, 2, 3, 5] {
+            if i + offset < pkg_count && (i + offset) < 40 {
+                deps.insert(format!("pkg-{:04}", i + offset), "^1.0.0".to_string());
+            } else if i >= 40 {
+                deps.insert(format!("pkg-{:04}", (i + offset) % 40), "^1.0.0".to_string());
+            }
+        }
+        lockfile.packages.insert(
+            loc,
+            rnpm_lockfile::LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                resolved: Some(format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz")),
+                integrity: Some("sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".to_string()),
+                dependencies: (!deps.is_empty()).then_some(deps),
+                ..Default::default()
+            },
+        );
+    }
+    let manifest = rnpm_core::Manifest {
+        name: Some("step5-bench".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: root_deps,
+        ..Default::default()
+    };
+    fs::write(
+        ci_dir.join("package.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    lockfile.save_to_file(&ci_dir.join("package-lock.json")).unwrap();
+
+    // Warmup
+    {
+        let mut installer = Installer::new(InstallOptions {
+            project_dir: ci_dir.to_path_buf(),
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+        installer.run_ci().await.unwrap();
+    }
+
+    let mut ci_samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        let mut installer = Installer::new(InstallOptions {
+            project_dir: ci_dir.to_path_buf(),
+            dry_run: true,
+            ..Default::default()
+        })
+        .unwrap();
+        installer.run_ci().await.unwrap();
+        ci_samples.push(t0.elapsed());
+    }
+    println!(
+        "step5_run_ci_dry_run (pkgs={pkg_count}, median): {:>8.3} ms",
+        median_dur(ci_samples).as_secs_f64() * 1000.0
+    );
+
+    // 2. 50-bin link_tree_bins benchmark
+    let tmp_bins = tempdir().unwrap();
+    let root_bins = tmp_bins.path();
+    let nm = root_bins.join("node_modules");
+    let bin_dir = nm.join(".bin");
+    let mut locs = Vec::with_capacity(bin_count);
+    let mut known_bins = std::collections::HashMap::with_capacity(bin_count);
+    for i in 0..bin_count {
+        let pkg_name = format!("bin-pkg-{i:03}");
+        let loc = format!("node_modules/{pkg_name}");
+        let pkg_dir = nm.join(&pkg_name);
+        fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            format!(r#"{{"name":"{pkg_name}","version":"1.0.0","bin":{{"tool-{i:03}":"bin/cli.js"}}}}"#),
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("bin/cli.js"),
+            "#!/usr/bin/env node\nconsole.log('ok');\n",
+        )
+        .unwrap();
+        known_bins.insert(
+            loc.clone(),
+            vec![(format!("tool-{i:03}"), "bin/cli.js".to_string())],
+        );
+        locs.push(loc);
+    }
+
+    let mut bin_samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        if bin_dir.exists() {
+            let _ = fs::remove_dir_all(&bin_dir);
+        }
+        let t0 = Instant::now();
+        crate::link_tree_bins(
+            locs.clone(),
+            Some(&known_bins),
+            root_bins,
+            &bin_dir,
+            &nm,
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+        bin_samples.push(t0.elapsed());
+    }
+    println!(
+        "link_tree_bins (bins={bin_count}, median): {:>8.3} ms",
+        median_dur(bin_samples).as_secs_f64() * 1000.0
+    );
+}
+
+#[tokio::test]
+async fn test_stage11_step5_zero_alloc_drift_parity_nested_scoped_workspace_aliased() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Workspace member packages/ws-a depends on scoped @org/tool and aliased alias-pkg -> real-pkg
+    let ws_a_dir = root.join("packages").join("ws-a");
+    fs::create_dir_all(&ws_a_dir).unwrap();
+    fs::write(
+        ws_a_dir.join("package.json"),
+        serde_json::json!({
+            "name": "ws-a",
+            "version": "1.0.0",
+            "dependencies": {
+                "@org/tool": "^1.0.0",
+                "alias-pkg": "npm:real-pkg@^2.0.0"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("package.json"),
+        serde_json::json!({
+            "name": "stage11-drift-app",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"],
+            "dependencies": {
+                "@org/tool": "^1.0.0",
+                "nested-host": "^1.0.0"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut lf = rnpm_lockfile::LockfileV3::new("stage11-drift-app", Some("1.0.0".to_string()));
+    if let Some(root_pkg) = lf.root_package_mut() {
+        root_pkg.workspaces = Some(vec!["packages/*".to_string()]);
+        root_pkg.dependencies = Some(BTreeMap::from([
+            ("@org/tool".to_string(), "^1.0.0".to_string()),
+            ("nested-host".to_string(), "^1.0.0".to_string()),
+        ]));
+    }
+    lf.insert_package(
+        "packages/ws-a",
+        rnpm_lockfile::LockfilePackage {
+            name: Some("ws-a".to_string()),
+            version: Some("1.0.0".to_string()),
+            dependencies: Some(BTreeMap::from([
+                ("@org/tool".to_string(), "^1.0.0".to_string()),
+                ("alias-pkg".to_string(), "npm:real-pkg@^2.0.0".to_string()),
+            ])),
+            ..Default::default()
+        },
+    );
+    lf.insert_package(
+        "node_modules/ws-a",
+        rnpm_lockfile::LockfilePackage {
+            link: Some(true),
+            resolved: Some("packages/ws-a".to_string()),
+            ..Default::default()
+        },
+    );
+    lf.insert_package(
+        "node_modules/@org/tool",
+        rnpm_lockfile::LockfilePackage {
+            version: Some("1.4.0".to_string()),
+            resolved: Some("https://registry.npmjs.org/@org/tool/-/tool-1.4.0.tgz".to_string()),
+            integrity: Some("sha512-tool==".to_string()),
+            ..Default::default()
+        },
+    );
+    lf.insert_package(
+        "packages/ws-a/node_modules/alias-pkg",
+        rnpm_lockfile::LockfilePackage {
+            name: Some("real-pkg".to_string()),
+            version: Some("2.1.0".to_string()),
+            resolved: Some("https://registry.npmjs.org/real-pkg/-/real-pkg-2.1.0.tgz".to_string()),
+            integrity: Some("sha512-real==".to_string()),
+            ..Default::default()
+        },
+    );
+    lf.insert_package(
+        "node_modules/nested-host",
+        rnpm_lockfile::LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            resolved: Some("https://registry.npmjs.org/nested-host/-/nested-host-1.0.0.tgz".to_string()),
+            integrity: Some("sha512-host==".to_string()),
+            dependencies: Some(BTreeMap::from([("@org/tool".to_string(), "^2.0.0".to_string())])),
+            ..Default::default()
+        },
+    );
+    // Nested @org/tool@^2.0.0 under nested-host shadows root @org/tool@1.4.0
+    lf.insert_package(
+        "node_modules/nested-host/node_modules/@org/tool",
+        rnpm_lockfile::LockfilePackage {
+            version: Some("2.3.0".to_string()),
+            resolved: Some("https://registry.npmjs.org/@org/tool/-/tool-2.3.0.tgz".to_string()),
+            integrity: Some("sha512-tool2==".to_string()),
+            ..Default::default()
+        },
+    );
+    lf.save_to_file(&root.join("package-lock.json")).unwrap();
+
+    // Passing case
+    let mut ok_installer = Installer::new(InstallOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: true,
+        ..Default::default()
+    })
+    .unwrap();
+    ok_installer.run_ci().await.expect("consistent nested/scoped/workspace/aliased lockfile must pass Step 5");
+
+    // Failing case: nested-host's nested @org/tool fails range ^2.0.0 (downgrade to 1.9.0)
+    lf.packages
+        .get_mut("node_modules/nested-host/node_modules/@org/tool")
+        .unwrap()
+        .version = Some("1.9.0".to_string());
+    lf.save_to_file(&root.join("package-lock.json")).unwrap();
+
+    let mut bad_installer = Installer::new(InstallOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = bad_installer
+        .run_ci()
+        .await
+        .expect_err("unsatisfied nested scoped dep must fail Step 5");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Missing: @org/tool@^2.0.0"),
+        "expected Missing: @org/tool@^2.0.0, got: {err_msg}"
+    );
+}
+
+#[test]
+fn test_stage11_parallel_link_tree_bins_conflict_precedence_and_trio_parity() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let nm = root.join("node_modules");
+    let bin_dir = nm.join(".bin");
+
+    let mut locs = Vec::new();
+    let mut known_bins = std::collections::HashMap::new();
+
+    // 16 top-level packages with bins + 1 deeper nested package trying to claim "shared-cli"
+    for i in 0..16 {
+        let name = format!("pkg-{i:02}");
+        let loc = format!("node_modules/{name}");
+        let pkg_dir = nm.join(&name);
+        fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+        fs::write(
+            pkg_dir.join("bin/cli.js"),
+            format!("#!/usr/bin/env node\nconsole.log('{name}');\n"),
+        )
+        .unwrap();
+        let mut bins = vec![(format!("bin-{i:02}"), "bin/cli.js".to_string())];
+        if i == 0 {
+            bins.push(("shared-cli".to_string(), "bin/cli.js".to_string()));
+        }
+        known_bins.insert(loc.clone(), bins);
+        locs.push(loc);
+    }
+    // Deeper nested package also declares "shared-cli" -> shallower pkg-00 MUST win!
+    let nested_loc = "node_modules/pkg-01/node_modules/nested-loser".to_string();
+    let nested_dir = nm.join("pkg-01/node_modules/nested-loser");
+    fs::create_dir_all(nested_dir.join("bin")).unwrap();
+    fs::write(
+        nested_dir.join("bin/loser.js"),
+        "#!/usr/bin/env node\nconsole.log('loser');\n",
+    )
+    .unwrap();
+    known_bins.insert(
+        nested_loc.clone(),
+        vec![("shared-cli".to_string(), "bin/loser.js".to_string())],
+    );
+    // Deliberately pass nested_loc BEFORE pkg-00 to verify deterministic sorting/precedence!
+    let mut reversed_locs = vec![nested_loc];
+    reversed_locs.extend(locs.into_iter().rev());
+
+    crate::link_tree_bins(
+        reversed_locs,
+        Some(&known_bins),
+        root,
+        &bin_dir,
+        &nm,
+        true,
+        None,
+        false,
+    )
+    .unwrap();
+
+    for i in 0..16 {
+        let name = format!("bin-{i:02}");
+        assert!(
+            bin_dir.join(&name).exists() || fs::symlink_metadata(bin_dir.join(&name)).is_ok(),
+            "missing shim {name}"
+        );
+        #[cfg(not(unix))]
+        {
+            assert!(bin_dir.join(format!("{name}.cmd")).is_file());
+            assert!(bin_dir.join(format!("{name}.ps1")).is_file());
+        }
+    }
+
+    // Verify pkg-00 won "shared-cli" (NOT nested-loser)
+    #[cfg(unix)]
+    {
+        let target = fs::read_link(bin_dir.join("shared-cli")).unwrap();
+        assert!(
+            target.to_string_lossy().contains("pkg-00/bin/cli.js"),
+            "shallower pkg-00 must win shared-cli, got {target:?}"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let sh = fs::read_to_string(bin_dir.join("shared-cli")).unwrap();
+        let cmd = fs::read_to_string(bin_dir.join("shared-cli.cmd")).unwrap();
+        let ps1 = fs::read_to_string(bin_dir.join("shared-cli.ps1")).unwrap();
+        assert!(sh.contains("pkg-00/bin/cli.js"), "sh mismatch: {sh}");
+        assert!(cmd.contains("pkg-00\\bin\\cli.js"), "cmd mismatch: {cmd}");
+        assert!(ps1.contains("pkg-00/bin/cli.js"), "ps1 mismatch: {ps1}");
+    }
+}
