@@ -446,8 +446,9 @@ impl Config {
                 env::var(var_name).ok().map(std::borrow::Cow::Owned)
             }
         };
+        let allow_single_case_ci = cfg!(windows) && options.env_vars.is_none();
         let env_lookup_ci = |lower_name: &str, upper_name: &str| -> Option<std::borrow::Cow<'_, str>> {
-            if cfg!(windows) && options.env_vars.is_none() {
+            if allow_single_case_ci {
                 env_lookup(lower_name)
             } else {
                 env_lookup(lower_name).or_else(|| env_lookup(upper_name))
@@ -533,9 +534,10 @@ impl Config {
                     }
                 }
             } else {
-                let primary_global = find_global_prefix_with_env_cow(env_lookup)
-                    .join("etc")
-                    .join("npmrc");
+                let primary_global =
+                    find_global_prefix_with_env_cow(env_lookup, allow_single_case_ci)
+                        .join("etc")
+                        .join("npmrc");
                 if let Some(global_config) =
                     Npmrc::from_file_if_exists_with_env_cow(&primary_global, env_lookup)?
                 {
@@ -597,7 +599,7 @@ impl Config {
                         .map(|s| PathBuf::from(s.as_ref()))
                 })
                 .or_else(|| base_npmrc.settings.get("userconfig").map(PathBuf::from))
-                .or_else(|| find_user_npmrc_with_env_cow(env_lookup))
+                .or_else(|| find_user_npmrc_with_env_cow(env_lookup, allow_single_case_ci))
         };
 
         if let Some(path) = user_config_path {
@@ -1307,21 +1309,27 @@ where
 }
 
 pub fn find_user_npmrc() -> Option<PathBuf> {
-    find_user_npmrc_with_env(|var_name| env::var(var_name).ok())
+    find_user_npmrc_with_env_cow(
+        |var_name| env::var(var_name).ok().map(std::borrow::Cow::Owned),
+        cfg!(windows),
+    )
 }
 
 pub fn find_user_npmrc_with_env<LookupFn>(lookup: LookupFn) -> Option<PathBuf>
 where
     LookupFn: Fn(&str) -> Option<String>,
 {
-    find_user_npmrc_with_env_cow(|var| lookup(var).map(std::borrow::Cow::Owned))
+    find_user_npmrc_with_env_cow(|var| lookup(var).map(std::borrow::Cow::Owned), false)
 }
 
-fn find_user_npmrc_with_env_cow<'e, LookupFn>(lookup: LookupFn) -> Option<PathBuf>
+fn find_user_npmrc_with_env_cow<'e, LookupFn>(
+    lookup: LookupFn,
+    allow_single_case_ci: bool,
+) -> Option<PathBuf>
 where
     LookupFn: Fn(&str) -> Option<std::borrow::Cow<'e, str>>,
 {
-    let userconfig = if cfg!(windows) {
+    let userconfig = if allow_single_case_ci {
         lookup("npm_config_userconfig").or_else(|| lookup("USERCONFIG"))
     } else {
         lookup("npm_config_userconfig")
@@ -1399,7 +1407,10 @@ impl ConfigDetailed {
 
 /// Resolves the global installation prefix path according to environment and platform defaults.
 pub fn find_global_prefix() -> PathBuf {
-    find_global_prefix_with_env(|var_name| env::var(var_name).ok())
+    find_global_prefix_with_env_cow(
+        |var_name| env::var(var_name).ok().map(std::borrow::Cow::Owned),
+        cfg!(windows),
+    )
 }
 
 /// Resolves the global installation prefix path with a custom environment lookup function.
@@ -1407,14 +1418,17 @@ pub fn find_global_prefix_with_env<LookupFn>(lookup: LookupFn) -> PathBuf
 where
     LookupFn: Fn(&str) -> Option<String>,
 {
-    find_global_prefix_with_env_cow(|var| lookup(var).map(std::borrow::Cow::Owned))
+    find_global_prefix_with_env_cow(|var| lookup(var).map(std::borrow::Cow::Owned), false)
 }
 
-fn find_global_prefix_with_env_cow<'e, LookupFn>(lookup: LookupFn) -> PathBuf
+fn find_global_prefix_with_env_cow<'e, LookupFn>(
+    lookup: LookupFn,
+    allow_single_case_ci: bool,
+) -> PathBuf
 where
     LookupFn: Fn(&str) -> Option<std::borrow::Cow<'e, str>>,
 {
-    let prefix = if cfg!(windows) {
+    let prefix = if allow_single_case_ci {
         lookup("NPM_CONFIG_PREFIX").or_else(|| lookup("PREFIX"))
     } else {
         lookup("NPM_CONFIG_PREFIX")
