@@ -317,19 +317,39 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 fn shim_belongs_to_target(bin_dir: &Path, bin_name: &str, expected_rel: &str) -> bool {
-    let expected_posix = expected_rel.replace('\\', "/");
-    let expected_win = expected_posix.replace('/', "\\");
+    let expected_nm_posix = expected_rel
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+    let expected_from_bin_posix = if expected_nm_posix.starts_with("../") {
+        expected_nm_posix.clone()
+    } else {
+        format!("../{expected_nm_posix}")
+    };
+    let expected_from_bin_win = expected_from_bin_posix.replace('/', "\\");
     let check_file = |path: &Path| -> Option<bool> {
         let meta = std::fs::symlink_metadata(path).ok()?;
         if meta.file_type().is_symlink() {
             let link_target = std::fs::read_link(path).ok()?;
-            let link_str = link_target.to_string_lossy().replace('\\', "/");
-            let norm_link = link_str.trim_start_matches("./");
-            let norm_exp = expected_posix.trim_start_matches("./");
-            return Some(norm_link == norm_exp || norm_link.ends_with(&format!("/{norm_exp}")));
+            let norm_link = path_clean::clean(&link_target)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let norm_expected = path_clean::clean(Path::new(&expected_from_bin_posix))
+                .to_string_lossy()
+                .replace('\\', "/");
+            return Some(norm_link == norm_expected);
         }
         let content = std::fs::read_to_string(path).ok()?;
-        Some(content.contains(&expected_posix) || content.contains(&expected_win))
+        // Match complete delimited relative target paths from `.bin` so e.g. `../foo/cli.js`
+        // never false-matches a scoped sibling `../@scope/foo/cli.js`.
+        let exact_tokens = [
+            format!("$basedir/{expected_from_bin_posix}\""),
+            format!("$basedir\\{expected_from_bin_win}\""),
+            format!("%dp0%\\{expected_from_bin_win}\""),
+            format!("\"{expected_from_bin_posix}\""),
+            format!("\"{expected_from_bin_win}\""),
+        ];
+        Some(exact_tokens.iter().any(|tok| content.contains(tok)))
     };
 
     if let Some(matched) = check_file(&bin_dir.join(bin_name)) {

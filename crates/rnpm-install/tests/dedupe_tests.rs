@@ -1683,9 +1683,10 @@ fn test_dedupe_bin_shim_preserves_sibling_owner_and_existing_root_shim() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
 
-    // Case 1: Deleting nested duplicate `dup` must NOT remove shared shim owned by surviving sibling `owner`.
+    // Case 1: Deleting nested duplicate `dup` must NOT remove shared shim owned by surviving sibling `@scope/dup`
+    // (same basename and same script path `cli.js`).
     let p = root.join("node_modules/p");
-    let p_owner = p.join("node_modules/owner");
+    let p_owner = p.join("node_modules/@scope/dup");
     let p_dup = p.join("node_modules/dup");
     let root_dup = root.join("node_modules/dup");
     let p_bin = p.join("node_modules/.bin");
@@ -1699,38 +1700,44 @@ fn test_dedupe_bin_shim_preserves_sibling_owner_and_existing_root_shim() {
     .unwrap();
     fs::write(
         p.join("package.json"),
-        r#"{"name":"p","version":"1.0.0","dependencies":{"owner":"^1.0.0","dup":"^1.0.0"}}"#,
+        r#"{"name":"p","version":"1.0.0","dependencies":{"@scope/dup":"^1.0.0","dup":"^1.0.0"}}"#,
     )
     .unwrap();
     fs::write(
         p_owner.join("package.json"),
-        r#"{"name":"owner","version":"1.0.0","bin":{"shared-cli":"./cli.js"}}"#,
+        r#"{"name":"@scope/dup","version":"1.0.0","bin":{"shared-cli":"./cli.js"}}"#,
     )
     .unwrap();
-    fs::write(p_owner.join("cli.js"), "#!/usr/bin/env node\nconsole.log('owner');\n").unwrap();
+    fs::write(p_owner.join("cli.js"), "#!/usr/bin/env node\nconsole.log('scoped-owner');\n").unwrap();
     fs::write(
         p_dup.join("package.json"),
-        r#"{"name":"dup","version":"1.0.0","bin":{"shared-cli":"./dup.js"}}"#,
+        r#"{"name":"dup","version":"1.0.0","bin":{"shared-cli":"./cli.js"}}"#,
     )
     .unwrap();
-    fs::write(p_dup.join("dup.js"), "#!/usr/bin/env node\nconsole.log('dup');\n").unwrap();
+    fs::write(p_dup.join("cli.js"), "#!/usr/bin/env node\nconsole.log('dup');\n").unwrap();
     fs::write(
         root_dup.join("package.json"),
-        r#"{"name":"dup","version":"1.0.0","bin":{"shared-cli":"./dup.js"}}"#,
+        r#"{"name":"dup","version":"1.0.0","bin":{"shared-cli":"./cli.js"}}"#,
     )
     .unwrap();
-    fs::write(root_dup.join("dup.js"), "#!/usr/bin/env node\nconsole.log('root-dup');\n").unwrap();
+    fs::write(root_dup.join("cli.js"), "#!/usr/bin/env node\nconsole.log('root-dup');\n").unwrap();
 
-    // Install `shared-cli` shim pointing to `owner` (not `dup`)
-    rnpm_shim::create_shims_with_force(&p_bin, "shared-cli", "../owner/cli.js", true).unwrap();
+    // Install `shared-cli` shim pointing to `@scope/dup/cli.js` (not unscoped `dup/cli.js`)
+    rnpm_shim::create_shims_with_force(&p_bin, "shared-cli", "@scope/dup/cli.js", true).unwrap();
 
     // Case 2: Hoisting `hoistme` must NOT overwrite an already-existing root shim `root-cli`
     let h1 = root.join("node_modules/h1/node_modules/hoistme");
     let h2 = root.join("node_modules/h2/node_modules/hoistme");
+    let existing_owner = root.join("node_modules/existing-owner");
     let root_bin = root.join("node_modules/.bin");
-    for d in [&h1, &h2, &root_bin] {
+    for d in [&h1, &h2, &existing_owner, &root_bin] {
         fs::create_dir_all(d).unwrap();
     }
+    fs::write(
+        existing_owner.join("bin.js"),
+        "#!/usr/bin/env node\nconsole.log('existing');\n",
+    )
+    .unwrap();
     fs::write(
         root.join("node_modules/h1/package.json"),
         r#"{"name":"h1","version":"1.0.0","dependencies":{"hoistme":"^1.0.0"}}"#,
@@ -1749,7 +1756,7 @@ fn test_dedupe_bin_shim_preserves_sibling_owner_and_existing_root_shim() {
         .unwrap();
         fs::write(h.join("h.js"), "#!/usr/bin/env node\nconsole.log('hoistme');\n").unwrap();
     }
-    rnpm_shim::create_shims_with_force(&root_bin, "root-cli", "../existing-owner/bin.js", true)
+    rnpm_shim::create_shims_with_force(&root_bin, "root-cli", "existing-owner/bin.js", true)
         .unwrap();
     let orig_root_shim = fs::read_to_string(root_bin.join("root-cli")).unwrap();
 
