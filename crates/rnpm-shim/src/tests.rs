@@ -468,7 +468,7 @@ fn test_shim_exit_code_fidelity() {
         assert!(sh_shim.is_symlink());
         let mut cmd = std::process::Command::new(&sh_shim);
         cmd.current_dir(&bin_dir);
-        if let Ok(status) = cmd.status() {
+        if let Ok(status) = status_retry_etxtbsy(&mut cmd) {
             assert_eq!(
                 status.code(),
                 Some(42),
@@ -594,12 +594,11 @@ fn test_cmd_ps1_bash_shim_live_execution_all_shells() {
         let mut cmd = std::process::Command::new(sh);
         cmd.current_dir(&bin_dir);
         cmd.stdin(std::process::Stdio::null());
-        let status = cmd
-            .arg("./multi-tool")
+        cmd.arg("./multi-tool")
             .arg("bash_arg1")
             .arg("bash arg with spaces")
-            .arg("it's a test")
-            .status();
+            .arg("it's a test");
+        let status = status_retry_etxtbsy(&mut cmd);
 
         if let Ok(st) = status {
             if st.success() && output_file.exists() {
@@ -611,6 +610,33 @@ fn test_cmd_ps1_bash_shim_live_execution_all_shells() {
                 fs::remove_file(&output_file).unwrap();
             }
         }
+    }
+}
+
+/// Retries `Command::status()` on Unix `ETXTBSY` (`ExecutableFileBusy` / errno 26)
+/// caused when another parallel test thread forks while a newly created script fd
+/// was briefly open.
+fn status_retry_etxtbsy(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        let mut attempts = 0usize;
+        loop {
+            match cmd.status() {
+                Err(e)
+                    if attempts < 20
+                        && (e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            || e.raw_os_error() == Some(26)) =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.status()
     }
 }
 
@@ -703,10 +729,10 @@ fn test_shim_exit_code_fidelity_all_codes() {
         {
             let link = bin_dir.join(&bin_name);
             assert!(link.is_symlink(), "POSIX bin link must be a symlink");
-            let status = std::process::Command::new(&link)
-                .current_dir(&bin_dir)
-                .stdin(std::process::Stdio::null())
-                .status()
+            let mut cmd = std::process::Command::new(&link);
+            cmd.current_dir(&bin_dir)
+                .stdin(std::process::Stdio::null());
+            let status = status_retry_etxtbsy(&mut cmd)
                 .expect("Failed to execute POSIX bin symlink");
             assert_eq!(
                 status.code(),

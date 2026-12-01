@@ -120,6 +120,16 @@ impl Npmrc {
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::parse_with_env_cow(content, |var| env_lookup(var).map(std::borrow::Cow::Owned))
+    }
+
+    pub(crate) fn parse_with_env_cow<'e, F>(
+        content: &str,
+        env_lookup: F,
+    ) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<std::borrow::Cow<'e, str>>,
+    {
         let mut npmrc = Self::new();
 
         for line in content.lines() {
@@ -179,15 +189,30 @@ impl Npmrc {
     }
 
     pub(crate) fn from_file_if_exists(path: &Path) -> Result<Option<Self>, ConfigError> {
-        Self::from_file_if_exists_with_env(path, |var| env::var(var).ok())
+        Self::from_file_if_exists_with_env_cow(path, |var| {
+            env::var(var).ok().map(std::borrow::Cow::Owned)
+        })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn from_file_if_exists_with_env<F>(
         path: &Path,
         env_lookup: F,
     ) -> Result<Option<Self>, ConfigError>
     where
         F: Fn(&str) -> Option<String>,
+    {
+        Self::from_file_if_exists_with_env_cow(path, |var| {
+            env_lookup(var).map(std::borrow::Cow::Owned)
+        })
+    }
+
+    pub(crate) fn from_file_if_exists_with_env_cow<'e, F>(
+        path: &Path,
+        env_lookup: F,
+    ) -> Result<Option<Self>, ConfigError>
+    where
+        F: Fn(&str) -> Option<std::borrow::Cow<'e, str>>,
     {
         let content = match fs::read_to_string(path) {
             Ok(c) => c,
@@ -200,7 +225,7 @@ impl Npmrc {
             }
         };
 
-        Self::parse_with_env(&content, env_lookup).map(Some)
+        Self::parse_with_env_cow(&content, env_lookup).map(Some)
     }
 
     /// Set a key-value setting and update parsed registry/auth structures.
@@ -982,12 +1007,12 @@ pub fn interpolate_env<F>(input: &str, lookup: &F) -> String
 where
     F: Fn(&str) -> Option<String>,
 {
-    interpolate_env_cow(input, lookup).into_owned()
+    interpolate_env_cow(input, &|var| lookup(var).map(std::borrow::Cow::Owned)).into_owned()
 }
 
-fn interpolate_env_cow<'a, F>(input: &'a str, lookup: &F) -> std::borrow::Cow<'a, str>
+fn interpolate_env_cow<'a, 'e, F>(input: &'a str, lookup: &F) -> std::borrow::Cow<'a, str>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<std::borrow::Cow<'e, str>>,
 {
     if !input.as_bytes().contains(&b'$') {
         return std::borrow::Cow::Borrowed(input);
@@ -1098,19 +1123,19 @@ where
                                 Some(v) => {
                                     if use_default_if_empty && v.is_empty() {
                                         default_val
-                                            .map(|d| interpolate_env(d, lookup))
-                                            .unwrap_or(v)
+                                            .map(|d| interpolate_env_cow(d, lookup).into_owned())
+                                            .unwrap_or_else(|| v.into_owned())
                                     } else {
-                                        v
+                                        v.into_owned()
                                     }
                                 }
                                 None => default_val
-                                    .map(|d| interpolate_env(d, lookup))
+                                    .map(|d| interpolate_env_cow(d, lookup).into_owned())
                                     .unwrap_or_default(),
                             };
                             result.push_str(&val);
                         } else if default_val.is_some() && var_name.is_empty() {
-                            result.push_str(&interpolate_env(default_val.unwrap(), lookup));
+                            result.push_str(&interpolate_env_cow(default_val.unwrap(), lookup));
                         } else {
                             // Invalid syntax or empty without default, preserve literal
                             result.push_str("${");

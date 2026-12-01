@@ -3240,35 +3240,49 @@ fn test_extract_packages_direct_parallel() {
 #[test]
 fn test_volume_filesystem_detection_and_refs_check() {
     #[cfg(windows)]
-    use crate::block_clone::get_volume_filesystem_name;
+    use crate::block_clone::{
+        get_volume_details, get_volume_filesystem_name, FILE_SUPPORTS_BLOCK_REFCOUNTING,
+    };
     use crate::block_clone::is_refs_volume;
 
     #[cfg(windows)]
     {
-        // C: and D: may be NTFS or ReFS (e.g., Windows Dev Drive on CI runners).
-        // Verify filesystem detection succeeds and `is_refs_volume` agrees with it.
-        if let Some(c_fs) = get_volume_filesystem_name(Path::new("C:\\")) {
-            let upper = c_fs.to_ascii_uppercase();
-            assert!(!upper.is_empty());
-            assert_eq!(is_refs_volume(Path::new("C:\\")), upper == "REFS");
-            if let Some(c_bare) = get_volume_filesystem_name(Path::new("C:")) {
-                assert_eq!(c_bare.to_ascii_uppercase(), upper);
+        let assert_win_volume = |path: &Path| {
+            if let Some((fs_name, _serial, flags)) = get_volume_details(path) {
+                let upper = fs_name.to_ascii_uppercase();
+                assert!(
+                    upper == "NTFS" || upper == "REFS",
+                    "Unexpected Windows volume filesystem for {}: {fs_name}",
+                    path.display()
+                );
+                assert_eq!(
+                    get_volume_filesystem_name(path).map(|s| s.to_ascii_uppercase()),
+                    Some(upper.clone())
+                );
+                let expected_refs =
+                    upper == "REFS" && (flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0);
+                assert_eq!(
+                    is_refs_volume(path),
+                    expected_refs,
+                    "is_refs_volume mismatch for {} (fs={fs_name}, flags={flags:#x})",
+                    path.display()
+                );
             }
-        }
-        if let Some(d_fs) = get_volume_filesystem_name(Path::new("D:\\")) {
-            let upper = d_fs.to_ascii_uppercase();
-            assert!(!upper.is_empty());
-            assert_eq!(is_refs_volume(Path::new("D:\\")), upper == "REFS");
-            if let Some(d_slash) = get_volume_filesystem_name(Path::new("D:/")) {
-                assert_eq!(d_slash.to_ascii_uppercase(), upper);
-            }
-        }
+        };
+
+        // Windows drives can be NTFS or ReFS (Dev Drive on CI / Windows 11+)
+        assert_win_volume(Path::new("C:\\"));
+        assert_win_volume(Path::new("D:\\"));
+
+        // Test bare drive letters and forward slash variants
+        assert_win_volume(Path::new("C:"));
+        assert_win_volume(Path::new("D:/"));
 
         // Current working directory volume check
         let cur = std::env::current_dir().unwrap();
-        let cur_fs = get_volume_filesystem_name(&cur).expect("current_dir volume filesystem");
-        assert!(!cur_fs.is_empty());
-        assert_eq!(is_refs_volume(&cur), cur_fs.eq_ignore_ascii_case("REFS"));
+        let cur_fs = get_volume_filesystem_name(&cur);
+        assert!(cur_fs.is_some());
+        assert_win_volume(&cur);
     }
 
     #[cfg(not(windows))]

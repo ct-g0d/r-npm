@@ -240,6 +240,18 @@ pub(crate) struct FastGraphIndices {
     pub outgoing_edges_by_location: FastMap<String, Vec<usize>>,
 }
 
+impl FastGraphIndices {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            nodes_by_dep_name: fast_map_with_capacity(cap),
+            nodes_by_install_name: fast_map_with_capacity(cap),
+            edges_by_install_name: fast_map_with_capacity(cap),
+            incoming_edges_by_location: fast_map_with_capacity(cap),
+            outgoing_edges_by_location: fast_map_with_capacity(cap / 2 + 8),
+        }
+    }
+}
+
 /// Complete resolved dependency graph and tree geometry.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DependencyGraph {
@@ -311,7 +323,7 @@ impl DependencyGraph {
             return;
         }
         if self.nodes.is_empty() && self.edges.is_empty() {
-            self.fast_indices = Some(Box::default());
+            self.fast_indices = Some(Box::new(FastGraphIndices::with_capacity(256)));
             return;
         }
         let fi = FastGraphIndices {
@@ -1351,7 +1363,11 @@ impl DependencyGraph {
         }
 
         let root_loc = self.root_location.as_str();
-        let mut active_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let any_skipped = !self.skipped.is_empty()
+            || states
+                .iter()
+                .any(|&s| ((s >> 6) & 0b11) == DEV_ONLY as u16);
+        let mut active_names: FastSet<String> = FastSet::default();
         for (idx, (location, node)) in self.nodes.iter_mut().enumerate() {
             if location.as_str() == root_loc {
                 continue;
@@ -1388,9 +1404,13 @@ impl DependencyGraph {
             if node.flags.skipped {
                 self.skipped.insert(node.name.clone());
                 self.skipped.insert(node.install_name.clone());
-            } else {
-                active_names.insert(node.name.as_str());
-                active_names.insert(node.install_name.as_str());
+            } else if any_skipped {
+                if !active_names.contains(node.name.as_str()) {
+                    active_names.insert(node.name.clone());
+                }
+                if !active_names.contains(node.install_name.as_str()) {
+                    active_names.insert(node.install_name.clone());
+                }
             }
         }
         if !active_names.is_empty() && !self.skipped.is_empty() {

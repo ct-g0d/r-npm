@@ -112,6 +112,7 @@ pub(crate) struct SymId(pub u32);
 pub(crate) struct StringInterner {
     strings: Vec<String>,
     hashes: Vec<u64>,
+    all_lower: Vec<bool>,
     /// Power-of-two table storing `idx + 1` (`0` = empty slot).
     buckets: Vec<u32>,
 }
@@ -128,6 +129,7 @@ impl StringInterner {
         Self {
             strings: Vec::with_capacity(cap),
             hashes: Vec::with_capacity(cap),
+            all_lower: Vec::with_capacity(cap),
             buckets: vec![0; bucket_len],
         }
     }
@@ -135,6 +137,11 @@ impl StringInterner {
     #[inline]
     pub(crate) fn get(&self, id: SymId) -> &str {
         &self.strings[id.0 as usize]
+    }
+
+    #[inline]
+    pub(crate) fn is_all_lower(&self, id: SymId) -> bool {
+        self.all_lower[id.0 as usize]
     }
 
     #[inline]
@@ -155,6 +162,8 @@ impl StringInterner {
         }
 
         let idx = self.strings.len();
+        self.all_lower
+            .push(!s.bytes().any(|b| b.is_ascii_uppercase()));
         self.strings.push(s.to_string());
         self.hashes.push(hash);
 
@@ -184,6 +193,8 @@ impl StringInterner {
         }
 
         let idx = self.strings.len();
+        self.all_lower
+            .push(!s.bytes().any(|b| b.is_ascii_uppercase()));
         self.strings.push(s);
         self.hashes.push(hash);
 
