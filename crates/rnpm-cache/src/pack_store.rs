@@ -393,15 +393,6 @@ fn empty_materialize_data() -> Arc<Vec<u8>> {
     Arc::clone(EMPTY_MATERIALIZE_DATA.get_or_init(|| Arc::new(Vec::new())))
 }
 
-/// Entry metadata referencing a 4 KiB-aligned slice inside `DecodedPackage::slab`.
-#[derive(Debug, Clone)]
-pub struct PackSlabEntry {
-    pub rel_path: String,
-    pub mode: u32,
-    pub offset: usize,
-    pub len: usize,
-}
-
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub static TIME_GZ_PARSE: AtomicU64 = AtomicU64::new(0);
 pub static TIME_CAS_WRITE: AtomicU64 = AtomicU64::new(0);
@@ -412,14 +403,17 @@ pub static TIME_EXTRACT_LINK: AtomicU64 = AtomicU64::new(0);
 pub static COUNT_LINK_OK: AtomicU64 = AtomicU64::new(0);
 pub static COUNT_LINK_FAIL: AtomicU64 = AtomicU64::new(0);
 
+static ZERO_PACK_PAD: [u8; PACK_ALIGNMENT] = [0u8; PACK_ALIGNMENT];
+
 /// Decoded in-memory package files and directories ready for global parallel materialization.
 #[derive(Debug, Default)]
 pub struct DecodedPackage {
     pub files: Vec<rnpm_fs::MaterializeFile>,
     pub dirs: Vec<PathBuf>,
     pub symlinks: Vec<(PathBuf, PathBuf)>,
-    pub slab: Option<Arc<Vec<u8>>>,
-    pub slab_entries: Vec<PackSlabEntry>,
+    /// Pre-normalized, deduplicated relative paths matching `files` 1:1 so `put_decoded_package*`
+    /// can stream `.pack` files directly from `files` without retaining a duplicate payload buffer.
+    pub rel_paths: Vec<String>,
 }
 
 /// Extracts the modified timestamp (nanoseconds since UNIX epoch) from file metadata.
@@ -1091,11 +1085,6 @@ enum PackBuffer {
     Mmap(Arc<Mmap>),
     Bytes(Arc<Vec<u8>>),
     Empty,
-}
-
-enum PackPayloadSource {
-    Owned(Vec<u8>),
-    Shared(Arc<Vec<u8>>),
 }
 
 impl PackBuffer {
@@ -1864,16 +1853,10 @@ impl PackStore {
         } else {
             root.to_path_buf()
         };
-        let cleaned = clean(abs);
-        match (cleaned.parent(), cleaned.file_name()) {
-            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-                let mut file_name = std::ffi::OsString::from(".");
-                file_name.push(name);
-                file_name.push(".maintenance.lock");
-                parent.join(file_name)
-            }
-            _ => cleaned.join(".maintenance.lock"),
-        }
+        // Keep `.maintenance.lock` strictly inside the writable store boundary so
+        // pre-created stores under read-only parent directories never require parent write
+        // access, and stores coinciding with `Cache` roots automatically share one lease.
+        clean(abs).join(".maintenance.lock")
     }
 
     /// Acquire a shared cross-process maintenance lease for this pack store.
@@ -1998,29 +1981,6 @@ impl PackStore {
         if fs::symlink_metadata(root).is_err() {
             return Ok(());
         }
-        // Strict lock order: Cache maintenance lock (only when `root` is also a Cache root)
-        // before PackStore maintenance lock, matching `Cache::clean` to prevent deadlocks.
-        let _cache_maint = if root.join(".maintenance.lock").exists()
-            || root.join("content-v2").exists()
-            || root.join("index-v5").exists()
-        {
-            let cache_lock_path = root.join(".maintenance.lock");
-            Some(
-                MaintenanceLockGuard::acquire_exclusive_timeout(
-                    &cache_lock_path,
-                    CacheLock::DEFAULT_TIMEOUT,
-                )
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::TimedOut {
-                        CacheError::LockFailed(cache_lock_path.display().to_string())
-                    } else {
-                        CacheError::Io(e)
-                    }
-                })?,
-            )
-        } else {
-            None
-        };
         let lock_path = Self::maintenance_lock_path_for(root);
         let _maint = MaintenanceLockGuard::acquire_exclusive_timeout(
             &lock_path,
@@ -2036,18 +1996,18 @@ impl PackStore {
         for name in ["packs", "cas", "tmp", "linked"] {
             rnpm_fs::remove_dir_all_safe(&root.join(name))?;
         }
-        match fs::remove_dir(root) {
-            Ok(()) => Ok(()),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
+        let only_maint_lock = fs::read_dir(root)
+            .ok()
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .all(|e| e.file_name() == ".maintenance.lock")
+            })
+            .unwrap_or(false);
+        if only_maint_lock {
+            _maint.release_exclusive_and_try_remove_root(&lock_path, root)?;
         }
+        Ok(())
     }
 
     /// Root directory of the pack store.
@@ -3052,8 +3012,9 @@ impl PackStore {
     }
 
     /// Persist both regular payloads and validated link metadata from one decode
+    /// Persist both regular payloads and validated link metadata from one decode
     /// without inserting into the in-process `mmap_cache` (avoids global write-lock
-    /// contention and `PackagePack` cloning during background cold-install persistence).
+    /// contention and full-pack buffer allocation during background cold-install persistence).
     pub fn put_decoded_package_uncached(
         &self,
         integrity: &str,
@@ -3061,7 +3022,7 @@ impl PackStore {
         decoded: &DecodedPackage,
         populate_cas: bool,
     ) -> Result<(), CacheError> {
-        self.put_decoded_package_inner(integrity, pkg_target, decoded, None, populate_cas, false)
+        self.put_decoded_package_inner(integrity, pkg_target, decoded, populate_cas, false)
             .map(|_| ())
     }
 
@@ -3073,27 +3034,18 @@ impl PackStore {
         decoded: &DecodedPackage,
         populate_cas: bool,
     ) -> Result<PackIndex, CacheError> {
-        self.put_decoded_package_inner(integrity, pkg_target, decoded, None, populate_cas, true)
+        self.put_decoded_package_inner(integrity, pkg_target, decoded, populate_cas, true)
     }
 
-    /// Persist a decoded package while reusing its `Arc<Vec<u8>>` slab when unshared,
-    /// or streaming `[slab, trailer]` without cloning the slab when shared.
+    /// Persist an owned `DecodedPackage` and cache the resulting `PackagePack` in memory.
     pub fn put_decoded_package_owned(
         &self,
         integrity: &str,
         pkg_target: &Path,
-        mut decoded: DecodedPackage,
+        decoded: DecodedPackage,
         populate_cas: bool,
     ) -> Result<PackIndex, CacheError> {
-        let owned_slab = decoded.slab.take();
-        self.put_decoded_package_inner(
-            integrity,
-            pkg_target,
-            &decoded,
-            owned_slab,
-            populate_cas,
-            true,
-        )
+        self.put_decoded_package_inner(integrity, pkg_target, &decoded, populate_cas, true)
     }
 
     fn put_decoded_package_inner(
@@ -3101,7 +3053,6 @@ impl PackStore {
         integrity: &str,
         pkg_target: &Path,
         decoded: &DecodedPackage,
-        owned_slab: Option<Arc<Vec<u8>>>,
         populate_cas: bool,
         cache_in_mem: bool,
     ) -> Result<PackIndex, CacheError> {
@@ -3123,69 +3074,92 @@ impl PackStore {
             ));
         }
 
-        let slab_arc = owned_slab.or_else(|| decoded.slab.as_ref().map(Arc::clone));
-        if let Some(slab) = slab_arc {
-            if decoded.slab_entries.len() == decoded.files.len() {
-                let limits = rnpm_fs::TarLimits::default();
-                if decoded.slab_entries.len() > limits.max_entries {
-                    return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
-                        limit_type: "entry count".to_string(),
-                        detail: format!(
-                            "Pack exceeds maximum allowed entries: {}",
-                            limits.max_entries
-                        ),
-                    }));
-                }
+        if decoded.rel_paths.len() == decoded.files.len() {
+            let limits = rnpm_fs::TarLimits::default();
+            if decoded.files.len() > limits.max_entries {
+                return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                    limit_type: "entry count".to_string(),
+                    detail: format!(
+                        "Pack exceeds maximum allowed entries: {}",
+                        limits.max_entries
+                    ),
+                }));
+            }
 
-                if slab.len() as u64 > limits.max_uncompressed_size {
-                    return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
-                        limit_type: "uncompressed size".to_string(),
-                        detail: format!(
-                            "Total pack size {} exceeded maximum allowed {}",
-                            slab.len(),
-                            limits.max_uncompressed_size
-                        ),
-                    }));
-                }
+            let cas_dir = populate_cas.then(|| self.cas_dir());
+            let mut index_files = Vec::with_capacity(decoded.files.len());
+            let mut total_uncompressed: u64 = 0;
+            let mut curr_offset: usize = 0;
 
-                let cas_dir = populate_cas.then(|| self.cas_dir());
-                let mut index_files = Vec::with_capacity(decoded.slab_entries.len());
-                for se in &decoded.slab_entries {
-                    fast_validate_entry_path(&se.rel_path).map_err(CacheError::Fs)?;
-                    if se.len as u64 > limits.max_single_entry_size {
+            if !cache_in_mem {
+                // Stream directly from `decoded.files` via `write_pack_parts_to_disk` without
+                // allocating a duplicate contiguous pack buffer in memory.
+                let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+                let mut parts: Vec<&[u8]> = Vec::with_capacity(decoded.files.len() * 2 + 1);
+
+                for (file, rel_path) in decoded.files.iter().zip(decoded.rel_paths.iter()) {
+                    fast_validate_entry_path(rel_path).map_err(CacheError::Fs)?;
+                    let data = file.data.as_slice();
+                    let len = data.len();
+                    if len as u64 > limits.max_single_entry_size {
                         return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
                             limit_type: "entry size".to_string(),
                             detail: format!(
-                                "File payload '{}' exceeds single file limit",
-                                se.rel_path
+                                "File payload '{rel_path}' exceeds single file limit"
                             ),
                         }));
                     }
-                    let end = se.offset.checked_add(se.len).ok_or_else(|| {
-                        CacheError::InvalidPack(format!("Slab entry '{}' offset overflow", se.rel_path))
-                    })?;
-                    if end > slab.len() {
-                        return Err(CacheError::InvalidPack(format!(
-                            "Slab entry '{}' exceeds slab bounds",
-                            se.rel_path
-                        )));
+                    total_uncompressed = total_uncompressed.saturating_add(len as u64);
+                    if total_uncompressed > limits.max_uncompressed_size {
+                        return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                            limit_type: "uncompressed size".to_string(),
+                            detail: format!(
+                                "Total pack size {} exceeded maximum allowed {}",
+                                total_uncompressed, limits.max_uncompressed_size
+                            ),
+                        }));
                     }
+
+                    let offset = curr_offset;
+                    if len > 0 {
+                        hasher.update(data);
+                        parts.push(data);
+                        curr_offset = curr_offset.checked_add(len).ok_or_else(|| {
+                            CacheError::InvalidPack(format!("Pack offset overflow at '{rel_path}'"))
+                        })?;
+                        let pad = (PACK_ALIGNMENT - (curr_offset & (PACK_ALIGNMENT - 1)))
+                            & (PACK_ALIGNMENT - 1);
+                        if pad > 0 {
+                            hasher.update(&ZERO_PACK_PAD[..pad]);
+                            parts.push(&ZERO_PACK_PAD[..pad]);
+                            curr_offset = curr_offset.checked_add(pad).ok_or_else(|| {
+                                CacheError::InvalidPack(format!(
+                                    "Pack padding overflow at '{rel_path}'"
+                                ))
+                            })?;
+                        }
+                    }
+
                     let (sha, cas_path) = if populate_cas {
-                        let s = sha256_hex_string(&slab[se.offset..end]);
+                        let s = sha256_hex_string(data);
                         let p = cas_dir.as_ref().map(|d| {
                             let prefix = if s.len() >= 2 { &s[0..2] } else { "00" };
                             d.join(prefix).join(&s)
                         });
+                        if let Some(ref cp) = p {
+                            let _ = self.write_cas_file(cp, data);
+                        }
                         (Some(s), p)
                     } else {
                         (None, None)
                     };
+
                     index_files.push(PackFileEntry {
-                        path: se.rel_path.clone(),
-                        mode: se.mode,
-                        size: se.len as u64,
-                        offset: se.offset as u64,
-                        aligned_offset: se.offset as u64,
+                        path: rel_path.clone(),
+                        mode: file.mode,
+                        size: len as u64,
+                        offset: offset as u64,
+                        aligned_offset: offset as u64,
                         sha256: sha,
                         cas_path,
                         cas_verified: false,
@@ -3193,29 +3167,113 @@ impl PackStore {
                     });
                 }
 
-                let payload_src = match Arc::try_unwrap(slab) {
-                    Ok(owned) => PackPayloadSource::Owned(owned),
-                    Err(shared) => {
-                        if shared.len() & (PACK_ALIGNMENT - 1) == 0 {
-                            PackPayloadSource::Shared(shared)
-                        } else {
-                            PackPayloadSource::Owned((*shared).clone())
-                        }
-                    }
-                };
+                let digest = hasher.finish();
+                let mut hex_buf = [0u8; 64];
+                let pack_checksum = encode_hex_lower(digest.as_ref(), &mut hex_buf).to_string();
+                let (prefix, safe_stem, sha512_hex, _) =
+                    Self::integrity_key_parts_with_canon(integrity);
+                let target_mtime_nanos = current_mtime_nanos_100ns();
+                let mut index = PackIndex::with_checksum(
+                    integrity.to_string(),
+                    sha512_hex,
+                    curr_offset as u64,
+                    pack_checksum,
+                    index_files,
+                );
+                index.pack_mtime = Some(target_mtime_nanos);
+                index.symlinks = links;
 
-                return self
-                    .finalize_pack_source_and_write(
-                        integrity,
-                        payload_src,
-                        index_files,
-                        links,
-                        populate_cas,
-                        true,
-                        cache_in_mem,
-                    )
-                    .map(|(pack, _)| pack.index);
+                let prefix_dir = self.ensure_pack_prefix_dir(&prefix).map_err(|e| {
+                    CacheError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "Failed to create pack prefix directory '{}': {e}",
+                            self.packs_dir().join(&prefix).display()
+                        ),
+                    ))
+                })?;
+                let final_pack = prefix_dir.join(format!("{safe_stem}.pack"));
+                let mut trailer = Vec::with_capacity(2048);
+                encode_pack_index_v2(&index, &mut trailer);
+                parts.push(&trailer);
+                self.write_pack_parts_to_disk(&prefix, &final_pack, &parts, target_mtime_nanos)?;
+                return Ok(index);
             }
+
+            // `cache_in_mem == true`: assemble the aligned buffer once directly from `decoded.files`.
+            let mut estimated_padded = 0usize;
+            for file in &decoded.files {
+                let len = file.data.len();
+                if len > 0 {
+                    let aligned = (len + (PACK_ALIGNMENT - 1)) & !(PACK_ALIGNMENT - 1);
+                    estimated_padded = estimated_padded.saturating_add(aligned);
+                }
+            }
+            let mut pack_bytes = Vec::with_capacity(estimated_padded.saturating_add(4096));
+            for (file, rel_path) in decoded.files.iter().zip(decoded.rel_paths.iter()) {
+                fast_validate_entry_path(rel_path).map_err(CacheError::Fs)?;
+                let data = file.data.as_slice();
+                let len = data.len();
+                if len as u64 > limits.max_single_entry_size {
+                    return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                        limit_type: "entry size".to_string(),
+                        detail: format!("File payload '{rel_path}' exceeds single file limit"),
+                    }));
+                }
+                total_uncompressed = total_uncompressed.saturating_add(len as u64);
+                if total_uncompressed > limits.max_uncompressed_size {
+                    return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                        limit_type: "uncompressed size".to_string(),
+                        detail: format!(
+                            "Total pack size {} exceeded maximum allowed {}",
+                            total_uncompressed, limits.max_uncompressed_size
+                        ),
+                    }));
+                }
+
+                let offset = pack_bytes.len();
+                if len > 0 {
+                    pack_bytes.extend_from_slice(data);
+                    let pad = (PACK_ALIGNMENT - (pack_bytes.len() & (PACK_ALIGNMENT - 1)))
+                        & (PACK_ALIGNMENT - 1);
+                    if pad > 0 {
+                        pack_bytes.resize(pack_bytes.len() + pad, 0u8);
+                    }
+                }
+                let (sha, cas_path) = if populate_cas {
+                    let s = sha256_hex_string(data);
+                    let p = cas_dir.as_ref().map(|d| {
+                        let prefix = if s.len() >= 2 { &s[0..2] } else { "00" };
+                        d.join(prefix).join(&s)
+                    });
+                    (Some(s), p)
+                } else {
+                    (None, None)
+                };
+                index_files.push(PackFileEntry {
+                    path: rel_path.clone(),
+                    mode: file.mode,
+                    size: len as u64,
+                    offset: offset as u64,
+                    aligned_offset: offset as u64,
+                    sha256: sha,
+                    cas_path,
+                    cas_verified: false,
+                    cas_mtime: None,
+                });
+            }
+
+            return self
+                .finalize_pack_and_write(
+                    integrity,
+                    pack_bytes,
+                    index_files,
+                    links,
+                    populate_cas,
+                    true,
+                    true,
+                )
+                .map(|(pack, _)| pack.index);
         }
 
         let mut input_files = Vec::with_capacity(decoded.files.len());
@@ -3442,27 +3500,6 @@ impl PackStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finalize_pack_and_write(
-        &self,
-        integrity: &str,
-        pack_bytes: Vec<u8>,
-        index_files: Vec<PackFileEntry>,
-        links: Vec<(String, String)>,
-        populate_cas: bool,
-        write_files: bool,
-        cache_in_mem: bool,
-    ) -> Result<(PackagePack, DeferredPackPayloads), CacheError> {
-        self.finalize_pack_source_and_write(
-            integrity,
-            PackPayloadSource::Owned(pack_bytes),
-            index_files,
-            links,
-            populate_cas,
-            write_files,
-            cache_in_mem,
-        )
-    }
-
     fn write_pack_parts_to_disk(
         &self,
         prefix: &str,
@@ -3530,10 +3567,10 @@ impl PackStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finalize_pack_source_and_write(
+    fn finalize_pack_and_write(
         &self,
         integrity: &str,
-        payload_src: PackPayloadSource,
+        mut pack_bytes: Vec<u8>,
         mut index_files: Vec<PackFileEntry>,
         links: Vec<(String, String)>,
         populate_cas: bool,
@@ -3543,41 +3580,23 @@ impl PackStore {
         let (prefix, safe_stem, sha512_hex, canon) =
             Self::integrity_key_parts_with_canon(integrity);
 
-        let (padded_len, pack_checksum, mut owned_pack_bytes, shared_pack_bytes) =
-            match payload_src {
-                PackPayloadSource::Owned(mut pack_bytes) => {
-                    // Pad the end of the .pack file to a 4096-byte cluster boundary for block-cloning
-                    // (FSCTL_DUPLICATE_EXTENTS_TO_FILE) compatibility.
-                    let unpadded_len = pack_bytes.len();
-                    let padded_len = if unpadded_len > 0 {
-                        (unpadded_len + (PACK_ALIGNMENT - 1)) & !(PACK_ALIGNMENT - 1)
-                    } else {
-                        0
-                    };
-                    if padded_len > unpadded_len {
-                        pack_bytes.resize(padded_len, 0u8);
-                    }
-                    if populate_cas && !index_files.is_empty() {
-                        let t_cas = std::time::Instant::now();
-                        self.populate_cas_parallel(&mut index_files, &pack_bytes);
-                        TIME_CAS_WRITE
-                            .fetch_add(t_cas.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    let checksum = sha256_hex_string(&pack_bytes);
-                    (padded_len, checksum, Some(pack_bytes), None)
-                }
-                PackPayloadSource::Shared(slab_arc) => {
-                    let padded_len = slab_arc.len();
-                    if populate_cas && !index_files.is_empty() {
-                        let t_cas = std::time::Instant::now();
-                        self.populate_cas_parallel(&mut index_files, &slab_arc);
-                        TIME_CAS_WRITE
-                            .fetch_add(t_cas.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    }
-                    let checksum = sha256_hex_string(&slab_arc);
-                    (padded_len, checksum, None, Some(slab_arc))
-                }
-            };
+        // Pad the end of the .pack file to a 4096-byte cluster boundary for block-cloning
+        // (FSCTL_DUPLICATE_EXTENTS_TO_FILE) compatibility.
+        let unpadded_len = pack_bytes.len();
+        let padded_len = if unpadded_len > 0 {
+            (unpadded_len + (PACK_ALIGNMENT - 1)) & !(PACK_ALIGNMENT - 1)
+        } else {
+            0
+        };
+        if padded_len > unpadded_len {
+            pack_bytes.resize(padded_len, 0u8);
+        }
+        if populate_cas && !index_files.is_empty() {
+            let t_cas = std::time::Instant::now();
+            self.populate_cas_parallel(&mut index_files, &pack_bytes);
+            TIME_CAS_WRITE.fetch_add(t_cas.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let pack_checksum = sha256_hex_string(&pack_bytes);
 
         let target_mtime_nanos = current_mtime_nanos_100ns();
         let mut index = PackIndex::with_checksum(
@@ -3605,37 +3624,20 @@ impl PackStore {
 
         // Embed compact binary v2 index + 24-byte footer at the end of `.pack`
         // so single-file `.pack` is self-contained with zero sibling `.idx` I/O.
-        let (pack_bytes_arc, idx_bytes_arc) = if let Some(mut pack_bytes) = owned_pack_bytes.take() {
-            encode_pack_index_v2(&index, &mut pack_bytes);
-            let idx_bytes = if write_files {
-                self.write_pack_parts_to_disk(
-                    &prefix,
-                    &final_pack,
-                    &[&pack_bytes],
-                    target_mtime_nanos,
-                )?;
-                Vec::new()
-            } else {
-                index.to_bytes().map_err(CacheError::Json)?
-            };
-            (Arc::new(pack_bytes), Arc::new(idx_bytes))
+        encode_pack_index_v2(&index, &mut pack_bytes);
+        let idx_bytes = if write_files {
+            self.write_pack_parts_to_disk(
+                &prefix,
+                &final_pack,
+                &[&pack_bytes],
+                target_mtime_nanos,
+            )?;
+            Vec::new()
         } else {
-            let slab_arc = shared_pack_bytes.expect("shared pack bytes");
-            let mut trailer = Vec::with_capacity(2048);
-            encode_pack_index_v2(&index, &mut trailer);
-            let idx_bytes = if write_files {
-                self.write_pack_parts_to_disk(
-                    &prefix,
-                    &final_pack,
-                    &[&slab_arc[..], &trailer[..]],
-                    target_mtime_nanos,
-                )?;
-                Vec::new()
-            } else {
-                index.to_bytes().map_err(CacheError::Json)?
-            };
-            (slab_arc, Arc::new(idx_bytes))
+            index.to_bytes().map_err(CacheError::Json)?
         };
+        let pack_bytes_arc = Arc::new(pack_bytes);
+        let idx_bytes_arc = Arc::new(idx_bytes);
 
         // 4. Update memory-map cache
         let buffer = if padded_len == 0 && pack_bytes_arc.is_empty() {
@@ -4482,9 +4484,7 @@ impl PackStore {
 
         let mut directories: Vec<PathBuf> = Vec::with_capacity(16);
         let mut files: Vec<Option<rnpm_fs::MaterializeFile>> = Vec::with_capacity(32);
-        let mut slab_entries: Vec<Option<PackSlabEntry>> = Vec::with_capacity(32);
-        let mut slab: Vec<u8> = Vec::with_capacity((tarball_bytes.len() * 6).max(32 * 1024));
-        let mut had_slab_gaps = false;
+        let mut rel_paths: Vec<Option<String>> = Vec::with_capacity(32);
         let mut file_indices: HashMap<String, usize> = HashMap::with_capacity(32);
         let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut hardlinks: Vec<(PathBuf, PathBuf, String)> = Vec::new();
@@ -4815,8 +4815,7 @@ impl PackStore {
                         symlink_paths.insert(norm_rel);
                         if let Some(idx) = file_indices.remove(&norm_exact) {
                             files[idx] = None;
-                            slab_entries[idx] = None;
-                            had_slab_gaps = true;
+                            rel_paths[idx] = None;
                         }
                         symlinks.retain(|(p, _)| p != &target_path);
                         hardlinks.retain(|(p, _, _)| p != &target_path);
@@ -4885,8 +4884,7 @@ impl PackStore {
                         extracted_regular_files.insert(norm_rel);
                         if let Some(idx) = file_indices.remove(&norm_exact) {
                             files[idx] = None;
-                            slab_entries[idx] = None;
-                            had_slab_gaps = true;
+                            rel_paths[idx] = None;
                         }
                         symlinks.retain(|(p, _)| p != &target_path);
                         hardlinks.retain(|(p, _, _)| p != &target_path);
@@ -4924,29 +4922,25 @@ impl PackStore {
                     .mode()
                     .unwrap_or(rnpm_fs::NPM_DEFAULT_FILE_MODE);
 
-                let curr_offset = slab.len();
-                let rem = curr_offset & (PACK_ALIGNMENT - 1);
-                let aligned_offset = if rem == 0 {
-                    curr_offset
+                let data_arc = if entry_size == 0 {
+                    empty_materialize_data()
+                } else if entry_size <= 4 * 1024 * 1024 {
+                    let mut buf = vec![0u8; entry_size as usize];
+                    entry.read_exact(&mut buf).map_err(CacheError::Io)?;
+                    Arc::new(buf)
                 } else {
-                    let padded = curr_offset + (PACK_ALIGNMENT - rem);
-                    slab.resize(padded, 0u8);
-                    padded
-                };
-
-                if entry_size > 0 && entry_size <= 4 * 1024 * 1024 {
-                    let sz = entry_size as usize;
-                    slab.resize(aligned_offset + sz, 0u8);
-                    entry
-                        .read_exact(&mut slab[aligned_offset..aligned_offset + sz])
-                        .map_err(CacheError::Io)?;
-                } else if entry_size > 4 * 1024 * 1024 {
+                    let mut buf = Vec::with_capacity((entry_size as usize).min(16 * 1024 * 1024));
                     let mut take_reader =
                         (&mut entry).take(limits.max_single_entry_size.saturating_add(1));
-                    take_reader.read_to_end(&mut slab).map_err(CacheError::Io)?;
-                }
+                    take_reader.read_to_end(&mut buf).map_err(CacheError::Io)?;
+                    if buf.is_empty() {
+                        empty_materialize_data()
+                    } else {
+                        Arc::new(buf)
+                    }
+                };
 
-                let actual_len = slab.len() - aligned_offset;
+                let actual_len = data_arc.len();
                 if actual_len as u64 > limits.max_single_entry_size {
                     return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
                         limit_type: "entry size".to_string(),
@@ -5003,33 +4997,21 @@ impl PackStore {
                     hardlinks.retain(|(p, _, _)| p != &target_path);
                 }
 
-                let data_arc = if actual_len == 0 {
-                    empty_materialize_data()
-                } else {
-                    Arc::new(slab[aligned_offset..aligned_offset + actual_len].to_vec())
-                };
                 let mat_file = rnpm_fs::MaterializeFile {
                     path: target_path,
                     data: data_arc,
                     mode: file_mode,
                     package_id: pkg_id.clone(),
                 };
-                let slab_entry = PackSlabEntry {
-                    rel_path: norm_exact.clone(),
-                    mode: file_mode,
-                    offset: aligned_offset,
-                    len: actual_len,
-                };
 
                 if let Some(&idx) = file_indices.get(&norm_exact) {
-                    had_slab_gaps = true;
                     files[idx] = Some(mat_file);
-                    slab_entries[idx] = Some(slab_entry);
+                    rel_paths[idx] = Some(norm_exact);
                 } else {
                     let idx = files.len();
-                    file_indices.insert(norm_exact, idx);
+                    file_indices.insert(norm_exact.clone(), idx);
                     files.push(Some(mat_file));
-                    slab_entries.push(Some(slab_entry));
+                    rel_paths.push(Some(norm_exact));
                 }
             }
         }
@@ -5052,15 +5034,15 @@ impl PackStore {
         }
 
         let mut compacted_files = Vec::with_capacity(files.len());
-        let mut compacted_slab_entries = Vec::with_capacity(slab_entries.len());
-        for (f_opt, s_opt) in files.into_iter().zip(slab_entries) {
-            if let (Some(f), Some(s)) = (f_opt, s_opt) {
+        let mut compacted_rel_paths = Vec::with_capacity(rel_paths.len());
+        for (f_opt, p_opt) in files.into_iter().zip(rel_paths) {
+            if let (Some(f), Some(p)) = (f_opt, p_opt) {
                 compacted_files.push(f);
-                compacted_slab_entries.push(s);
+                compacted_rel_paths.push(p);
             }
         }
         let mut files = compacted_files;
-        let mut slab_entries = compacted_slab_entries;
+        let mut rel_paths = compacted_rel_paths;
 
         if !hardlinks.is_empty() {
             let mut positions: HashMap<PathBuf, usize> = files
@@ -5077,52 +5059,9 @@ impl PackStore {
                 })?;
                 let mut file = files[source].clone();
                 file.path = link.clone();
-                let mut slab_entry = slab_entries[source].clone();
-                slab_entry.rel_path = link_rel_path;
                 positions.insert(link, files.len());
                 files.push(file);
-                slab_entries.push(slab_entry);
-            }
-        }
-
-        if had_slab_gaps {
-            let mut unique_slices: std::collections::HashSet<(usize, usize)> =
-                std::collections::HashSet::with_capacity(slab_entries.len());
-            let mut retained_size: usize = 0;
-            for se in &slab_entries {
-                if se.len > 0 && unique_slices.insert((se.offset, se.len)) {
-                    let aligned = (se.len + PACK_ALIGNMENT - 1) & !(PACK_ALIGNMENT - 1);
-                    retained_size = retained_size.saturating_add(aligned);
-                }
-            }
-            let mut compacted = Vec::with_capacity(retained_size.min(slab.len()));
-            let mut remapped: HashMap<(usize, usize), usize> =
-                HashMap::with_capacity(unique_slices.len());
-            for se in &mut slab_entries {
-                if let Some(&new_off) = remapped.get(&(se.offset, se.len)) {
-                    se.offset = new_off;
-                    continue;
-                }
-                let rem = compacted.len() & (PACK_ALIGNMENT - 1);
-                let aligned_off = if rem == 0 {
-                    compacted.len()
-                } else {
-                    let padded = compacted.len() + (PACK_ALIGNMENT - rem);
-                    compacted.resize(padded, 0u8);
-                    padded
-                };
-                if se.len > 0 {
-                    compacted.extend_from_slice(&slab[se.offset..se.offset + se.len]);
-                }
-                remapped.insert((se.offset, se.len), aligned_off);
-                se.offset = aligned_off;
-            }
-            slab = compacted;
-        }
-        if !slab.is_empty() {
-            let rem = slab.len() & (PACK_ALIGNMENT - 1);
-            if rem != 0 {
-                slab.resize(slab.len() + (PACK_ALIGNMENT - rem), 0u8);
+                rel_paths.push(link_rel_path);
             }
         }
 
@@ -5153,8 +5092,7 @@ impl PackStore {
             files,
             dirs: directories,
             symlinks: resolved_symlinks,
-            slab: Some(Arc::new(slab)),
-            slab_entries,
+            rel_paths,
         })
     }
 
@@ -7535,11 +7473,7 @@ mod tests {
         let target_slab = tempdir().unwrap();
         let decoded =
             PackStore::decode_package_tarball(&tar_bytes, target_slab.path(), "slab-test").unwrap();
-        assert!(decoded.slab.is_some());
-        assert_eq!(decoded.slab_entries.len(), decoded.files.len());
-        for se in &decoded.slab_entries {
-            assert_eq!(se.offset % PACK_ALIGNMENT, 0);
-        }
+        assert_eq!(decoded.rel_paths.len(), decoded.files.len());
 
         let slab_integ = "sha512-slabparitytestowned01==";
         let idx_slab = store_slab
@@ -7564,10 +7498,9 @@ mod tests {
             .unwrap();
         assert_eq!(decoded_ref.files.len(), 5);
 
-        // Also test shared &DecodedPackage via put_decoded_package and put_decoded_package_uncached
+        // Also test shared &DecodedPackage via put_decoded_package and streaming put_decoded_package_uncached
         let decoded_shared =
             PackStore::decode_package_tarball(&tar_bytes, target_ref.path(), "slab-test").unwrap();
-        let slab_ptr = decoded_shared.slab.as_ref().unwrap().as_ptr();
         let shared_integ = "sha512-slabparityshared03==";
         let idx_shared = store_ref
             .put_decoded_package(shared_integ, target_ref.path(), &decoded_shared, false)
@@ -7593,12 +7526,12 @@ mod tests {
             .unwrap();
         assert!(Arc::ptr_eq(&loaded_slab, &loaded_cached_reuse));
 
-        // Verify in-memory shared pack reuses the decoded slab pointer without cloning
+        // Verify in-memory shared pack is present in cache
         let loaded_shared_mem = store_ref
             .get_package_pack_arc_opt(shared_integ, false)
             .unwrap()
             .unwrap();
-        assert_eq!(loaded_shared_mem.data().as_ptr(), slab_ptr);
+        assert_eq!(loaded_shared_mem.data(), loaded_slab.data());
 
         // Reload shared & uncached packs from disk and verify full parity with reference
         store_ref.clear_mmap_cache();
@@ -7730,6 +7663,7 @@ mod tests {
         );
 
         // Final clean + fresh write & materialize must work cleanly
+        drop(store);
         PackStore::clean_at(&store_root).unwrap();
         assert!(!store_root.exists());
         let fresh = PackStore::new(&store_root).unwrap();
@@ -7740,5 +7674,43 @@ mod tests {
         let mat = tempdir().unwrap();
         fresh.materialize_pack(integ, mat.path(), None).unwrap();
         assert_eq!(fs::read(mat.path().join("package.json")).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_pack_store_maintenance_lock_stays_inside_store_root() {
+        let dir = tempdir().unwrap();
+        let store_root = dir.path().join("nested-store");
+        fs::create_dir_all(&store_root).unwrap();
+        let lock_path = PackStore::maintenance_lock_path_for(&store_root);
+        assert!(
+            lock_path.starts_with(&store_root),
+            "maintenance lock '{}' must remain inside store root '{}'",
+            lock_path.display(),
+            store_root.display()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = fs::metadata(dir.path()).unwrap().permissions().mode();
+            let mut ro_perms = fs::metadata(dir.path()).unwrap().permissions();
+            ro_perms.set_mode(0o555);
+            fs::set_permissions(dir.path(), ro_perms).unwrap();
+
+            let res = (|| -> Result<(), CacheError> {
+                let store = PackStore::new(&store_root)?;
+                let files = [PackInputFile::new("package.json", 0o644, b"{}")];
+                let integ = "sha512-roparentstoretest01==";
+                store.put_package_pack(integ, &files)?;
+                let loaded = store.get_package_pack_uncached(integ, false)?;
+                assert!(loaded.is_some());
+                Ok(())
+            })();
+
+            let mut restore = fs::metadata(dir.path()).unwrap().permissions();
+            restore.set_mode(orig_mode);
+            let _ = fs::set_permissions(dir.path(), restore);
+            res.expect("PackStore operations must succeed under a read-only parent directory");
+        }
     }
 }

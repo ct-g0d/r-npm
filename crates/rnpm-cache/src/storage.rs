@@ -979,7 +979,7 @@ fn write_win32_handle_parts(handle: *mut std::ffi::c_void, parts: &[&[u8]]) -> s
         ) -> i32;
         fn GetLastError() -> u32;
     }
-    for &data in parts {
+    let write_slice = |data: &[u8]| -> std::io::Result<()> {
         let mut offset = 0usize;
         while offset < data.len() {
             let chunk = ((data.len() - offset).min(u32::MAX as usize)) as u32;
@@ -1006,6 +1006,40 @@ fn write_win32_handle_parts(handle: *mut std::ffi::c_void, parts: &[&[u8]]) -> s
             }
             offset += written as usize;
         }
+        Ok(())
+    };
+
+    if parts.len() <= 2 {
+        for &data in parts {
+            write_slice(data)?;
+        }
+        return Ok(());
+    }
+
+    // Coalesce many small slices (e.g. streamed file payloads + 4 KiB padding) into
+    // bounded 64 KiB writes without allocating a full-pack contiguous buffer.
+    const STAGE_CAP: usize = 64 * 1024;
+    let mut stage = Vec::with_capacity(STAGE_CAP);
+    for &data in parts {
+        if data.is_empty() {
+            continue;
+        }
+        if data.len() >= STAGE_CAP {
+            if !stage.is_empty() {
+                write_slice(&stage)?;
+                stage.clear();
+            }
+            write_slice(data)?;
+            continue;
+        }
+        if stage.len() + data.len() > STAGE_CAP {
+            write_slice(&stage)?;
+            stage.clear();
+        }
+        stage.extend_from_slice(data);
+    }
+    if !stage.is_empty() {
+        write_slice(&stage)?;
     }
     Ok(())
 }
@@ -1382,12 +1416,19 @@ pub(crate) fn write_and_rename_atomic_parts_with_set_mtime(
             }
             Err(e) => return Err(e),
         };
-        for &part in parts {
-            if let Err(e) = file.write_all(part) {
-                drop(file);
-                let _ = fs::remove_file(temp_path);
-                return Err(e);
-            }
+        let write_res = if parts.len() <= 2 {
+            parts.iter().try_for_each(|&part| file.write_all(part))
+        } else {
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
+            parts
+                .iter()
+                .try_for_each(|&part| writer.write_all(part))
+                .and_then(|()| writer.flush())
+        };
+        if let Err(e) = write_res {
+            drop(file);
+            let _ = fs::remove_file(temp_path);
+            return Err(e);
         }
         if let Some(ns) = set_mtime_nanos {
             let _ = file.set_modified(UNIX_EPOCH + Duration::from_nanos(ns));
@@ -3489,30 +3530,8 @@ impl Cache {
     /// cleanly handling Windows file attributes without touching unrelated files in `self.root`
     /// or `.maintenance.lock`.
     pub fn clean(&self) -> Result<(), CacheError> {
+        // `Cache` and `PackStore` share `<root>/.maintenance.lock` when their roots coincide.
         let _maint = self.acquire_maintenance_exclusive()?;
-        // Strict lock order: Cache maintenance lock before PackStore maintenance lock.
-        // Coordinates with active PackStore writers when `RNPM_STORE_DIR` coincides with the cache root.
-        let pack_lock_path = crate::pack_store::PackStore::maintenance_lock_path_for(&self.root);
-        let _pack_maint = if pack_lock_path != self.maintenance_lock.path() {
-            match MaintenanceLockGuard::acquire_exclusive_timeout(&pack_lock_path, self.lock_timeout)
-            {
-                Ok(guard) => Some(guard),
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    return Err(CacheError::LockFailed(pack_lock_path.display().to_string()));
-                }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::PermissionDenied
-                        && !self.root.join("packs").exists()
-                        && !self.root.join("cas").exists()
-                        && !self.root.join("linked").exists() =>
-                {
-                    None
-                }
-                Err(e) => return Err(CacheError::Io(e)),
-            }
-        } else {
-            None
-        };
         let targets = [
             self.root.join("_cacache"),
             self.root.join("content-v2"),

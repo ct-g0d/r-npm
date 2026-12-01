@@ -18,7 +18,7 @@ pub use error::{CacheError, PackError};
 pub use index::IndexEntry;
 pub use lock::{CacheLock, MaintenanceLockGuard};
 pub use pack_store::{
-    CasWriteJob, DecodedPackage, PackFileEntry, PackIndex, PackInputFile, PackSlabEntry,
+    CasWriteJob, DecodedPackage, PackFileEntry, PackIndex, PackInputFile,
     PackStore, PackagePack, COUNT_LINK_FAIL, COUNT_LINK_OK, PACK_ALIGNMENT, TIME_CAS_WRITE,
     TIME_EXTRACT_CAS_WRITE, TIME_EXTRACT_DIRS, TIME_EXTRACT_LINK, TIME_GZ_PARSE, TIME_PACK_WRITE,
 };

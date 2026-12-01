@@ -709,6 +709,60 @@ impl MaintenanceLockGuard {
         Self::acquire_exclusive_timeout(path, CacheLock::DEFAULT_TIMEOUT)
     }
 
+    /// Release an exclusive lock and, if no other in-process leases or waiters exist,
+    /// close the cached handle and attempt to remove `lock_path` and `root` atomically
+    /// under the coordinator mutex so concurrent writers cannot race with `remove_dir`.
+    pub fn release_exclusive_and_try_remove_root(
+        mut self,
+        lock_path: &Path,
+        root: &Path,
+    ) -> std::io::Result<()> {
+        debug_assert!(self.is_exclusive);
+        thread_depths_dec(self.lock_id, self.is_exclusive);
+
+        let mut guard = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.excl_leases = guard.excl_leases.saturating_sub(1);
+        let remove_res = if guard.excl_leases == 0 && guard.shared_leases == 0 {
+            if guard.os_mode != OsLockMode::None {
+                if let Some(ref file) = guard.file {
+                    let _ = file.unlock();
+                }
+                guard.os_mode = OsLockMode::None;
+            }
+            if guard.pending_excl == 0 {
+                // Close cached handle while holding the coordinator mutex so no in-process
+                // thread can enter `acquire_shared` while we unlink `.maintenance.lock` and `root`.
+                guard.file = None;
+                let _ = std::fs::remove_file(lock_path);
+                match std::fs::remove_dir(root) {
+                    Ok(()) => Ok(()),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound
+                                | std::io::ErrorKind::DirectoryNotEmpty
+                                | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        self.entry.condvar.notify_all();
+        drop(guard);
+
+        // Prevent `Drop` from double-decrementing after manual release.
+        self.lock_id = 0;
+        std::mem::forget(self);
+        remove_res
+    }
+
     /// Acquire an exclusive maintenance lock with a bounded timeout.
     pub fn acquire_exclusive_timeout(
         path: &Path,
