@@ -107,11 +107,12 @@ fn run_list_inner(
     let has_problems = problems.iter().any(|p| !p.starts_with("extraneous:"));
 
     if options.json {
-        let json_val = format_tree_json(&root_node, effective_depth, options.long);
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&ordered_node_json(json_val, &root_node))?
-        );
+        use std::io::Write;
+        let mut buf = Vec::with_capacity(4096);
+        write_tree_json(&mut buf, &root_node, effective_depth, options.long)?;
+        buf.push(b'\n');
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&buf)?;
     } else if options.parseable {
         let mut paths = Vec::new();
         let mut seen_paths = HashSet::new();
@@ -145,7 +146,463 @@ fn run_list_inner(
     }
 }
 
+fn find_first_missing(root: &InspectedNode, max_depth: usize) -> Option<*const InspectedNode> {
+    let mut queue = std::collections::VecDeque::from([(root, 0usize)]);
+    while let Some((parent, depth)) = queue.pop_front() {
+        let mut children: Vec<_> = parent.dependencies.values().collect();
+        if children.len() > 1 {
+            children.sort_by(|a, b| {
+                a.pkgid
+                    .as_deref()
+                    .unwrap_or(&a.name)
+                    .cmp(b.pkgid.as_deref().unwrap_or(&b.name))
+            });
+        }
+        for child in children {
+            if child.missing {
+                return Some(child as *const InspectedNode);
+            }
+            if depth < max_depth && !child.deduped && !child.missing {
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Streams the dependency tree directly as pretty JSON without building intermediate
+/// `serde_json::Value` or `OrderedJsonValue` DOM trees.
+pub(crate) fn write_tree_json<W: std::io::Write>(
+    writer: W,
+    root: &InspectedNode,
+    max_depth: usize,
+    long: bool,
+) -> serde_json::Result<()> {
+    let first_missing = find_first_missing(root, max_depth);
+    serde_json::to_writer_pretty(
+        writer,
+        &StreamRootJson {
+            root,
+            max_depth,
+            long,
+            first_missing,
+        },
+    )
+}
+
+struct StreamRootJson<'a> {
+    root: &'a InspectedNode,
+    max_depth: usize,
+    long: bool,
+    first_missing: Option<*const InspectedNode>,
+}
+
+struct StreamChildJson<'a> {
+    node: &'a InspectedNode,
+    max_depth: usize,
+    current_depth: usize,
+    long: bool,
+    first_missing: Option<*const InspectedNode>,
+}
+
+struct StreamSortedDeps<'a> {
+    node: &'a InspectedNode,
+    max_depth: usize,
+    next_depth: usize,
+    long: bool,
+    first_missing: Option<*const InspectedNode>,
+}
+
+struct StreamErrorObj<'a> {
+    problems: &'a [String],
+}
+
+impl serde::Serialize for StreamErrorObj<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let summary = self.problems.join("\n");
+        let mut map = serializer.serialize_map(Some(3))?;
+        map.serialize_entry("code", "ELSPROBLEMS")?;
+        map.serialize_entry("summary", &summary)?;
+        map.serialize_entry("detail", "")?;
+        map.end()
+    }
+}
+
+impl serde::Serialize for StreamSortedDeps<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let children = sorted_dependencies(self.node);
+        let mut map = serializer.serialize_map(Some(children.len()))?;
+        for (name, child) in children {
+            map.serialize_entry(
+                name,
+                &StreamChildJson {
+                    node: child,
+                    max_depth: self.max_depth,
+                    current_depth: self.next_depth,
+                    long: self.long,
+                    first_missing: self.first_missing,
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
+fn serialize_long_node<'a, S: serde::Serializer>(
+    serializer: S,
+    node: &'a InspectedNode,
+    is_root: bool,
+    show_children: bool,
+    deps_ctx: (usize, usize, Option<*const InspectedNode>),
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let (max_depth, next_depth, first_missing) = deps_ctx;
+    let loaded_raw: Option<Value> = if node.raw_manifest.is_some() {
+        None
+    } else if let Some(p) = &node.path {
+        std::fs::read_to_string(p.join("package.json"))
+            .ok()
+            .and_then(|c| serde_json::from_str(&c).ok())
+    } else {
+        None
+    };
+    let raw_obj = node
+        .raw_manifest
+        .as_ref()
+        .or(loaded_raw.as_ref())
+        .and_then(Value::as_object);
+
+    let has_path = node.path.is_some();
+    let path_str = node.path.as_ref().map(|p| p.display().to_string());
+    let has_error = is_root && node.problems.iter().any(|p| !p.starts_with("extraneous:"));
+    let empty_obj = serde_json::Map::new();
+
+    let mut merged_deps: Option<serde_json::Map<String, Value>> = None;
+    if let Some(raw) = raw_obj {
+        let mut deps = raw
+            .get("dependencies")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(optional) = raw.get("optionalDependencies").and_then(Value::as_object) {
+            deps.extend(optional.clone());
+        }
+        merged_deps = Some(deps);
+    }
+
+    let mut map = serializer.serialize_map(None)?;
+    let mut emitted: HashSet<&'a str> = HashSet::new();
+
+    let mut emit_key = |key: &'a str| -> Result<(), S::Error> {
+        if !emitted.insert(key) {
+            return Ok(());
+        }
+        match key {
+            "version" => {
+                if let Some(v) = &node.version {
+                    return map.serialize_entry("version", v);
+                }
+            }
+            "resolved" => {
+                if !is_root {
+                    if let Some(r) = &node.resolved {
+                        return map.serialize_entry("resolved", r);
+                    }
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("resolved")) {
+                    return map.serialize_entry("resolved", v);
+                }
+            }
+            "overridden" => {
+                if !is_root {
+                    return map.serialize_entry("overridden", &node.overridden);
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("overridden")) {
+                    return map.serialize_entry("overridden", v);
+                }
+            }
+            "name" => {
+                if is_root {
+                    return map.serialize_entry("name", &node.name);
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("name")) {
+                    return map.serialize_entry("name", v);
+                }
+            }
+            "_id" => {
+                if let Some(id) = &node.id {
+                    return map.serialize_entry("_id", id);
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("_id")) {
+                    return map.serialize_entry("_id", v);
+                }
+            }
+            "extraneous" => {
+                return map.serialize_entry("extraneous", &node.extraneous);
+            }
+            "path" => {
+                if let Some(ps) = &path_str {
+                    return map.serialize_entry("path", ps);
+                }
+            }
+            "_dependencies" => {
+                if let Some(deps) = &merged_deps {
+                    return map.serialize_entry("_dependencies", deps);
+                }
+            }
+            "devDependencies" => {
+                if let Some(v) = raw_obj.and_then(|r| r.get("devDependencies")) {
+                    return map.serialize_entry("devDependencies", v);
+                }
+                if raw_obj.is_some() {
+                    return map.serialize_entry("devDependencies", &empty_obj);
+                }
+            }
+            "peerDependencies" => {
+                if let Some(v) = raw_obj.and_then(|r| r.get("peerDependencies")) {
+                    return map.serialize_entry("peerDependencies", v);
+                }
+                if raw_obj.is_some() {
+                    return map.serialize_entry("peerDependencies", &empty_obj);
+                }
+            }
+            "invalid" => {
+                if !is_root {
+                    if let Some(inv) = &node.invalid {
+                        return map.serialize_entry("invalid", inv);
+                    }
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("invalid")) {
+                    return map.serialize_entry("invalid", v);
+                }
+            }
+            "deduped" => {
+                if !is_root && node.deduped {
+                    return map.serialize_entry("deduped", &true);
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("deduped")) {
+                    return map.serialize_entry("deduped", v);
+                }
+            }
+            "description" => {
+                if let Some(desc) = &node.description {
+                    return map.serialize_entry("description", desc);
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("description")) {
+                    return map.serialize_entry("description", v);
+                }
+            }
+            "license" => {
+                if let Some(lic) = &node.license {
+                    return map.serialize_entry("license", lic);
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("license")) {
+                    return map.serialize_entry("license", v);
+                }
+            }
+            "problems" => {
+                if !node.problems.is_empty() {
+                    return map.serialize_entry("problems", &node.problems);
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("problems")) {
+                    return map.serialize_entry("problems", v);
+                }
+            }
+            "dependencies" => {
+                if show_children {
+                    return map.serialize_entry(
+                        "dependencies",
+                        &StreamSortedDeps {
+                            node,
+                            max_depth,
+                            next_depth,
+                            long: true,
+                            first_missing,
+                        },
+                    );
+                }
+            }
+            "error" => {
+                if has_error {
+                    return map.serialize_entry(
+                        "error",
+                        &StreamErrorObj {
+                            problems: &node.problems,
+                        },
+                    );
+                }
+                if let Some(v) = raw_obj.and_then(|r| r.get("error")) {
+                    return map.serialize_entry("error", v);
+                }
+            }
+            other => {
+                if let Some(v) = raw_obj.and_then(|r| r.get(other)) {
+                    return map.serialize_entry(other, v);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for key in ["version", "resolved", "overridden", "name"] {
+        emit_key(key)?;
+    }
+    if has_path {
+        if let Some(raw) = node.raw_manifest.as_ref().and_then(Value::as_object) {
+            for key in raw.keys().map(String::as_str).filter(|k| *k != "dependencies") {
+                emit_key(key)?;
+            }
+        }
+        for key in [
+            "_id",
+            "extraneous",
+            "path",
+            "_dependencies",
+            "devDependencies",
+            "peerDependencies",
+        ] {
+            emit_key(key)?;
+        }
+    }
+    for key in [
+        "required",
+        "missing",
+        "extraneous",
+        "invalid",
+        "deduped",
+        "description",
+        "license",
+        "problems",
+        "dependencies",
+        "error",
+    ] {
+        emit_key(key)?;
+    }
+    map.end()
+}
+
+impl serde::Serialize for StreamRootJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        if self.long {
+            return serialize_long_node(
+                serializer,
+                self.root,
+                true,
+                true,
+                (self.max_depth, 0, self.first_missing),
+            );
+        }
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &self.root.version {
+            map.serialize_entry("version", v)?;
+        }
+        map.serialize_entry("name", &self.root.name)?;
+        if !self.root.problems.is_empty() {
+            map.serialize_entry("problems", &self.root.problems)?;
+        }
+        map.serialize_entry(
+            "dependencies",
+            &StreamSortedDeps {
+                node: self.root,
+                max_depth: self.max_depth,
+                next_depth: 0,
+                long: false,
+                first_missing: self.first_missing,
+            },
+        )?;
+        if self
+            .root
+            .problems
+            .iter()
+            .any(|p| !p.starts_with("extraneous:"))
+        {
+            map.serialize_entry(
+                "error",
+                &StreamErrorObj {
+                    problems: &self.root.problems,
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
+impl serde::Serialize for StreamChildJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let node = self.node;
+        if node.missing {
+            if node.optional {
+                return serializer.serialize_map(Some(0))?.end();
+            }
+            let mut map = serializer.serialize_map(None)?;
+            if self
+                .first_missing
+                .is_some_and(|first| std::ptr::eq(first, node))
+            {
+                map.serialize_entry("required", node.required.as_deref().unwrap_or("*"))?;
+            }
+            map.serialize_entry("missing", &true)?;
+            if !node.problems.is_empty() {
+                map.serialize_entry("problems", &node.problems)?;
+            }
+            return map.end();
+        }
+
+        let show_children =
+            self.current_depth < self.max_depth && !node.deduped && !node.dependencies.is_empty();
+
+        if self.long {
+            return serialize_long_node(
+                serializer,
+                node,
+                false,
+                show_children,
+                (self.max_depth, self.current_depth + 1, self.first_missing),
+            );
+        }
+
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(v) = &node.version {
+            map.serialize_entry("version", v)?;
+        }
+        if let Some(r) = &node.resolved {
+            map.serialize_entry("resolved", r)?;
+        }
+        map.serialize_entry("overridden", &node.overridden)?;
+        if node.extraneous {
+            map.serialize_entry("extraneous", &true)?;
+        }
+        if let Some(inv) = &node.invalid {
+            map.serialize_entry("invalid", inv)?;
+        }
+        if node.deduped {
+            map.serialize_entry("deduped", &true)?;
+        }
+        if !node.problems.is_empty() {
+            map.serialize_entry("problems", &node.problems)?;
+        }
+        if show_children {
+            map.serialize_entry(
+                "dependencies",
+                &StreamSortedDeps {
+                    node,
+                    max_depth: self.max_depth,
+                    next_depth: self.current_depth + 1,
+                    long: false,
+                    first_missing: self.first_missing,
+                },
+            )?;
+        }
+        map.end()
+    }
+}
+
 /// Preserve npm's field order without changing serde_json's workspace-wide map type.
+#[cfg(test)]
 fn ordered_node_json(
     value: Value,
     node: &InspectedNode,
@@ -1315,5 +1772,107 @@ mod tests {
             &scoped_node,
             "@types/node"
         ));
+    }
+
+    #[test]
+    fn test_streaming_json_matches_ordered_dom_parity() {
+        let mut root =
+            InspectedNode::new_root("app".into(), Some("1.0.0".into()), Path::new("/app"));
+        root.description = Some("Root app".into());
+        root.license = Some("MIT".into());
+        root.raw_manifest = Some(serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "description": "Root app",
+            "license": "MIT",
+            "dependencies": {
+                "alpha": "^1.0.0",
+                "zeta": "^2.0.0"
+            },
+            "optionalDependencies": {
+                "opt-a": "^1.0.0"
+            }
+        }));
+
+        let mut alpha = InspectedNode::new_root(
+            "alpha".into(),
+            Some("1.2.3".into()),
+            Path::new("/app/node_modules/alpha"),
+        );
+        alpha.resolved = Some("https://registry.npmjs.org/alpha/-/alpha-1.2.3.tgz".into());
+        alpha.overridden = true;
+        alpha.description = Some("Alpha pkg".into());
+        alpha.license = Some("ISC".into());
+        alpha.raw_manifest = Some(serde_json::json!({
+            "name": "alpha",
+            "version": "1.2.3",
+            "customField": "keep-order",
+            "description": "Alpha pkg",
+            "license": "ISC",
+            "dependencies": {
+                "nested": "^1.0.0"
+            }
+        }));
+
+        let mut nested = InspectedNode::new_root(
+            "nested".into(),
+            Some("1.0.0".into()),
+            Path::new("/app/node_modules/alpha/node_modules/nested"),
+        );
+        nested.deduped = true;
+        alpha.dependencies.insert("nested".into(), nested);
+
+        let mut ext = InspectedNode::new_root(
+            "extra-pkg".into(),
+            Some("0.1.0".into()),
+            Path::new("/app/node_modules/extra-pkg"),
+        );
+        ext.extraneous = true;
+        ext.problems
+            .push("extraneous: extra-pkg@0.1.0 /app/node_modules/extra-pkg".into());
+
+        let mut inv = InspectedNode::new_root(
+            "zeta".into(),
+            Some("1.0.0".into()),
+            Path::new("/app/node_modules/zeta"),
+        );
+        inv.invalid = Some("\"^2.0.0\" from the root project".into());
+        inv.problems
+            .push("invalid: zeta@1.0.0 /app/node_modules/zeta".into());
+
+        let mut miss = InspectedNode::new_root("missing-dep".into(), None, Path::new(""));
+        miss.missing = true;
+        miss.required = Some("^3.0.0".into());
+        miss.problems
+            .push("missing: missing-dep@^3.0.0, required by app@1.0.0".into());
+
+        let mut opt_miss = InspectedNode::new_root("opt-a".into(), None, Path::new(""));
+        opt_miss.missing = true;
+        opt_miss.optional = true;
+        opt_miss.required = Some("^1.0.0".into());
+
+        root.dependencies.insert("alpha".into(), alpha);
+        root.dependencies.insert("extra-pkg".into(), ext);
+        root.dependencies.insert("zeta".into(), inv);
+        root.dependencies.insert("missing-dep".into(), miss);
+        root.dependencies.insert("opt-a".into(), opt_miss);
+
+        let mut problems = Vec::new();
+        let mut seen = HashSet::new();
+        collect_problems(&root, &mut problems, &mut seen);
+        root.problems = problems;
+
+        for (depth, long) in [(0, false), (usize::MAX, false), (0, true), (usize::MAX, true)] {
+            let expected = serde_json::to_string_pretty(&ordered_node_json(
+                format_tree_json(&root, depth, long),
+                &root,
+            ))
+            .unwrap();
+            let mut streamed = Vec::new();
+            write_tree_json(&mut streamed, &root, depth, long).unwrap();
+            let actual = String::from_utf8(streamed).unwrap();
+            assert_eq!(actual, expected, "mismatch at depth={depth}, long={long}");
+        }
     }
 }

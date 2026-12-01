@@ -235,3 +235,144 @@ fn test_tree_bom_package_json() {
     assert_eq!(json["name"], "bom-test");
     assert_eq!(json["version"], "1.2.3");
 }
+
+#[test]
+fn ls_all_json_key_order_long_omit_problems_and_workspaces_parity() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "ls-parity-app",
+  "version": "1.0.0",
+  "description": "Root parity app",
+  "license": "MIT",
+  "workspaces": ["packages/*"],
+  "dependencies": {
+    "pkg-a": "^1.0.0",
+    "pkg-invalid": "^2.0.0",
+    "pkg-missing": "^1.0.0"
+  },
+  "devDependencies": {
+    "pkg-dev": "^1.0.0"
+  }
+}"#,
+    )
+    .unwrap();
+
+    // Workspace member linked into node_modules
+    let ws_a = root.join("packages/ws-a");
+    fs::create_dir_all(&ws_a).unwrap();
+    fs::write(
+        ws_a.join("package.json"),
+        r#"{"name":"ws-a","version":"1.0.0","description":"Workspace A"}"#,
+    )
+    .unwrap();
+
+    let nm = root.join("node_modules");
+    fs::create_dir_all(nm.join("pkg-a/node_modules/nested-b")).unwrap();
+    fs::write(
+        nm.join("pkg-a/package.json"),
+        r#"{"name":"pkg-a","version":"1.2.0","description":"Package A","license":"ISC","dependencies":{"nested-b":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        nm.join("pkg-a/node_modules/nested-b/package.json"),
+        r#"{"name":"nested-b","version":"1.0.1"}"#,
+    )
+    .unwrap();
+
+    fs::create_dir_all(nm.join("pkg-invalid")).unwrap();
+    fs::write(
+        nm.join("pkg-invalid/package.json"),
+        r#"{"name":"pkg-invalid","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    fs::create_dir_all(nm.join("pkg-dev")).unwrap();
+    fs::write(
+        nm.join("pkg-dev/package.json"),
+        r#"{"name":"pkg-dev","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    fs::create_dir_all(nm.join("pkg-extra")).unwrap();
+    fs::write(
+        nm.join("pkg-extra/package.json"),
+        r#"{"name":"pkg-extra","version":"0.9.0"}"#,
+    )
+    .unwrap();
+
+    rnpm_fs::create_junction(&nm.join("ws-a"), &ws_a).unwrap();
+
+    // 1. ls --all --json (problems exist -> exit 1)
+    let out = Command::new(env!("CARGO_BIN_EXE_rnpm"))
+        .current_dir(root)
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false")
+        .args(["ls", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let val: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let root_keys: Vec<&String> = val.as_object().unwrap().keys().collect();
+    assert_eq!(
+        root_keys,
+        vec!["version", "name", "problems", "dependencies", "error"]
+    );
+    let dep_keys: Vec<&String> = val["dependencies"].as_object().unwrap().keys().collect();
+    assert_eq!(
+        dep_keys,
+        vec![
+            "pkg-a",
+            "pkg-dev",
+            "pkg-extra",
+            "pkg-invalid",
+            "pkg-missing",
+            "ws-a"
+        ]
+    );
+    assert_eq!(
+        val["dependencies"]["pkg-a"]["dependencies"]["nested-b"]["version"],
+        "1.0.1"
+    );
+    assert_eq!(val["dependencies"]["pkg-extra"]["extraneous"], true);
+    assert!(val["dependencies"]["pkg-invalid"]["invalid"].is_string());
+    assert_eq!(val["dependencies"]["pkg-missing"]["missing"], true);
+    assert_eq!(val["dependencies"]["pkg-missing"]["required"], "^1.0.0");
+    assert_eq!(val["dependencies"]["ws-a"]["version"], "1.0.0");
+
+    // 2. ls --all --long --json
+    let out_long = Command::new(env!("CARGO_BIN_EXE_rnpm"))
+        .current_dir(root)
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false")
+        .args(["ls", "--all", "--long", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out_long.status.code(), Some(1));
+    let val_long: serde_json::Value = serde_json::from_slice(&out_long.stdout).unwrap();
+    assert_eq!(val_long["description"], "Root parity app");
+    assert_eq!(val_long["license"], "MIT");
+    assert_eq!(val_long["dependencies"]["pkg-a"]["description"], "Package A");
+    assert_eq!(val_long["dependencies"]["pkg-a"]["license"], "ISC");
+    assert_eq!(
+        val_long["dependencies"]["pkg-a"]["_dependencies"]["nested-b"],
+        "^1.0.0"
+    );
+    assert_eq!(val_long["dependencies"]["pkg-a"]["_id"], "pkg-a@1.2.0");
+
+    // 3. ls --all --omit=dev --json (pkg-dev becomes extraneous!)
+    let out_omit = Command::new(env!("CARGO_BIN_EXE_rnpm"))
+        .current_dir(root)
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false")
+        .args(["ls", "--all", "--omit=dev", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out_omit.status.code(), Some(1));
+    let val_omit: serde_json::Value = serde_json::from_slice(&out_omit.stdout).unwrap();
+    assert_eq!(val_omit["dependencies"]["pkg-dev"]["extraneous"], true);
+}
