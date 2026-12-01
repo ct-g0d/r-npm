@@ -701,11 +701,16 @@ fn load_package_manifest(
                         .as_ref()
                         .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
                 });
+            let raw_text = if content.len() == clean.len() {
+                Some(content)
+            } else {
+                Some(clean.to_string())
+            };
             return LoadedPackageManifest {
                 slim_manifest,
                 long_meta,
                 raw_json,
-                raw_text: Some(content),
+                raw_text,
                 version,
             };
         }

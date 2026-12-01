@@ -239,10 +239,57 @@ struct SlimPruneManifest {
 }
 
 impl SlimPruneManifest {
+    fn from_value(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let extract_str_map = |key: &str| -> std::collections::BTreeMap<String, String> {
+            obj.get(key)
+                .and_then(serde_json::Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let bundled_dependencies = obj
+            .get("bundledDependencies")
+            .or_else(|| obj.get("bundleDependencies"))
+            .and_then(|v| match v {
+                serde_json::Value::Bool(b) => {
+                    Some(rnpm_core::manifest::BundledDependencies::Boolean(*b))
+                }
+                serde_json::Value::Array(arr) => Some(rnpm_core::manifest::BundledDependencies::List(
+                    arr.iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect(),
+                )),
+                _ => None,
+            });
+        Some(Self {
+            name: obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            version: obj
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            dependencies: extract_str_map("dependencies"),
+            optional_dependencies: extract_str_map("optionalDependencies"),
+            peer_dependencies: extract_str_map("peerDependencies"),
+            bundled_dependencies,
+        })
+    }
+
     fn from_file_readonly(path: &Path) -> Option<Self> {
         let bytes = std::fs::read(path).ok()?;
         let clean = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-        serde_json::from_slice::<Self>(clean).ok()
+        match serde_json::from_slice::<Self>(clean) {
+            Ok(slim) => Some(slim),
+            Err(_) => serde_json::from_slice::<serde_json::Value>(clean)
+                .ok()
+                .and_then(|v| Self::from_value(&v)),
+        }
     }
 
     fn bundled_package_names(&self) -> Vec<String> {
@@ -403,6 +450,11 @@ fn analyze_reachability_internal(
         for name in manifest.peer_dependencies.keys() {
             root_dep_names.insert(name.clone());
         }
+    }
+
+    // Include root bundledDependencies / bundleDependencies
+    for name in manifest.bundled_package_names() {
+        root_dep_names.insert(name);
     }
 
     // Include workspace members if any are linked in node_modules
@@ -943,6 +995,11 @@ pub fn try_single_pass_prune_analysis(
         .map(|(i, p)| (p.as_str(), i))
         .collect();
 
+    let junction_set: HashSet<&str> = inventory
+        .junction_prefixes
+        .iter()
+        .map(String::as_str)
+        .collect();
     let platform_skipped =
         crate::lockfile_platform_skipped_packages(lockfile, &rnpm_solver::Platform::current());
     for (key, pkg) in &lockfile.packages {
@@ -961,14 +1018,21 @@ pub fn try_single_pass_prune_analysis(
         let Some(&idx) = discovered_idx.get(key.as_str()) else {
             return Ok(None);
         };
+        let is_link_on_disk = junction_set.contains(key.as_str());
         if pkg.link == Some(true) {
-            let is_link_on_disk = inventory.junction_prefixes.iter().any(|j| j == key);
             if !is_link_on_disk || inventory.discovered_manifests[idx].is_none() {
                 return Ok(None);
             }
-        } else if !inventory.discovered_manifests[idx]
-            .as_ref()
-            .is_some_and(|m| m.version == pkg.version)
+        } else if is_link_on_disk
+            || !inventory.discovered_manifests[idx]
+                .as_ref()
+                .is_some_and(|m| {
+                    m.version == pkg.version
+                        && pkg
+                            .name
+                            .as_deref()
+                            .is_none_or(|ln| m.name.as_deref() == Some(ln))
+                })
         {
             return Ok(None);
         }
@@ -1646,5 +1710,100 @@ mod tests {
         fs::remove_dir_all(&target).unwrap();
         let res_dangling = try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &lock).unwrap();
         assert!(res_dangling.is_none());
+    }
+
+    #[test]
+    fn test_slim_prune_manifest_fallback_and_root_bundled_deps() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{
+              "name": "bundled-quirky-root",
+              "version": "1.0.0",
+              "dependencies": { "quirky": "1.0.0" },
+              "bundledDependencies": ["root-bundled"]
+            }"#,
+        )
+        .unwrap();
+
+        let nm = root.join("node_modules");
+        for (rel, json) in [
+            (
+                "quirky",
+                r#"{"name":"quirky","version":"1.0.0","dependencies":{"keep-sub":"1.0.0","bad":null},"bundledDependencies":["keep-bundled",123]}"#,
+            ),
+            ("keep-sub", r#"{"name":"keep-sub","version":"1.0.0"}"#),
+            ("keep-bundled", r#"{"name":"keep-bundled","version":"1.0.0"}"#),
+            ("root-bundled", r#"{"name":"root-bundled","version":"1.0.0"}"#),
+            ("extra-pkg", r#"{"name":"extra-pkg","version":"1.0.0"}"#),
+        ] {
+            let dir = nm.join(rel);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("package.json"), json).unwrap();
+        }
+
+        let analysis = discover_extraneous_packages(root, &PruneOptions::new(root)).unwrap();
+        assert_eq!(analysis.extraneous_paths(), vec!["node_modules/extra-pkg"]);
+    }
+
+    #[test]
+    fn test_single_pass_prune_falls_back_on_unexpected_link_or_name_mismatch() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"mismatch-root","version":"1.0.0","dependencies":{"pkg-a":"1.0.0","alias-pkg":"npm:real-pkg@1.0.0"}}"#,
+        )
+        .unwrap();
+        let lock = LockfileV3::from_json_str_readonly(
+            r#"{
+              "name": "mismatch-root",
+              "version": "1.0.0",
+              "lockfileVersion": 3,
+              "requires": true,
+              "packages": {
+                "": { "name": "mismatch-root", "version": "1.0.0", "dependencies": { "pkg-a": "1.0.0", "alias-pkg": "npm:real-pkg@1.0.0" } },
+                "node_modules/pkg-a": { "version": "1.0.0" },
+                "node_modules/alias-pkg": { "name": "real-pkg", "version": "1.0.0" }
+              }
+            }"#,
+        )
+        .unwrap();
+        let manifest = Manifest::from_file_readonly(root.join("package.json")).unwrap();
+        let nm = root.join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+
+        // 1. Unexpected junction where lockfile expects a non-link directory -> fallback
+        let target = root.join("target-a");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("package.json"), r#"{"name":"pkg-a","version":"1.0.0"}"#).unwrap();
+        rnpm_fs::create_junction(&nm.join("pkg-a"), &target).unwrap();
+        fs::create_dir_all(nm.join("alias-pkg")).unwrap();
+        fs::write(nm.join("alias-pkg/package.json"), r#"{"name":"real-pkg","version":"1.0.0"}"#).unwrap();
+        assert!(
+            try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &lock)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Real directory for pkg-a, but wrong package name inside alias-pkg -> fallback
+        rnpm_fs::remove_junction(&nm.join("pkg-a")).unwrap();
+        fs::create_dir_all(nm.join("pkg-a")).unwrap();
+        fs::write(nm.join("pkg-a/package.json"), r#"{"name":"pkg-a","version":"1.0.0"}"#).unwrap();
+        fs::write(nm.join("alias-pkg/package.json"), r#"{"name":"other-pkg","version":"1.0.0"}"#).unwrap();
+        assert!(
+            try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &lock)
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Correct directory & alias name -> single-pass succeeds
+        fs::write(nm.join("alias-pkg/package.json"), r#"{"name":"real-pkg","version":"1.0.0"}"#).unwrap();
+        assert!(
+            try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &lock)
+                .unwrap()
+                .is_some()
+        );
     }
 }

@@ -1982,4 +1982,47 @@ mod tests {
         assert!(actual.contains("\"_integrity\""));
         assert!(actual.contains("\\nline2\\t\\\"quoted\\\"\\\\slash 日本語 🚀"));
     }
+
+    #[test]
+    fn test_streaming_json_handles_dependency_cycles() {
+        let tmp = tempdir().unwrap();
+        let root_dir = tmp.path();
+        std::fs::write(
+            root_dir.join("package.json"),
+            r#"{"name":"cycle-app","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        for (name, dep) in [("a", "b"), ("b", "a")] {
+            let dir = root_dir.join("node_modules").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0","dependencies":{{"{dep}":"^1.0.0"}}}}"#),
+            )
+            .unwrap();
+        }
+
+        for long in [false, true] {
+            let tree = crate::inspect_tree::build_dependency_tree_with_raw(
+                root_dir,
+                &TreeOptions::default(),
+                long,
+            )
+            .unwrap();
+            let expected = serde_json::to_string_pretty(&ordered_node_json(
+                format_tree_json(&tree, usize::MAX, long),
+                &tree,
+            ))
+            .unwrap();
+            let mut streamed = Vec::new();
+            write_tree_json(&mut streamed, &tree, usize::MAX, long).unwrap();
+            let actual = String::from_utf8(streamed).unwrap();
+            assert_eq!(actual, expected, "cycle mismatch for long={long}");
+            let parsed: Value = serde_json::from_str(&actual).unwrap();
+            assert_eq!(
+                parsed["dependencies"]["a"]["dependencies"]["b"]["dependencies"]["a"]["deduped"],
+                true
+            );
+        }
+    }
 }

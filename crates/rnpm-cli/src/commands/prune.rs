@@ -67,6 +67,8 @@ fn can_attempt_single_pass(args: &PruneCommandArgs, config: &rnpm_config::Config
         || config.get_bool("legacy_bundling").unwrap_or(false)
         || config.get_bool("global-style").unwrap_or(false)
         || config.get_bool("global_style").unwrap_or(false)
+        || config.get_bool("install-links").unwrap_or(false)
+        || config.get_bool("install_links").unwrap_or(false)
         || config
             .get("lockfile-version")
             .is_some_and(|v| v.trim() != "3")
