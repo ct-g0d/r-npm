@@ -529,9 +529,11 @@ unsafe fn hash_4_streams_avx2(streams: [ArenaStream<'_>; 4]) -> [[u8; 16]; 4] {
 // ---------------------------------------------------------------------------
 // Bounded in-memory & persistent plan cache.
 
-const ISOLATED_PLAN_CACHE_VERSION: &str = "rnpm:isolated-plan:v2";
+const ISOLATED_PLAN_CACHE_VERSION: &str = "rnpm:isolated-plan:v3";
 const IN_MEMORY_PLAN_CACHE_MAX_ENTRIES: usize = 16;
 const IN_MEMORY_PLAN_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const PERSISTENT_PLAN_CACHE_MIN_STORES: usize = 32;
+const PERSISTENT_PLAN_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const PARALLEL_KEY_THRESHOLD: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -772,12 +774,13 @@ fn plan_cache_key(
         None => hasher.update([0]),
     }
 
-    // Layout & omit options
+    // Layout, omit options & host case-sensitivity collision policy
     hasher.update([
         u8::from(omit.dev),
         u8::from(omit.optional),
         u8::from(omit.peer),
         u8::from(ctx.bin_links),
+        u8::from(cfg!(windows)),
     ]);
     hash_str(&mut hasher, ctx.layout_strategy);
 
@@ -976,6 +979,8 @@ struct Dep {
 pub struct PlannedLink {
     pub location: String,
     pub target: String,
+    #[serde(default)]
+    pub optional: bool,
 }
 
 /// A package unpacked into the store.
@@ -1087,12 +1092,19 @@ fn should_omit(pkg: &LockfilePackage, omit: &Omit) -> bool {
         || (pkg.peer == Some(true) && omit.peer)
 }
 
-fn lookup_local_package<'a>(lock: &'a LockfileV3, loc: &str) -> Option<&'a LockfilePackage> {
+fn lookup_local_package_with_key<'a>(
+    lock: &'a LockfileV3,
+    loc: &str,
+) -> Option<(&'a str, &'a LockfilePackage)> {
     lock.packages
-        .get(loc)
+        .get_key_value(loc)
+        .map(|(k, p)| (k.as_str(), p))
         .or_else(|| {
             if loc.contains('/') {
-                lock.packages.get(&loc.replace('/', "\\"))
+                let win_loc = loc.replace('/', "\\");
+                lock.packages
+                    .get_key_value(&win_loc)
+                    .map(|(k, p)| (k.as_str(), p))
             } else {
                 None
             }
@@ -1106,8 +1118,12 @@ fn lookup_local_package<'a>(lock: &'a LockfileV3, loc: &str) -> Option<&'a Lockf
                         && p.link != Some(true)
                         && normalize_local_path(k) == loc
                 })
-                .map(|(_, p)| p)
+                .map(|(k, p)| (k.as_str(), p))
         })
+}
+
+fn lookup_local_package<'a>(lock: &'a LockfileV3, loc: &str) -> Option<&'a LockfilePackage> {
+    lookup_local_package_with_key(lock, loc).map(|(_, p)| p)
 }
 
 struct Builder<'a> {
@@ -1146,12 +1162,12 @@ impl<'a> Builder<'a> {
     /// arborist's edgesOut order: peer, peerOptional, prod, optional (and
     /// dev for a top); a later type replaces an earlier one by name.
     fn edges(&mut self, loc: &str, is_top: bool, is_root: bool) -> Vec<Dep> {
-        let Some(pkg) = lookup_local_package(self.lock, loc) else {
+        let Some((raw_key, pkg)) = lookup_local_package_with_key(self.lock, loc) else {
             return Vec::new();
         };
         let mut order: Vec<Option<&'a str>> = Vec::new();
         let mut kinds: HashMap<&'a str, (bool, usize)> = HashMap::new();
-        let manifest = self.manifests.get(loc);
+        let manifest = self.manifests.get(raw_key).or_else(|| self.manifests.get(loc));
         let mut add = |section: &str,
                        deps: Option<&'a BTreeMap<String, String>>,
                        optional: bool,
@@ -1214,18 +1230,17 @@ impl<'a> Builder<'a> {
             add("devDependencies", pkg.dev_dependencies.as_ref(), false, &|_| true);
         }
 
-        // Read `pkg.bundle_dependencies` directly without converting through `serde_json::Value`.
-        let bundled_all = matches!(
-            pkg.bundle_dependencies.as_ref(),
-            Some(BundledDependencies::Boolean(true))
-        );
+        // Read explicit bundled dependency list directly without converting through `serde_json::Value`.
+        // Preserves base planner behavior: only array `bundleDependencies` / `bundledDependencies`
+        // entries are excluded here; boolean `bundleDependencies: true` leaves ordinary lockfile
+        // packages intact unless marked `inBundle: true`.
         let bundled_list: Option<&[String]> = match pkg.bundle_dependencies.as_ref() {
             Some(BundledDependencies::List(list)) if !list.is_empty() => Some(list.as_slice()),
             _ => None,
         };
         let bundled_set: Option<HashSet<&str>> = if let Some(list) = bundled_list {
             (list.len() > 8).then(|| list.iter().map(String::as_str).collect())
-        } else if !bundled_all && pkg.bundle_dependencies.is_none() {
+        } else if pkg.bundle_dependencies.is_none() {
             pkg.extra
                 .get("bundleDependencies")
                 .or_else(|| pkg.extra.get("bundledDependencies"))
@@ -1241,9 +1256,6 @@ impl<'a> Builder<'a> {
             None
         };
         let is_bundled = |name: &str| -> bool {
-            if bundled_all {
-                return pkg.dependencies.as_ref().is_some_and(|d| d.contains_key(name));
-            }
             if let Some(ref set) = bundled_set {
                 return set.contains(name);
             }
@@ -1261,7 +1273,10 @@ impl<'a> Builder<'a> {
             let Some(&(optional, _)) = kinds.get(name) else {
                 continue;
             };
-            let Some(target) = self.resolve(loc, name) else {
+            let Some(target) = self
+                .resolve(raw_key, name)
+                .or_else(|| (raw_key != loc).then(|| self.resolve(loc, name)).flatten())
+            else {
                 continue;
             };
             out.push(Dep {
@@ -1441,11 +1456,22 @@ impl<'a> KeyGraph<'a> {
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = std::arch::is_x86_feature_detected!("avx2")
             && non_leaf.len() >= 4
-            && num_nodes <= 4096;
+            && num_nodes <= 1024;
         #[cfg(not(target_arch = "x86_64"))]
         let use_avx2 = false;
 
-        let max_workers = if use_avx2 || num_nodes > 4096 { 8 } else { 12 };
+        // Bound combined worker arena memory on very large deep graphs:
+        // 4-stream AVX2 runs only for <= 1024 nodes (small arenas); larger
+        // graphs fall back to fewer scalar workers and shrink transient spikes.
+        let max_workers = if num_nodes > 2048 {
+            2
+        } else if num_nodes > 1024 {
+            4
+        } else if use_avx2 {
+            8
+        } else {
+            12
+        };
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -1470,11 +1496,13 @@ impl<'a> KeyGraph<'a> {
                 };
                 for i in 0..4 {
                     dest.push((batch[i], digests[i]));
+                    workers[i].maybe_shrink_buffers();
                 }
                 return;
             }
             for &idx in batch {
                 dest.push((idx, workers[0].compute_digest(self, idx)));
+                workers[0].maybe_shrink_buffers();
             }
         };
 
@@ -1568,6 +1596,19 @@ impl KeyWorker {
         self.dfs(graph, start_idx, current_epoch);
 
         radix_sort_ranges(&self.arena, &mut self.ranges, &mut self.sort_stack);
+    }
+
+    fn maybe_shrink_buffers(&mut self) {
+        const MAX_RETAINED_ARENA: usize = 4 * 1024 * 1024;
+        const TARGET_RETAINED_ARENA: usize = 1024 * 1024;
+        if self.arena.capacity() > MAX_RETAINED_ARENA {
+            self.arena.clear();
+            self.arena.shrink_to(TARGET_RETAINED_ARENA);
+        }
+        if self.ranges.capacity() > 65_536 {
+            self.ranges.clear();
+            self.ranges.shrink_to(8_192);
+        }
     }
 
     fn compute_digest(&mut self, graph: &KeyGraph<'_>, start_idx: usize) -> [u8; 16] {
@@ -1918,15 +1959,19 @@ pub(crate) fn plan_with_options(
     // 3. Fresh plan computation.
     let computed = compute_plan_fresh(lock, omit, manifests);
 
-    // 4. Populate persistent cache best-effort.
+    // 4. Populate persistent cache best-effort (bounded by min-work threshold and max payload size).
     if let Some(disk_cache) = cache {
-        let envelope = CachedIsolatedPlan {
-            version: ISOLATED_PLAN_CACHE_VERSION.to_string(),
-            cache_key: cache_key.clone(),
-            plan: computed.clone(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&envelope) {
-            let _ = disk_cache.put(&cache_key, &bytes, None);
+        if computed.store.len() >= PERSISTENT_PLAN_CACHE_MIN_STORES {
+            let envelope = CachedIsolatedPlan {
+                version: ISOLATED_PLAN_CACHE_VERSION.to_string(),
+                cache_key: cache_key.clone(),
+                plan: computed.clone(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&envelope) {
+                if bytes.len() <= PERSISTENT_PLAN_CACHE_MAX_BYTES {
+                    let _ = disk_cache.put(&cache_key, &bytes, None);
+                }
+            }
         }
     }
 
@@ -2032,8 +2077,16 @@ fn compute_plan_fresh(
             let Some(target) = target_location(&dep.target) else {
                 continue;
             };
-            if location != target {
-                links.insert(location.clone(), PlannedLink { location, target });
+            if location != target && fs_path_key(&location) != fs_path_key(&target) {
+                let optional = dep.optional || store.get(&target).is_some_and(|e| e.optional);
+                links.insert(
+                    location.clone(),
+                    PlannedLink {
+                        location,
+                        target,
+                        optional,
+                    },
+                );
             }
         }
     };
@@ -2558,14 +2611,49 @@ impl crate::Installer {
             }
         }
 
-        // Link every edge with parent directory deduplication (case-insensitive on Windows).
-        let mut created_parents: HashSet<String> = HashSet::new();
+        // Validate link destinations against occupied store paths before touching disk,
+        // then create links (rejecting missing required targets and removing stale optional links).
+        let occupied_store_paths: HashMap<String, &str> = plan
+            .store
+            .iter()
+            .map(|e| (fs_path_key(&e.location), e.location.as_str()))
+            .collect();
         for link in &plan.links {
-            let target = rnpm_fs::to_verbatim_path(&project.join(&link.target));
-            if !target.exists() {
+            let loc_key = fs_path_key(&link.location);
+            if let Some(&store_loc) = occupied_store_paths.get(&loc_key) {
+                if fs_path_key(&link.target) != loc_key {
+                    anyhow::bail!(
+                        "Link '{}' (target '{}') collides with occupied store package '{}'",
+                        link.location,
+                        link.target,
+                        store_loc
+                    );
+                }
+            }
+        }
+
+        let mut created_parents: HashSet<String> = HashSet::new();
+        let mut unrealized_optional_links: HashSet<&str> = HashSet::new();
+        for link in &plan.links {
+            let loc_key = fs_path_key(&link.location);
+            if occupied_store_paths.contains_key(&loc_key) && fs_path_key(&link.target) == loc_key {
+                // Equivalent self-link to the already-unpacked store package in the same slot.
                 continue;
             }
+            let target = rnpm_fs::to_verbatim_path(&project.join(&link.target));
             let link_path = rnpm_fs::to_verbatim_path(&project.join(&link.location));
+            if !target.exists() {
+                if link.optional {
+                    remove(&project.join(&link.location));
+                    unrealized_optional_links.insert(link.location.as_str());
+                    continue;
+                }
+                anyhow::bail!(
+                    "Cannot link '{}' to nonexistent target '{}'",
+                    link.location,
+                    link.target
+                );
+            }
             if rnpm_fs::junction::junction_points_to(&link_path, &target) {
                 continue;
             }
@@ -2601,7 +2689,12 @@ impl crate::Installer {
                 .store
                 .iter()
                 .map(|e| (e.location.as_str(), e.location.as_str()))
-                .chain(plan.links.iter().map(|l| (l.location.as_str(), l.target.as_str())));
+                .chain(
+                    plan.links
+                        .iter()
+                        .filter(|l| !unrealized_optional_links.contains(l.location.as_str()))
+                        .map(|l| (l.location.as_str(), l.target.as_str())),
+                );
             for (location, target) in placed {
                 let Some(bins) = bins_of.get(target).copied().filter(|b| !b.is_empty()) else {
                     continue;
@@ -2640,7 +2733,18 @@ impl crate::Installer {
             rnpm_lifecycle::execute_dependency_hooks(&lifecycle_nodes, &opts).await?;
         }
 
-        let mut text = serde_json::to_string_pretty(&plan.hidden_lock)?;
+        let mut realized_hidden_lock = plan.hidden_lock.clone();
+        if !unrealized_optional_links.is_empty() {
+            if let Some(pkgs) = realized_hidden_lock
+                .get_mut("packages")
+                .and_then(Value::as_object_mut)
+            {
+                for loc in &unrealized_optional_links {
+                    pkgs.remove(*loc);
+                }
+            }
+        }
+        let mut text = serde_json::to_string_pretty(&realized_hidden_lock)?;
         text.push('\n');
         std::fs::write(nm_v.join(".package-lock.json"), text)?;
         Ok(added)
@@ -2975,8 +3079,13 @@ mod tests {
             &ctx,
         );
         assert!(p_unnorm.hidden_lock["packages"].get("packages/ws-b").is_some());
-        let (_, cached_bytes) = disk_cache.get(&k).unwrap().unwrap();
-        let env: CachedIsolatedPlan = serde_json::from_slice(&cached_bytes).unwrap();
+        // Small trees stay out of persistent disk cache, while CachedIsolatedPlan validation succeeds.
+        assert!(disk_cache.get(&k).unwrap().is_none());
+        let env = CachedIsolatedPlan {
+            version: ISOLATED_PLAN_CACHE_VERSION.to_string(),
+            cache_key: k.clone(),
+            plan: p_unnorm,
+        };
         assert!(validate_cached_plan(&env, &k));
     }
 
@@ -3054,6 +3163,7 @@ mod tests {
             PlannedLink {
                 location: "node_modules/Foo".to_string(),
                 target: "node_modules/.store/Foo@1.0.0-abc/node_modules/Foo".to_string(),
+                optional: false,
             },
         );
         links.insert(
@@ -3061,6 +3171,7 @@ mod tests {
             PlannedLink {
                 location: "node_modules/foo".to_string(),
                 target: "node_modules/.store/foo@1.0.0-def/node_modules/foo".to_string(),
+                optional: false,
             },
         );
         links.insert(
@@ -3068,6 +3179,7 @@ mod tests {
             PlannedLink {
                 location: "node_modules/bar".to_string(),
                 target: "node_modules/.store/bar@1.0.0-ghi/node_modules/bar".to_string(),
+                optional: false,
             },
         );
 
@@ -3430,24 +3542,59 @@ mod tests {
         assert_ne!(k_base, k_platform_changed);
         assert_ne!(k_base, k_option_changed);
 
-        // Populate persistent cache and verify hit
-        let p1 = plan_with_options(
+        // Tiny lockfile below PERSISTENT_PLAN_CACHE_MIN_STORES must NOT pollute disk cache
+        let _p_small = plan_with_options(
             &lock1,
             empty_omit(),
             &manifests_empty,
             Some(&disk_cache),
             &ctx_win,
         );
-        assert!(disk_cache.get(&k_base).unwrap().is_some());
+        assert!(disk_cache.get(&k_base).unwrap().is_none());
+
+        // Lockfile meeting PERSISTENT_PLAN_CACHE_MIN_STORES populates persistent cache
+        let mut big_pkgs = serde_json::Map::new();
+        let mut big_root_deps = serde_json::Map::new();
+        for i in 0..PERSISTENT_PLAN_CACHE_MIN_STORES {
+            let name = format!("pkg-{i}");
+            big_root_deps.insert(name.clone(), serde_json::json!("1.0.0"));
+            big_pkgs.insert(
+                format!("node_modules/{name}"),
+                serde_json::json!({
+                    "version": "1.0.0",
+                    "resolved": format!("https://r/{name}.tgz")
+                }),
+            );
+        }
+        big_pkgs.insert(
+            "".to_string(),
+            serde_json::json!({ "name": "cache-big", "dependencies": big_root_deps }),
+        );
+        let lock_big: LockfileV3 = serde_json::from_value(serde_json::json!({
+            "name": "cache-big",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": big_pkgs
+        }))
+        .unwrap();
+        let k_big = plan_cache_key(&lock_big, &empty_omit(), &manifests_empty, &ctx_win);
+        let p1 = plan_with_options(
+            &lock_big,
+            empty_omit(),
+            &manifests_empty,
+            Some(&disk_cache),
+            &ctx_win,
+        );
+        assert!(disk_cache.get(&k_big).unwrap().is_some());
 
         // Clear global in-memory cache entry by testing corrupt persistent payload fallback on a fresh key
         let mut ctx_corrupt = ctx_win.clone();
         ctx_corrupt.layout_strategy = "linked-corrupt-test";
-        let k_corrupt = plan_cache_key(&lock1, &empty_omit(), &manifests_empty, &ctx_corrupt);
+        let k_corrupt = plan_cache_key(&lock_big, &empty_omit(), &manifests_empty, &ctx_corrupt);
         disk_cache.put(&k_corrupt, b"{not-valid-json", None).unwrap();
 
         let recovered = plan_with_options(
-            &lock1,
+            &lock_big,
             empty_omit(),
             &manifests_empty,
             Some(&disk_cache),
@@ -3463,7 +3610,7 @@ mod tests {
         // Schema mismatch (wrong lockfileVersion) must also purge and recover cleanly
         let mut ctx_bad_schema = ctx_win.clone();
         ctx_bad_schema.layout_strategy = "linked-bad-schema-test";
-        let k_bad_schema = plan_cache_key(&lock1, &empty_omit(), &manifests_empty, &ctx_bad_schema);
+        let k_bad_schema = plan_cache_key(&lock_big, &empty_omit(), &manifests_empty, &ctx_bad_schema);
         let mut bad_envelope = parsed;
         bad_envelope.cache_key = k_bad_schema.clone();
         bad_envelope.plan.hidden_lock = serde_json::json!({ "lockfileVersion": 2, "packages": {} });
@@ -3471,7 +3618,7 @@ mod tests {
             .put(&k_bad_schema, &serde_json::to_vec(&bad_envelope).unwrap(), None)
             .unwrap();
         let recovered2 = plan_with_options(
-            &lock1,
+            &lock_big,
             empty_omit(),
             &manifests_empty,
             Some(&disk_cache),
@@ -3823,5 +3970,118 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "200-node diamond graph must build fast without exponential blowup, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn test_boolean_bundle_dependencies_does_not_skip_ordinary_prod_deps() {
+        let lock: LockfileV3 = serde_json::from_str(
+            r#"{
+                "name": "bundle-bool-root",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "bundle-bool-root",
+                        "bundleDependencies": true,
+                        "dependencies": { "needed": "1.0.0" }
+                    },
+                    "node_modules/needed": {
+                        "version": "1.0.0",
+                        "resolved": "https://r/needed-1.0.0.tgz"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let p = plan(&lock, empty_omit(), &HashMap::new());
+        assert_eq!(p.store.len(), 1);
+        assert_eq!(p.store[0].package_name, "needed");
+        assert!(p.links.iter().any(|l| l.location == "node_modules/needed" && !l.optional));
+    }
+
+    #[test]
+    fn test_unnormalized_workspace_key_resolves_nested_workspace_dep_before_root() {
+        let lock: LockfileV3 = serde_json::from_str(
+            r#"{
+                "name": "ws-unnorm-root",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "ws-unnorm-root",
+                        "dependencies": { "x": "1.0.0", "ws": "file:./packages/ws" }
+                    },
+                    "node_modules/x": {
+                        "version": "1.0.0",
+                        "resolved": "https://r/x-1.0.0.tgz"
+                    },
+                    "node_modules/ws": {
+                        "resolved": "./packages/ws",
+                        "link": true
+                    },
+                    "./packages/ws": {
+                        "name": "ws",
+                        "version": "1.0.0",
+                        "dependencies": { "x": "2.0.0" }
+                    },
+                    "./packages/ws/node_modules/x": {
+                        "version": "2.0.0",
+                        "resolved": "https://r/x-2.0.0.tgz"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let p = plan(&lock, empty_omit(), &HashMap::new());
+        let ws_x_link = p
+            .links
+            .iter()
+            .find(|l| l.location == "packages/ws/node_modules/x")
+            .expect("workspace link for x must exist");
+        let x2_store = p
+            .store
+            .iter()
+            .find(|s| s.hoisted == "./packages/ws/node_modules/x")
+            .expect("workspace nested x@2.0.0 must be in store");
+        assert_eq!(ws_x_link.target, x2_store.location);
+    }
+
+    #[test]
+    fn test_store_package_self_link_skipped_and_optional_flag_recorded() {
+        let lock: LockfileV3 = serde_json::from_str(
+            r#"{
+                "name": "opt-and-collision-root",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {
+                        "name": "opt-and-collision-root",
+                        "dependencies": { "Foo": "1.0.0" },
+                        "optionalDependencies": { "maybe-missing": "file:./absent-dir" }
+                    },
+                    "node_modules/Foo": {
+                        "version": "1.0.0",
+                        "resolved": "https://r/Foo-1.0.0.tgz",
+                        "dependencies": { "Foo": "1.0.0" }
+                    },
+                    "node_modules/maybe-missing": {
+                        "resolved": "absent-dir",
+                        "link": true,
+                        "optional": true
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let p = plan(&lock, empty_omit(), &HashMap::new());
+        let foo = p.store.iter().find(|s| s.package_name == "Foo").unwrap();
+        // Self-link inside Foo's own store slot must never be planned
+        assert!(!p.links.iter().any(|l| fs_path_key(&l.location) == fs_path_key(&foo.location)));
+        let opt_link = p
+            .links
+            .iter()
+            .find(|l| l.location == "node_modules/maybe-missing")
+            .expect("optional link should be planned");
+        assert!(opt_link.optional);
     }
 }
