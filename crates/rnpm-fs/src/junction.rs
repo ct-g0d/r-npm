@@ -137,7 +137,9 @@ pub fn create_directory_link(link: &Path, target: &Path) -> Result<(), FsError> 
 pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
     let link_v = crate::path::to_verbatim_path(link);
     if let Some(parent) = link_v.parent() {
-        let _ = fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).map_err(FsError::Io)?;
+        }
     }
     // If link already exists, safely remove it first without clobbering target contents
     if is_reparse_point_or_symlink(&link_v).unwrap_or(false) {
@@ -235,7 +237,9 @@ pub fn materialize_package_links(
     for pair in pending {
         match create_link_or_copy(&pair.0, &pair.1) {
             Ok(()) => {}
-            Err(FsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(FsError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !crate::path::to_verbatim_path(&pair.1).exists() => {}
             Err(e) => return Err(e),
         }
     }

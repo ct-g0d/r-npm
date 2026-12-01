@@ -7565,3 +7565,161 @@ async fn test_ci_missing_packs_failure_cleans_up_partial_dirs_and_keeps_untouche
     assert!(!project_dir.join("node_modules/ci-bad").exists());
     assert!(!project_dir.join("node_modules/ci-good").exists());
 }
+
+#[test]
+fn test_file_rollback_guard_preserves_dangling_symlink() {
+    let tmp = tempdir().unwrap();
+    let missing_target = tmp.path().join("missing-target.json");
+    let link_path = tmp.path().join("dangling.json");
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&missing_target, &link_path).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&missing_target, &link_path).is_err() {
+        // Without Developer Mode/Admin on Windows, create a dangling junction to verify symlink_metadata guard.
+        rnpm_fs::junction::create_directory_link(&link_path, &missing_target).unwrap();
+    }
+
+    assert!(fs::symlink_metadata(&link_path).is_ok());
+    {
+        let mut guard = crate::FileRollbackGuard::new();
+        guard.snapshot(&link_path);
+        // Drop without disarming: must NOT delete the pre-existing broken link.
+    }
+    assert!(
+        fs::symlink_metadata(&link_path).is_ok(),
+        "FileRollbackGuard must preserve pre-existing broken symlinks/junctions"
+    );
+    let _ = rnpm_fs::remove_junction(&link_path);
+}
+
+#[test]
+fn test_extraction_cleanup_guard_removes_new_empty_node_modules() {
+    let tmp = tempdir().unwrap();
+    let nm_dir = tmp.path().join("node_modules");
+    let pkg_dir = nm_dir.join("@scope").join("new-pkg");
+
+    {
+        let guard = crate::ExtractionCleanupGuard::with_nm_existed(&nm_dir, false);
+        guard.track_if_new(&pkg_dir);
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(nm_dir.join(".bin")).unwrap();
+        fs::write(pkg_dir.join("package.json"), "{}").unwrap();
+    }
+
+    assert!(
+        !nm_dir.exists(),
+        "newly created empty node_modules must be removed when extraction fails"
+    );
+
+    // When node_modules existed before, it must remain even if the tracked package is removed.
+    fs::create_dir_all(&nm_dir).unwrap();
+    {
+        let guard = crate::ExtractionCleanupGuard::with_nm_existed(&nm_dir, true);
+        guard.track_if_new(&pkg_dir);
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("package.json"), "{}").unwrap();
+    }
+    assert!(
+        nm_dir.is_dir(),
+        "pre-existing node_modules must remain intact"
+    );
+    assert!(
+        !pkg_dir.exists(),
+        "newly created package dir must still be cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn test_ci_unstaged_packed_dir_cleaned_up_when_later_package_fails() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    let local_pkg_src = project_dir.join("local-packed");
+    fs::create_dir_all(&local_pkg_src).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(
+        local_pkg_src.join("package.json"),
+        r#"{"name":"local-packed","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let bad_tgz = {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar = Builder::new(&mut gz);
+            let mut sym = Header::new_gnu();
+            sym.set_entry_type(tar::EntryType::Symlink);
+            sym.set_size(0);
+            sym.set_mode(0o777);
+            tar.append_link(&mut sym, "package/escape", "../../outside")
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    };
+    fs::write(project_dir.join("bad.tgz"), &bad_tgz).unwrap();
+    let bad_integrity = {
+        use sha2::Digest;
+        let hash = sha2::Sha512::digest(&bad_tgz);
+        format!("sha512-{}", data_encoding::BASE64.encode(&hash))
+    };
+
+    fs::write(
+        project_dir.join("package.json"),
+        serde_json::json!({
+            "name": "ci-packed-cleanup",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-packed": "file:./local-packed",
+                "ci-bad": "file:./bad.tgz"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut lock = LockfileV3::new("ci-packed-cleanup", Some("1.0.0".into()));
+    if let Some(root) = lock.root_package_mut() {
+        root.dependencies = Some(BTreeMap::from([
+            ("local-packed".to_string(), "file:./local-packed".to_string()),
+            ("ci-bad".to_string(), "file:./bad.tgz".to_string()),
+        ]));
+    }
+    lock.insert_package(
+        "node_modules/local-packed",
+        LockfilePackage {
+            version: Some("1.0.0".into()),
+            resolved: Some("file:local-packed".into()),
+            ..Default::default()
+        },
+    );
+    lock.insert_package(
+        "node_modules/ci-bad",
+        LockfilePackage {
+            version: Some("1.0.0".into()),
+            resolved: Some("file:./bad.tgz".into()),
+            integrity: Some(bad_integrity),
+            ..Default::default()
+        },
+    );
+    lock.save_to_file(&project_dir.join("package-lock.json"))
+        .unwrap();
+
+    let mut installer = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir),
+        offline: true,
+        ignore_scripts: true,
+        install_links: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let res = installer.ci().await;
+    assert!(res.is_err());
+    assert!(
+        !project_dir.join("node_modules/local-packed").exists(),
+        "un-staged file: packed dir created during ci() must be cleaned up when later package fails"
+    );
+    assert!(!project_dir.join("node_modules").exists());
+}

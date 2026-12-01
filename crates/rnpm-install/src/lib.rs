@@ -637,8 +637,12 @@ impl FileRollbackGuard {
         if self.entries.iter().any(|(p, _)| p == &path) {
             return;
         }
-        match std::fs::read(&path) {
-            Ok(bytes) => self.entries.push((path, Some(bytes))),
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    self.entries.push((path, Some(bytes)));
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.entries.push((path, None));
             }
@@ -681,9 +685,8 @@ struct ExtractionCleanupGuard {
 }
 
 impl ExtractionCleanupGuard {
-    fn new(node_modules_dir: &Path) -> Self {
-        let created_nm_dir =
-            (!path_exists_or_reparse(node_modules_dir)).then(|| node_modules_dir.to_path_buf());
+    fn with_nm_existed(node_modules_dir: &Path, nm_existed_before: bool) -> Self {
+        let created_nm_dir = (!nm_existed_before).then(|| node_modules_dir.to_path_buf());
         Self {
             created_targets: std::sync::Mutex::new(Vec::new()),
             created_nm_dir,
@@ -5604,6 +5607,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 unlink_symlinked_dir(&root_bin_dir)?;
             }
         }
+        let nm_existed_before = path_exists_or_reparse(&node_modules_dir);
         std::fs::create_dir_all(&node_modules_dir).context("Failed to create node_modules")?;
         if self.options.bin_links {
             std::fs::create_dir_all(&root_bin_dir).context("Failed to create bin dir")?;
@@ -5839,9 +5843,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         }
 
         let nm_clean_slate = tree_diff_opt.is_none()
-            && !node_modules_dir.exists()
-            && !rnpm_fs::is_junction(&node_modules_dir).unwrap_or(false);
-        let mut extraction_guard = ExtractionCleanupGuard::new(&node_modules_dir);
+            && !nm_existed_before;
+        let mut extraction_guard =
+            ExtractionCleanupGuard::with_nm_existed(&node_modules_dir, nm_existed_before);
         let mut lifecycle_nodes: Vec<LifecyclePackageNode> = Vec::new();
         let mut packages_to_download = Vec::new();
 
@@ -7431,12 +7435,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         None
                     };
 
-                    let pending_links: Vec<(PathBuf, PathBuf)> = symlinks
-                        .into_iter()
-                        .map(|(link_rel, target_rel)| {
-                            (dest_dir.join(link_rel), dest_dir.join(target_rel))
-                        })
-                        .collect();
+                    let pending_links = symlinks;
 
                     let funding_entry =
                         is_top_level_nm_pkg(&loc).then_some((loc.clone(), has_funding));
@@ -8453,7 +8452,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             pending_incremental_removals.sort_by_key(|p| std::cmp::Reverse(p.len()));
             deferred_incremental_removals = pending_incremental_removals;
         }
+        let nm_existed_before = path_exists_or_reparse(&node_modules_dir);
         std::fs::create_dir_all(&node_modules_dir)?;
+        let mut extraction_guard =
+            ExtractionCleanupGuard::with_nm_existed(&node_modules_dir, nm_existed_before);
 
         // Pre-create parent and bin directories upfront only for local links/file:/git
         // packages when precreating on a clean slate; registry packages handle their
@@ -8834,6 +8836,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         if full_target.exists() {
                             let _ = rnpm_fs::remove_dir_all_safe(&full_target);
                         }
+                        extraction_guard.track_if_new(&full_target);
                         copy_packed_directory(&src, &full_target)?;
                         packages_installed += 1;
                     }
@@ -8889,6 +8892,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     continue;
                 }
 
+                extraction_guard.track_if_new(&full_target);
                 let t_mat = std::time::Instant::now();
                 let _mat_span = tracing::info_span!("materialize", package = %pkg_key).entered();
                 let mat_opts = self.options.git_materialize_options();
@@ -9126,7 +9130,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         // create its package directory, write its files directly, and inspect `package.json`
         // + bin headers while bytes are hot in L1 cache. Any missing or corrupt pack is
         // queued into `missing_packs` for the normal async fetch fallback.
-        let mut extraction_guard = ExtractionCleanupGuard::new(&node_modules_dir);
         type MissingPackRow = (usize, String, String, String, bool, bool);
         let missing_packs: Vec<MissingPackRow> = if !had_any_packs {
             packages_to_process
@@ -11151,24 +11154,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 return Err(e);
             }
 
-            // Fill CAS by copying from node_modules on 16 threads for cold installs (offloaded if eligible)
-            if missing_packs.is_empty()
-                && self.pack_store().is_block_cloning_eligible(&loc_base_dir)
-            {
-                let cas_pkgs: Vec<(String, String)> = packages_to_process
-                    .iter()
-                    .filter(|(_, _, integrity_str, _, _, _)| !integrity_str.is_empty())
-                    .map(|(pkg_key, _, integrity_str, _, _, _)| {
-                        (pkg_key.clone(), integrity_str.clone())
-                    })
-                    .collect();
-                spawn_populate_cas_from_installed(
-                    self.pack_store_arc(),
-                    loc_base_dir.clone(),
-                    cas_pkgs,
-                );
-            }
-
             // S5 + S15: Fallback fetches have all succeeded; now safely remove remaining
             // extraneous packages and apply any staged links, packed dirs, or git checkouts.
             if !removals_and_staged_applied {
@@ -11269,6 +11254,25 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
         }
         extraction_guard.disarm();
+
+        if !used_fast_path
+            && !all_direct_materialized
+            && missing_packs.is_empty()
+            && self.pack_store().is_block_cloning_eligible(&loc_base_dir)
+        {
+            let cas_pkgs: Vec<(String, String)> = packages_to_process
+                .iter()
+                .filter(|(_, _, integrity_str, _, _, _)| !integrity_str.is_empty())
+                .map(|(pkg_key, _, integrity_str, _, _, _)| {
+                    (pkg_key.clone(), integrity_str.clone())
+                })
+                .collect();
+            spawn_populate_cas_from_installed(
+                self.pack_store_arc(),
+                loc_base_dir.clone(),
+                cas_pkgs,
+            );
+        }
 
         if !used_fast_path {
             // Link all package bins across the tree in shallowest-first order with first-writer-wins
