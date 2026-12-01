@@ -6765,6 +6765,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     .resolved
                     .as_deref()
                     .is_none_or(policy::is_registry_tarball);
+                let cleanup_token = extraction_guard.worker_token();
 
                 join_set.spawn(async move {
                     let _active_permit = Arc::clone(&active_sem)
@@ -6792,7 +6793,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             let cfg_clone = Arc::clone(&pkg_writer_cfg);
                             let loc_clone = loc.clone();
                             let warm_sender = warm_file_sender.clone();
+                            let mat_cleanup_token = Arc::clone(&cleanup_token);
                             let mat_res: std::result::Result<_, CacheError> = tokio::task::spawn_blocking(move || {
+                                let _hold_cleanup = mat_cleanup_token;
                                 let _mat_span =
                                     tracing::info_span!("materialize-pack", package = %loc_clone)
                                         .entered();
@@ -6973,7 +6976,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         .acquire_owned()
                                         .await
                                         .map_err(|e| anyhow!("{e}"))?;
+                                    let pf_cleanup_token = Arc::clone(&cleanup_token);
                                     tokio::task::spawn_blocking(move || {
+                                        let _hold_cleanup = pf_cleanup_token;
                                         let _hold_cpu = _cpu_permit;
                                         let t_mat = std::time::Instant::now();
                                         let mut dir_buf: Vec<u16> = Vec::with_capacity(260);
@@ -7308,8 +7313,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let seen_for_decode = Arc::clone(&seen_dirs);
                         let decode_collector = worker_collector.clone();
                         let root_v = project_dir_v.clone();
+                        let decode_cleanup_token = Arc::clone(&cleanup_token);
 
                         tokio::task::spawn_blocking(move || {
+                            let _hold_cleanup = decode_cleanup_token;
                             let _hold_cpu = _cpu_permit;
                             let t_inf = std::time::Instant::now();
                             let decoded = rnpm_cache::PackStore::decode_package_tarball(
@@ -10999,6 +11006,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 let is_optional = *is_optional;
                 let declared_dependencies = declared_dependencies.clone();
                 let has_bins_or_scripts = *has_bins_or_scripts;
+                let cleanup_token = extraction_guard.worker_token();
 
                 join_set.spawn(async move {
                     let _permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
@@ -11016,8 +11024,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let integ_clone = integrity_str.clone();
                         let cfg_clone = Arc::clone(&pkg_writer_cfg);
                         let key_clone = pkg_key.clone();
+                        let mat_cleanup_token = Arc::clone(&cleanup_token);
 
                         let mat_res = tokio::task::spawn_blocking(move || {
+                            let _hold_cleanup = mat_cleanup_token;
                             let _mat_span =
                                 tracing::info_span!("materialize", package = %key_clone).entered();
                             let res = ps_clone.materialize_pack_opt(
@@ -11211,8 +11221,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     let ps_clone = Arc::clone(&pack_store);
                     let integ_clone = integrity_str.clone();
                     let key_clone = pkg_key.clone();
+                    let extract_cleanup_token = Arc::clone(&cleanup_token);
 
                     let extract_res = tokio::task::spawn_blocking(move || {
+                        let _hold_cleanup = extract_cleanup_token;
                         if !integ_clone.is_empty() && ps_clone.has_package_pack(&integ_clone) {
                             match ps_clone.materialize_pack(&integ_clone, &target_clone, Some(&cfg_clone)) {
                                 Ok(sum) => Ok(sum),
