@@ -140,11 +140,6 @@ fn clear_p1_and_p12_for_hex(p1_bits: &[AtomicU64; 4], p12_bits: &[AtomicU64; 102
 }
 
 #[inline]
-fn is_hex_filename(name: &str, expected_len: usize) -> bool {
-    name.len() == expected_len && name.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-#[inline]
 fn shard_index_for_str(s: &str) -> usize {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in s.as_bytes() {
@@ -2153,36 +2148,6 @@ impl Cache {
         Ok(sha512_hex)
     }
 
-    fn detect_legacy_state_from_shard(&self, npm_path: &Path) {
-        if let Some(parent) = npm_path.parent() {
-            if let Ok(entries) = fs::read_dir(parent) {
-                let mut saw_modern = false;
-                for entry in entries.flatten().take(32) {
-                    let name = entry.file_name();
-                    let Some(name_str) = name.to_str() else {
-                        continue;
-                    };
-                    if is_hex_filename(name_str, 128) {
-                        self.legacy_blob_state
-                            .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
-                        return;
-                    }
-                    if is_hex_filename(name_str, 124) {
-                        saw_modern = true;
-                    }
-                }
-                if saw_modern {
-                    let _ = self.legacy_blob_state.compare_exchange(
-                        LEGACY_BLOBS_UNKNOWN,
-                        LEGACY_BLOBS_ABSENT,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                }
-            }
-        }
-    }
-
     /// Store a pre-verified blob atomically by its known SHA-512 hex digest.
     pub fn put_blob_direct(&self, data: &[u8], sha512_hex: &str) -> Result<(), CacheError> {
         let _maint = self.acquire_maintenance_shared()?;
@@ -2283,8 +2248,6 @@ impl Cache {
                                 if found_legacy_file {
                                     self.legacy_blob_state
                                         .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
-                                } else if legacy_state == LEGACY_BLOBS_UNKNOWN {
-                                    self.detect_legacy_state_from_shard(&npm_path);
                                 }
                                 if legacy_match {
                                     return Ok(Some(()));
@@ -2385,8 +2348,6 @@ impl Cache {
                                         }
                                     }
                                 }
-                            } else if legacy_state == LEGACY_BLOBS_UNKNOWN {
-                                self.detect_legacy_state_from_shard(&npm_path);
                             }
                         }
                     }
@@ -2480,6 +2441,7 @@ impl Cache {
     }
 
     fn read_and_verify_sha512(&self, sha512_hex: &str) -> Result<VerifiedBlobResult, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let npm_path = self.npm_blob_path_for_algo(Algorithm::Sha512, sha512_hex);
         let (bytes, used_path) = match read_file_with_retries(&npm_path) {
             Ok(b) => (b, npm_path),
@@ -2613,6 +2575,7 @@ impl Cache {
         &self,
         key: &str,
     ) -> Result<Option<(IndexEntry, ParsedIntegrity)>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let mut hex_buf = [0u8; 64];
         let hash = sha256_hex_stack(key.as_bytes(), &mut hex_buf);
         let npm_path = npm_index_path_from_hash(&self.root, hash);
@@ -3190,6 +3153,7 @@ impl Cache {
     /// Retrieve a blob by its SSRI Integrity descriptor.
     /// If corrupted, auto-purges the corrupt blob, logs a diagnostic, and returns `Ok(None)` for clean re-fetching.
     pub fn get_by_integrity(&self, integrity: &Integrity) -> Result<Option<Vec<u8>>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         if integrity.entries.len() == 1 {
             let entry = &integrity.entries[0];
             if entry.algorithm == Algorithm::Sha512 {
@@ -3526,6 +3490,29 @@ impl Cache {
     /// or `.maintenance.lock`.
     pub fn clean(&self) -> Result<(), CacheError> {
         let _maint = self.acquire_maintenance_exclusive()?;
+        // Strict lock order: Cache maintenance lock before PackStore maintenance lock.
+        // Coordinates with active PackStore writers when `RNPM_STORE_DIR` coincides with the cache root.
+        let pack_lock_path = crate::pack_store::PackStore::maintenance_lock_path_for(&self.root);
+        let _pack_maint = if pack_lock_path != self.maintenance_lock.path() {
+            match MaintenanceLockGuard::acquire_exclusive_timeout(&pack_lock_path, self.lock_timeout)
+            {
+                Ok(guard) => Some(guard),
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    return Err(CacheError::LockFailed(pack_lock_path.display().to_string()));
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && !self.root.join("packs").exists()
+                        && !self.root.join("cas").exists()
+                        && !self.root.join("linked").exists() =>
+                {
+                    None
+                }
+                Err(e) => return Err(CacheError::Io(e)),
+            }
+        } else {
+            None
+        };
         let targets = [
             self.root.join("_cacache"),
             self.root.join("content-v2"),

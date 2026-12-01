@@ -436,7 +436,7 @@ fn bench_stage5_slab_startup_and_lookup() {
     for _ in 0..3 {
         for (_, integ_str) in &tarball_payloads {
             let p = store_owned
-                .get_package_pack_if_present(integ_str, false, false)
+                .get_package_pack_uncached(integ_str, false)
                 .unwrap()
                 .unwrap();
             assert!(!p.data().is_empty());

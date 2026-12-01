@@ -1856,7 +1856,7 @@ impl PackStore {
         })
     }
 
-    fn maintenance_lock_path_for(root: &Path) -> PathBuf {
+    pub(crate) fn maintenance_lock_path_for(root: &Path) -> PathBuf {
         let abs = if root.is_absolute() {
             root.to_path_buf()
         } else if let Ok(cwd) = std::env::current_dir() {
@@ -1998,6 +1998,29 @@ impl PackStore {
         if fs::symlink_metadata(root).is_err() {
             return Ok(());
         }
+        // Strict lock order: Cache maintenance lock (only when `root` is also a Cache root)
+        // before PackStore maintenance lock, matching `Cache::clean` to prevent deadlocks.
+        let _cache_maint = if root.join(".maintenance.lock").exists()
+            || root.join("content-v2").exists()
+            || root.join("index-v5").exists()
+        {
+            let cache_lock_path = root.join(".maintenance.lock");
+            Some(
+                MaintenanceLockGuard::acquire_exclusive_timeout(
+                    &cache_lock_path,
+                    CacheLock::DEFAULT_TIMEOUT,
+                )
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        CacheError::LockFailed(cache_lock_path.display().to_string())
+                    } else {
+                        CacheError::Io(e)
+                    }
+                })?,
+            )
+        } else {
+            None
+        };
         let lock_path = Self::maintenance_lock_path_for(root);
         let _maint = MaintenanceLockGuard::acquire_exclusive_timeout(
             &lock_path,
@@ -2497,26 +2520,15 @@ impl PackStore {
         self.get_package_pack_arc_inner(integrity, verify_cas, true)
     }
 
-    /// Retrieve a `PackagePack` directly from disk (checking `mmap_cache` only if non-empty,
-    /// and never acquiring the global `mmap_cache` write lock on load). Ideal for one-shot
-    /// parallel warm/CI materialization where each pack is read once.
+    /// Retrieve a `PackagePack` directly from disk, bypassing `mmap_cache` so removals
+    /// from `clean_at` are observed immediately without acquiring the cache write lock.
+    /// Ideal for one-shot parallel warm/CI materialization where each pack is read once.
     pub fn get_package_pack_uncached(
         &self,
         integrity: &str,
         verify_cas: bool,
     ) -> Result<Option<Arc<PackagePack>>, CacheError> {
         self.get_package_pack_arc_inner(integrity, verify_cas, false)
-    }
-
-    /// Single-open lookup returning `Ok(Some(pack))` when a pack exists in memory or on disk,
-    /// avoiding the redundant open+seek of calling `has_package_pack` followed by `get_package_pack*`.
-    pub fn get_package_pack_if_present(
-        &self,
-        integrity: &str,
-        verify_cas: bool,
-        cache_in_mem: bool,
-    ) -> Result<Option<Arc<PackagePack>>, CacheError> {
-        self.get_package_pack_arc_inner(integrity, verify_cas, cache_in_mem)
     }
 
     fn get_package_pack_arc_inner(
@@ -2532,8 +2544,9 @@ impl PackStore {
                 || pack.index.files.iter().all(|f| f.cas_path.is_some())
         };
 
-        // 1. Check in-memory cache when populated (even for uncached loads so already-mapped packs reuse RAM)
-        let has_mem_entries = self.mmap_cache_entries.load(Ordering::Relaxed) > 0;
+        // 1. Check in-memory cache only for cached lookups; uncached lookups stay disk-backed
+        // so `clean_at` removals are immediately observed.
+        let has_mem_entries = cache_in_mem && self.mmap_cache_entries.load(Ordering::Relaxed) > 0;
         let (prefix, safe_stem, sha512_hex, canon) = if has_mem_entries {
             {
                 let guard = self.mmap_cache.read().unwrap_or_else(|e| e.into_inner());
@@ -5073,19 +5086,18 @@ impl PackStore {
         }
 
         if had_slab_gaps {
-            let retained_size: usize = slab_entries
-                .iter()
-                .map(|se| {
-                    if se.len == 0 {
-                        0
-                    } else {
-                        (se.len + PACK_ALIGNMENT - 1) & !(PACK_ALIGNMENT - 1)
-                    }
-                })
-                .sum();
-            let mut compacted = Vec::with_capacity(retained_size);
+            let mut unique_slices: std::collections::HashSet<(usize, usize)> =
+                std::collections::HashSet::with_capacity(slab_entries.len());
+            let mut retained_size: usize = 0;
+            for se in &slab_entries {
+                if se.len > 0 && unique_slices.insert((se.offset, se.len)) {
+                    let aligned = (se.len + PACK_ALIGNMENT - 1) & !(PACK_ALIGNMENT - 1);
+                    retained_size = retained_size.saturating_add(aligned);
+                }
+            }
+            let mut compacted = Vec::with_capacity(retained_size.min(slab.len()));
             let mut remapped: HashMap<(usize, usize), usize> =
-                HashMap::with_capacity(slab_entries.len());
+                HashMap::with_capacity(unique_slices.len());
             for se in &mut slab_entries {
                 if let Some(&new_off) = remapped.get(&(se.offset, se.len)) {
                     se.offset = new_off;
@@ -7566,21 +7578,24 @@ mod tests {
             .unwrap();
 
         store_slab.clear_mmap_cache();
-        assert!(store_slab.get_package_pack_if_present("sha512-missing==", false, false).unwrap().is_none());
+        assert!(store_slab
+            .get_package_pack_uncached("sha512-missing==", false)
+            .unwrap()
+            .is_none());
         let loaded_slab = store_slab
-            .get_package_pack_if_present(slab_integ, false, true)
+            .get_package_pack_arc_opt(slab_integ, false)
             .unwrap()
             .unwrap();
-        // Verify uncached lookup reuses already-mapped in-memory pack when mmap_cache_entries > 0
+        // Verify cached lookup reuses already-mapped in-memory pack when mmap_cache_entries > 0
         let loaded_cached_reuse = store_slab
-            .get_package_pack_if_present(slab_integ, false, false)
+            .get_package_pack_arc_opt(slab_integ, false)
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&loaded_slab, &loaded_cached_reuse));
 
         // Verify in-memory shared pack reuses the decoded slab pointer without cloning
         let loaded_shared_mem = store_ref
-            .get_package_pack_if_present(shared_integ, false, false)
+            .get_package_pack_arc_opt(shared_integ, false)
             .unwrap()
             .unwrap();
         assert_eq!(loaded_shared_mem.data().as_ptr(), slab_ptr);
@@ -7588,15 +7603,15 @@ mod tests {
         // Reload shared & uncached packs from disk and verify full parity with reference
         store_ref.clear_mmap_cache();
         let loaded_ref = store_ref
-            .get_package_pack_if_present("sha512-slabparitytestref02==", false, false)
+            .get_package_pack_uncached("sha512-slabparitytestref02==", false)
             .unwrap()
             .unwrap();
         let loaded_shared_disk = store_ref
-            .get_package_pack_if_present(shared_integ, false, false)
+            .get_package_pack_uncached(shared_integ, false)
             .unwrap()
             .unwrap();
         let loaded_uncached_disk = store_ref
-            .get_package_pack_if_present(uncached_integ, false, false)
+            .get_package_pack_uncached(uncached_integ, false)
             .unwrap()
             .unwrap();
 
