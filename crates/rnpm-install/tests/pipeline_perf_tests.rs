@@ -1,5 +1,5 @@
 use rnpm_core::Manifest;
-use rnpm_install::{InstallOptions, Installer};
+use rnpm_install::{InstallOptions, Installer, ReifyChange};
 use rnpm_lockfile::LockfileV3;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -364,8 +364,8 @@ async fn test_warm_install_fresh_dir_symlink_and_populated_parity() {
     let expected_leaf = std::fs::read(project_dir.join("node_modules/leaf-dep/index.js")).unwrap();
     let expected_shim = std::fs::read(project_dir.join("node_modules/.bin/bin-tool")).unwrap();
 
-    // 2. Fresh-dir warm `install` must hit the fused warm path with zero HTTP tarball requests
-    //    and produce identical node_modules, lockfile, and .bin shims.
+    // 2. Fresh-dir warm `install` must materialize from the pack store with zero HTTP tarball
+    //    requests (via fused warm path or preloaded warm path) and produce identical outputs.
     std::fs::remove_dir_all(project_dir.join("node_modules")).unwrap();
     tarball_requests.store(0, Ordering::SeqCst);
     let mut warm_installer = Installer::new(make_opts()).unwrap();
@@ -407,8 +407,13 @@ async fn test_warm_install_fresh_dir_symlink_and_populated_parity() {
     //    it without modifying the external target, then materialize a clean real `node_modules`.
     std::fs::remove_dir_all(project_dir.join("node_modules")).unwrap();
     let outside_target = tmp.path().join("outside_target");
-    std::fs::create_dir_all(&outside_target).unwrap();
+    std::fs::create_dir_all(outside_target.join("ext-only")).unwrap();
     std::fs::write(outside_target.join("keep.txt"), b"must-stay").unwrap();
+    std::fs::write(
+        outside_target.join("ext-only/package.json"),
+        r#"{"name":"ext-only","version":"9.9.9"}"#,
+    )
+    .unwrap();
     rnpm_fs::junction::create_junction(&project_dir.join("node_modules"), &outside_target)
         .unwrap();
 
@@ -420,6 +425,27 @@ async fn test_warm_install_fresh_dir_symlink_and_populated_parity() {
         .expect("warm install replacing junction/symlink node_modules must succeed");
     assert_eq!(symlink_summary.cache_hits, 2);
     assert_eq!(tarball_requests.load(Ordering::SeqCst), 0);
+    let reify = symlink_summary
+        .reify
+        .as_ref()
+        .expect("reify report must be present");
+    assert_eq!(
+        reify
+            .changes
+            .iter()
+            .filter(|c| matches!(c, ReifyChange::Add(_)))
+            .count(),
+        2,
+        "reify report must count newly materialized packages instead of diffing external link target"
+    );
+    assert!(
+        !reify
+            .changes
+            .iter()
+            .any(|c| matches!(c, ReifyChange::Remove(_))),
+        "reify report must not report packages from external symlink/junction target as removed: {:?}",
+        reify.changes
+    );
     assert!(
         !rnpm_fs::is_junction(&project_dir.join("node_modules")).unwrap_or(false),
         "node_modules must be a real directory after install"
@@ -428,6 +454,7 @@ async fn test_warm_install_fresh_dir_symlink_and_populated_parity() {
         std::fs::read(outside_target.join("keep.txt")).unwrap(),
         b"must-stay"
     );
+    assert!(outside_target.join("ext-only/package.json").is_file());
     assert_eq!(
         std::fs::read(project_dir.join("node_modules/bin-tool/lib/sub/helper.js")).unwrap(),
         expected_helper
@@ -616,4 +643,117 @@ async fn test_cold_lockfile_install_nested_dirs_optional_skip_and_required_error
         err.to_string().contains("404") || err.to_string().contains("Failed to download"),
         "unexpected error message: {err}"
     );
+}
+
+#[tokio::test]
+async fn test_warm_install_workspace_cleans_stale_ws_bin_when_root_nm_absent() {
+    let ws_cli_tgz = build_test_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"ws-cli","version":"1.0.0","bin":{"ws-cli":"bin/cli.js"}}"#,
+            0o644,
+        ),
+        (
+            "bin/cli.js",
+            b"#!/usr/bin/env node\nconsole.log('ws-cli');\n",
+            0o755,
+        ),
+    ]);
+    let ws_cli_integrity = ssri_sha512(&ws_cli_tgz);
+    let ws_cli_clone = ws_cli_tgz.clone();
+
+    let server = MockInstallServer::start(move |_method, path, _accept| {
+        if path.ends_with("/ws-cli-1.0.0.tgz") {
+            (200, vec![], ws_cli_clone.clone())
+        } else {
+            (404, vec![], b"not found".to_vec())
+        }
+    })
+    .await;
+    let base_url = format!("http://127.0.0.1:{}", server.addr.port());
+
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("ws_project");
+    let ws_dir = project_dir.join("packages/ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(
+        project_dir.join("package.json"),
+        serde_json::json!({
+            "name": "ws-root",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        ws_dir.join("package.json"),
+        serde_json::json!({
+            "name": "ws-app",
+            "version": "1.0.0",
+            "dependencies": { "ws-cli": "1.0.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        project_dir.join("package-lock.json"),
+        serde_json::json!({
+            "name": "ws-root",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "ws-root",
+                    "version": "1.0.0",
+                    "workspaces": ["packages/*"]
+                },
+                "node_modules/ws-app": {
+                    "resolved": "packages/ws",
+                    "link": true
+                },
+                "packages/ws": {
+                    "name": "ws-app",
+                    "version": "1.0.0",
+                    "dependencies": { "ws-cli": "1.0.0" }
+                },
+                "packages/ws/node_modules/ws-cli": {
+                    "version": "1.0.0",
+                    "resolved": format!("{base_url}/ws-cli/-/ws-cli-1.0.0.tgz"),
+                    "integrity": ws_cli_integrity,
+                    "bin": { "ws-cli": "bin/cli.js" }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Root node_modules is absent (nm_initially_absent == true), while the workspace
+    // member already has a stale shim in packages/ws/node_modules/.bin.
+    let ws_bin_dir = ws_dir.join("node_modules/.bin");
+    std::fs::create_dir_all(&ws_bin_dir).unwrap();
+    let stale_shim = ws_bin_dir.join("stale-ws-cli");
+    std::fs::write(&stale_shim, b"stale").unwrap();
+
+    let mut installer = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(tmp.path().join("cache")),
+        store_dir: Some(tmp.path().join("store")),
+        registry_url: Some(base_url),
+        ignore_scripts: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let summary = installer
+        .run()
+        .await
+        .expect("workspace install must succeed");
+    assert_eq!(summary.packages_installed, 2);
+    assert!(
+        !stale_shim.exists(),
+        "stale shim in workspace node_modules/.bin must be cleaned even when root node_modules was absent"
+    );
+    assert!(ws_bin_dir.join("ws-cli").is_file());
 }

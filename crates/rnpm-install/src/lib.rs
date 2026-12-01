@@ -8051,7 +8051,13 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 BTreeMap::new()
             } else {
                 let nm_path = self.options.project_dir.join("node_modules");
-                if !nm_path.exists() && !rnpm_fs::is_junction(&nm_path).unwrap_or(false) {
+                let nm_is_link = !self.options.dry_run
+                    && (rnpm_fs::is_junction(&nm_path).unwrap_or(false)
+                        || std::fs::symlink_metadata(&nm_path)
+                            .is_ok_and(|m| m.file_type().is_symlink()));
+                if nm_is_link
+                    || (!nm_path.exists() && !rnpm_fs::is_junction(&nm_path).unwrap_or(false))
+                {
                     BTreeMap::new()
                 } else if let Some((hidden, _)) =
                     crate::fast_path::validate_hidden_lockfile_loaded(
@@ -8931,6 +8937,15 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 && packages_to_process
                     .iter()
                     .all(|(k, ..)| k.starts_with("node_modules/")));
+        let is_clean_bin_install = from_scratch
+            || (nm_initially_absent
+                && !self.options.is_global
+                && workspace_members.iter().all(|m| {
+                    std::fs::symlink_metadata(
+                        loc_base_dir.join(&m.relative_path).join("node_modules"),
+                    )
+                    .is_err()
+                }));
         let can_fused_warm = had_any_packs
             && clean_targets
             && !stage_into_pack_store_only
@@ -9774,6 +9789,13 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 } else {
                                     let t_mat = std::time::Instant::now();
                                     let write_res: anyhow::Result<()> = (|| {
+                                        if !clean_targets
+                                            && (rnpm_fs::is_junction(&pkg_target).unwrap_or(false)
+                                                || std::fs::symlink_metadata(&pkg_target)
+                                                    .is_ok_and(|m| m.file_type().is_symlink()))
+                                        {
+                                            let _ = rnpm_fs::remove_junction(&pkg_target);
+                                        }
                                         let mut dir_buf: Vec<u16> = Vec::with_capacity(260);
                                         let mut wide_buf: Vec<u16> = Vec::with_capacity(260);
                                         let mut local_dirs: HashSet<PathBuf> =
@@ -10498,7 +10520,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 loc_base_ref,
                                 bin_dir_ref,
                                 nm_dir_ref,
-                                from_scratch || (nm_initially_absent && !self.options.is_global),
+                                is_clean_bin_install,
                                 None,
                                 self.options.force,
                                 (!bin_headers.is_empty()).then_some(&bin_headers),
@@ -11100,7 +11122,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     &loc_base_dir,
                     &bin_dir,
                     &node_modules_dir,
-                    from_scratch || (nm_initially_absent && !self.options.is_global),
+                    is_clean_bin_install,
                     Some(&collector),
                     self.options.force,
                     (!bin_header_refs.is_empty()).then_some(&bin_header_refs),
