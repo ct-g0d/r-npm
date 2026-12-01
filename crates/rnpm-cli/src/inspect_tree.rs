@@ -712,7 +712,12 @@ fn load_package_manifest(
     } else if include_manifest {
         if let Ok(bytes) = std::fs::read(&manifest_path) {
             let clean = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-            let slim_manifest = serde_json::from_slice::<SlimManifest>(clean).ok();
+            let slim_manifest = match serde_json::from_slice::<SlimManifest>(clean) {
+                Ok(slim) => Some(slim),
+                Err(_) => serde_json::from_slice::<Value>(clean)
+                    .ok()
+                    .and_then(|v| extract_slim_and_long_from_value(&v).0),
+            };
             let version = slim_manifest.as_ref().and_then(|m| m.version.clone());
             return LoadedPackageManifest {
                 slim_manifest,

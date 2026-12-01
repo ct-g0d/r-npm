@@ -961,10 +961,14 @@ pub fn try_single_pass_prune_analysis(
         let Some(&idx) = discovered_idx.get(key.as_str()) else {
             return Ok(None);
         };
-        if pkg.link != Some(true)
-            && !inventory.discovered_manifests[idx]
-                .as_ref()
-                .is_some_and(|m| m.version == pkg.version)
+        if pkg.link == Some(true) {
+            let is_link_on_disk = inventory.junction_prefixes.iter().any(|j| j == key);
+            if !is_link_on_disk || inventory.discovered_manifests[idx].is_none() {
+                return Ok(None);
+            }
+        } else if !inventory.discovered_manifests[idx]
+            .as_ref()
+            .is_some_and(|m| m.version == pkg.version)
         {
             return Ok(None);
         }
@@ -1184,9 +1188,11 @@ pub fn execute_prune_with_inputs(
                 lockfile
                     .save_to_file(&lockfile_path)
                     .with_context(|| format!("Failed to save {}", lockfile_path.display()))?;
-                lockfile
-                    .save_hidden(project_dir)
-                    .context("Failed to save hidden lockfile after pruning")?;
+                if node_modules_dir.is_dir() {
+                    lockfile
+                        .save_hidden(project_dir)
+                        .context("Failed to save hidden lockfile after pruning")?;
+                }
             } else if !hidden_exists && node_modules_dir.is_dir() {
                 lockfile
                     .save_hidden(project_dir)
@@ -1597,5 +1603,48 @@ mod tests {
         let summary = execute_prune(root, &analysis.extraneous_packages).unwrap();
         assert!(summary.removed_packages.contains(&"node_modules/ghost-link".to_string()));
         assert!(fs::symlink_metadata(&dangling).is_err());
+    }
+
+    #[test]
+    fn test_single_pass_prune_falls_back_on_broken_link() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"link-fallback","version":"1.0.0","dependencies":{"local":"file:./local"}}"#,
+        )
+        .unwrap();
+        let lock = LockfileV3::from_json_str_readonly(
+            r#"{
+              "name": "link-fallback",
+              "version": "1.0.0",
+              "lockfileVersion": 3,
+              "requires": true,
+              "packages": {
+                "": { "name": "link-fallback", "version": "1.0.0", "dependencies": { "local": "file:./local" } },
+                "node_modules/local": { "resolved": "local", "link": true }
+              }
+            }"#,
+        )
+        .unwrap();
+        let manifest = Manifest::from_file_readonly(root.join("package.json")).unwrap();
+        let nm = root.join("node_modules");
+        fs::create_dir_all(&nm).unwrap();
+
+        // Plain directory instead of link -> must fall back (Ok(None))
+        let local_nm = nm.join("local");
+        fs::create_dir_all(&local_nm).unwrap();
+        fs::write(local_nm.join("package.json"), r#"{"name":"local","version":"1.0.0"}"#).unwrap();
+        let res = try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &lock).unwrap();
+        assert!(res.is_none());
+
+        // Dangling link -> must fall back (Ok(None))
+        fs::remove_dir_all(&local_nm).unwrap();
+        let target = root.join("local");
+        fs::create_dir_all(&target).unwrap();
+        rnpm_fs::create_junction(&local_nm, &target).unwrap();
+        fs::remove_dir_all(&target).unwrap();
+        let res_dangling = try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &lock).unwrap();
+        assert!(res_dangling.is_none());
     }
 }

@@ -248,3 +248,93 @@ fn test_single_pass_prune_with_lockfile_dry_run_real_and_readonly() {
     let clean_json: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
     assert_eq!(clean_json["removed"], 0);
 }
+
+#[test]
+fn test_prune_respects_package_lock_false_format_package_lock_and_env_dry_run() {
+    let rnpm_bin = env!("CARGO_BIN_EXE_rnpm");
+
+    // 1. package-lock=false + hidden lockfile must not create package-lock.json
+    let tmp1 = tempdir().unwrap();
+    let r1 = tmp1.path();
+    fs::create_dir_all(r1.join("local-p")).unwrap();
+    fs::write(
+        r1.join("local-p/package.json"),
+        r#"{"name":"p","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        r1.join("package.json"),
+        r#"{"name":"no-lock","version":"1.0.0","dependencies":{"p":"file:./local-p"}}"#,
+    )
+    .unwrap();
+    fs::write(r1.join(".npmrc"), "package-lock=false\n").unwrap();
+    fs::create_dir_all(r1.join("node_modules/extra")).unwrap();
+    fs::write(
+        r1.join("node_modules/extra/package.json"),
+        r#"{"name":"extra","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let out1 = Command::new(rnpm_bin)
+        .current_dir(r1)
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false")
+        .args(["prune"])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "stderr: {}", String::from_utf8_lossy(&out1.stderr));
+    assert!(!r1.join("package-lock.json").exists());
+    assert!(!r1.join("node_modules/extra").exists());
+
+    // 2. format-package-lock=false + env dry-run=true
+    let tmp2 = tempdir().unwrap();
+    let r2 = tmp2.path();
+    fs::write(
+        r2.join("package.json"),
+        r#"{"name":"fmt-lock","version":"1.0.0","dependencies":{"p":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(r2.join(".npmrc"), "format-package-lock=false\n").unwrap();
+    fs::write(
+        r2.join("package-lock.json"),
+        r#"{"name":"fmt-lock","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fmt-lock","version":"1.0.0","dependencies":{"p":"1.0.0"}},"node_modules/p":{"version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(r2.join("node_modules/p")).unwrap();
+    fs::create_dir_all(r2.join("node_modules/extra")).unwrap();
+    fs::write(
+        r2.join("node_modules/p/package.json"),
+        r#"{"name":"p","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        r2.join("node_modules/extra/package.json"),
+        r#"{"name":"extra","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    // npm_config_dry_run=true must not delete extra
+    let dry_out = Command::new(rnpm_bin)
+        .current_dir(r2)
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false")
+        .env("npm_config_dry_run", "true")
+        .args(["prune", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success());
+    assert!(r2.join("node_modules/extra").is_dir());
+
+    // Real single-pass prune must keep minified package-lock.json
+    let real_out = Command::new(rnpm_bin)
+        .current_dir(r2)
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false")
+        .args(["prune", "--json"])
+        .output()
+        .unwrap();
+    assert!(real_out.status.success());
+    assert!(!r2.join("node_modules/extra").exists());
+    let lock_text = fs::read_to_string(r2.join("package-lock.json")).unwrap();
+    assert!(!lock_text.trim_end().contains('\n'), "lockfile should stay minified: {lock_text}");
+}

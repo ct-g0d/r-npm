@@ -376,3 +376,35 @@ fn ls_all_json_key_order_long_omit_problems_and_workspaces_parity() {
     let val_omit: serde_json::Value = serde_json::from_slice(&out_omit.stdout).unwrap();
     assert_eq!(val_omit["dependencies"]["pkg-dev"]["extraneous"], true);
 }
+
+#[test]
+fn ls_slim_manifest_fallback_handles_quirky_package_json() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"quirky-root","version":"1.0.0","dependencies":{"quirky-dep":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    let dep = root.join("node_modules/quirky-dep");
+    let nested = dep.join("node_modules/nested-ok");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        dep.join("package.json"),
+        r#"{"name":"quirky-dep","version":"1.2.3","dependencies":{"nested-ok":"^1.0.0"},"peerDependenciesMeta":{"opt":null}}"#,
+    )
+    .unwrap();
+    fs::write(
+        nested.join("package.json"),
+        r#"{"name":"nested-ok","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let out = run(root, &["ls", "--all", "--json"]);
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val["dependencies"]["quirky-dep"]["version"], "1.2.3");
+    assert_eq!(
+        val["dependencies"]["quirky-dep"]["dependencies"]["nested-ok"]["version"],
+        "1.0.0"
+    );
+}

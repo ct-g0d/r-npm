@@ -58,6 +58,7 @@ fn can_attempt_single_pass(args: &PruneCommandArgs, config: &rnpm_config::Config
         return false;
     }
     if config.get_bool("force").unwrap_or(false)
+        || config.get_bool("global") == Some(true)
         || config.get_bool("package-lock") == Some(false)
         || config.get_bool("no-package-lock").unwrap_or(false)
         || config.get_bool("strict-allow-scripts").unwrap_or(false)
@@ -66,6 +67,9 @@ fn can_attempt_single_pass(args: &PruneCommandArgs, config: &rnpm_config::Config
         || config.get_bool("legacy_bundling").unwrap_or(false)
         || config.get_bool("global-style").unwrap_or(false)
         || config.get_bool("global_style").unwrap_or(false)
+        || config
+            .get("lockfile-version")
+            .is_some_and(|v| v.trim() != "3")
     {
         return false;
     }
@@ -151,7 +155,8 @@ async fn finish_single_pass_prune(
 ) -> Result<()> {
     let mut report = rnpm_install::ReifyReport::default();
     let mut final_lockfile = None;
-    if args.dry_run {
+    let dry_run = args.dry_run || config.get_bool("dry-run").unwrap_or(false);
+    if dry_run {
         push_removed_changes(&mut report, &analysis.extraneous_packages, None, false);
         report.inventory = if let Some(lf) = lockfile {
             lf.packages.len() + usize::from(!lf.packages.contains_key(""))
@@ -163,6 +168,9 @@ async fn finish_single_pass_prune(
                 + 1
         };
     } else {
+        rnpm_lockfile::set_format_package_lock(
+            config.get_bool("format-package-lock").unwrap_or(true),
+        );
         let (summary, updated_lock) = rnpm_install::prune::execute_prune_with_inputs(
             current_dir,
             &analysis.extraneous_packages,
@@ -196,7 +204,7 @@ async fn finish_single_pass_prune(
         current_dir,
         &report,
         args.json,
-        args.dry_run,
+        dry_run,
         args.silent,
         start_time.elapsed(),
         Some(config),
@@ -234,9 +242,10 @@ pub(crate) async fn run_with_config(
         }
     };
 
+    let dry_run = args.dry_run || config.get_bool("dry-run").unwrap_or(false);
     let nm_dir = current_dir.join("node_modules");
     let had_nm = nm_dir.exists();
-    if !args.dry_run {
+    if !dry_run {
         rnpm_install::prune::check_lockfile_writable(&current_dir)?;
     }
 
@@ -254,7 +263,7 @@ pub(crate) async fn run_with_config(
         if let Ok(manifest) = Manifest::from_file_readonly(&manifest_path) {
             let legacy_peer_deps = config.get_bool("legacy-peer-deps").unwrap_or(false);
             let ignore_scripts = config.get_bool("ignore-scripts").unwrap_or(false);
-            let hook_blocks = !args.dry_run && !ignore_scripts && root_has_install_hooks(&manifest);
+            let hook_blocks = !dry_run && !ignore_scripts && root_has_install_hooks(&manifest);
             let eligible_manifest = manifest.workspaces.is_none()
                 && !manifest.extra.contains_key("overrides")
                 && !manifest.extra.contains_key("allowScripts")
@@ -328,12 +337,16 @@ pub(crate) async fn run_with_config(
         }
     }
 
+    let package_lock_enabled = config.get_bool("package-lock") != Some(false)
+        && !config.get_bool("no-package-lock").unwrap_or(false);
     let install_options = InstallOptions {
         project_dir: current_dir.clone(),
         omit_dev,
         omit_optional,
         omit_peer,
-        dry_run: args.dry_run,
+        package_lock: package_lock_enabled,
+        no_package_lock: !package_lock_enabled,
+        dry_run,
         workspace_root: args.workspace_root,
         workspace: args.workspace,
         workspaces: args.workspaces,
@@ -352,14 +365,18 @@ pub(crate) async fn run_with_config(
     )?;
     let mut report = install_summary.reify.unwrap_or_default();
     let mut updated_lockfile = None;
-    if args.dry_run {
+    if dry_run {
         push_removed_changes(&mut report, &analysis.extraneous_packages, None, true);
     } else {
+        let project_lock_exists =
+            package_lock_enabled && rnpm_install::resolve_lockfile_path(&current_dir).0.is_file();
         let (summary, updated_lock) = rnpm_install::prune::execute_prune_with_inputs(
             &current_dir,
             &analysis.extraneous_packages,
             preloaded_manifest.as_ref(),
-            installer.last_lockfile(),
+            project_lock_exists
+                .then(|| installer.last_lockfile())
+                .flatten(),
             true,
         )?;
         if !had_nm && install_summary.packages_installed == 0 && nm_dir.exists() {
@@ -388,7 +405,7 @@ pub(crate) async fn run_with_config(
         &current_dir,
         &report,
         args.json,
-        args.dry_run,
+        dry_run,
         args.silent,
         start_time.elapsed(),
         Some(config),
