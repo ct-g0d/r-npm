@@ -384,7 +384,9 @@ fn test_windows_job_object_grandchild_cleanup() {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
+            use std::os::windows::process::CommandExt;
             let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.creation_flags(process_guard::CREATE_NO_WINDOW);
             cmd.arg("/c").arg("node -e \"process.exit(0)\"");
             if let Ok(child) = cmd.spawn() {
                 assert!(g.assign_process(child.as_raw_handle()));
@@ -1514,6 +1516,283 @@ async fn test_lifecycle_timeout_terminates_grandchild_process_tree() {
 }
 
 #[tokio::test]
+async fn test_immediate_grandchild_short_timeout_kills_orphan_sync_and_async() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    // 1. Synchronous execution: script immediately spawns a long-lived grandchild,
+    // writes and prints its PID, and hits a short timeout (starting at 1s).
+    let sync_pid_file = root.join("immediate_grandchild_sync.pid");
+    let sync_pid_js = serde_json::to_string(&sync_pid_file.to_string_lossy()).unwrap();
+    let sync_script = root.join("immediate_grandchild_sync.js");
+    std::fs::write(
+        &sync_script,
+        format!(
+            "const {{ spawn }} = require('child_process');\n\
+            const fs = require('fs');\n\
+            const g = spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'], {{ detached: {}, stdio: 'ignore' }});\n\
+            g.unref();\n\
+            fs.writeFileSync({sync_pid_js}, String(g.pid));\n\
+            console.log('GRANDCHILD_PID=' + g.pid);\n\
+            setTimeout(() => {{}}, 30000);\n",
+            if cfg!(windows) { "true" } else { "false" }
+        ),
+    )
+    .unwrap();
+
+    let sync_cmd = format!("node \"{}\"", sync_script.to_string_lossy().replace('\\', "/"));
+    let mut sync_grandchild_pid = None;
+    for timeout_ms in [1000u64, 1500, 3000] {
+        let _ = std::fs::remove_file(&sync_pid_file);
+        let sync_ctx =
+            LifecycleContext::new(root, root, "immediate-grandchild-sync", "postinstall", &sync_cmd)
+                .with_capture_output(true)
+                .with_timeout(std::time::Duration::from_millis(timeout_ms));
+
+        let sync_res = tokio::task::spawn_blocking(move || execute_lifecycle_script(&sync_ctx))
+            .await
+            .unwrap();
+        assert!(
+            sync_res.is_err(),
+            "Sync execution must fail with timeout error"
+        );
+        assert_eq!(
+            extract_error_exit_code(&sync_res.unwrap_err()),
+            124,
+            "Sync timeout must return exit code 124"
+        );
+        if let Ok(pid_text) = std::fs::read_to_string(&sync_pid_file) {
+            if let Ok(pid) = pid_text.trim().parse::<u32>() {
+                wait_for_process_exit(pid).await;
+                assert!(
+                    !process_guard::is_process_running(pid),
+                    "Sync grandchild process {pid} must be dead after timeout"
+                );
+                sync_grandchild_pid = Some(pid);
+                break;
+            }
+        }
+    }
+    assert!(
+        sync_grandchild_pid.is_some(),
+        "Sync script should have recorded grandchild PID before timeout"
+    );
+
+    // 2. Asynchronous execution stress loop: immediate grandchild + short timeout.
+    for iter in 0..3 {
+        let async_pid_file = root.join(format!("immediate_grandchild_async_{iter}.pid"));
+        let async_pid_js = serde_json::to_string(&async_pid_file.to_string_lossy()).unwrap();
+        let async_script = root.join(format!("immediate_grandchild_async_{iter}.js"));
+        std::fs::write(
+            &async_script,
+            format!(
+                "const {{ spawn }} = require('child_process');\n\
+                const fs = require('fs');\n\
+                const g = spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'], {{ detached: {}, stdio: 'ignore' }});\n\
+                g.unref();\n\
+                fs.writeFileSync({async_pid_js}, String(g.pid));\n\
+                console.log('GRANDCHILD_PID=' + g.pid);\n\
+                setTimeout(() => {{}}, 30000);\n",
+                if cfg!(windows) { "true" } else { "false" }
+            ),
+        )
+        .unwrap();
+
+        let async_cmd = format!(
+            "node \"{}\"",
+            async_script.to_string_lossy().replace('\\', "/")
+        );
+        let mut async_grandchild_pid = None;
+        for timeout_ms in [900u64, 1500, 3000] {
+            let _ = std::fs::remove_file(&async_pid_file);
+            let async_ctx = LifecycleContext::new(
+                root,
+                root,
+                "immediate-grandchild-async",
+                "postinstall",
+                &async_cmd,
+            )
+            .with_capture_output(true)
+            .with_timeout(std::time::Duration::from_millis(timeout_ms));
+
+            let async_res = execute_lifecycle_script_async(&async_ctx).await;
+            assert!(
+                async_res.is_err(),
+                "Async iteration {iter} must fail with timeout error"
+            );
+            assert_eq!(
+                extract_error_exit_code(&async_res.unwrap_err()),
+                124,
+                "Async timeout must return exit code 124"
+            );
+            if let Ok(pid_text) = std::fs::read_to_string(&async_pid_file) {
+                if let Ok(pid) = pid_text.trim().parse::<u32>() {
+                    wait_for_process_exit(pid).await;
+                    assert!(
+                        !process_guard::is_process_running(pid),
+                        "Async iteration {iter} grandchild process {pid} must be dead after timeout"
+                    );
+                    async_grandchild_pid = Some(pid);
+                    break;
+                }
+            }
+        }
+        assert!(
+            async_grandchild_pid.is_some(),
+            "Async iteration {iter} should have recorded grandchild PID before timeout"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_async_sandbox_max_execution_time_reports_effective_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let mut policy = ScriptSandboxPolicy::default();
+    policy.max_execution_time = Some(std::time::Duration::from_millis(250));
+
+    let ctx = LifecycleContext::new(
+        root,
+        root,
+        "sandbox-timeout-report-pkg",
+        "postinstall",
+        "node -e \"setTimeout(() => {}, 30000)\"",
+    )
+    .with_sandbox_policy(policy);
+
+    let err = execute_lifecycle_script_async(&ctx)
+        .await
+        .expect_err("Sandbox max_execution_time must trigger timeout");
+    assert_eq!(extract_error_exit_code(&err), 124);
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("0ns") && msg.contains("250ms"),
+        "Timeout error must report effective_timeout (250ms), got: {msg}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let marker_file = root.join("suspended_fail_closed.marker");
+    let escaped_marker = marker_file.to_string_lossy().replace('\\', "/");
+
+    let ctx = LifecycleContext::new(
+        root,
+        root,
+        "suspended-fail-closed-pkg",
+        "postinstall",
+        format!("node -e \"require('fs').writeFileSync('{escaped_marker}', 'ran')\""),
+    );
+    let env = build_process_env(&ctx);
+    let mut cmd = create_shell_command_with_env(&ctx, &env);
+    cmd.current_dir(&ctx.package_dir);
+    cmd.env_clear();
+    cmd.envs(env);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::null());
+
+    let res = spawn_contained_command_with_guard(
+        &mut cmd,
+        &process_guard::ProcessTreeGuard::with_invalid_handle_for_test(),
+        "test suspended fail-closed",
+    );
+    let err = res.expect_err("Job Object assignment failure must fail closed");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("Windows Job Object"),
+        "Error should report Job Object assignment failure: {err_msg}"
+    );
+
+    // Parse spawned PID from "(pid <N>)" and verify the suspended child was terminated.
+    let pid_start = err_msg
+        .find("(pid ")
+        .expect("Error message should include spawned child PID")
+        + 5;
+    let pid_end = err_msg[pid_start..]
+        .find(')')
+        .expect("Error message PID should have closing paren")
+        + pid_start;
+    let child_pid: u32 = err_msg[pid_start..pid_end]
+        .parse()
+        .expect("Spawned child PID should parse as u32");
+
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        !process_guard::is_process_running(child_pid),
+        "Suspended child process {child_pid} must be terminated when Job Object assignment fails"
+    );
+    assert!(
+        !marker_file.exists(),
+        "Script body must NEVER run when Job Object assignment fails before resume"
+    );
+
+    // 2. Real kernel AssignProcessToJobObject rejection (ActiveProcessLimit=1 already occupied)
+    //    must also fail closed without resuming the second suspended process.
+    let guard_limit_1 = process_guard::ProcessTreeGuard::new_with_limits(Some(1))
+        .expect("Job Object with ActiveProcessLimit=1 should initialize");
+
+    let mut occupant_cmd = std::process::Command::new("node");
+    occupant_cmd.arg("-e").arg("setTimeout(() => {}, 30000)");
+    let mut occupant =
+        spawn_contained_command_with_guard(&mut occupant_cmd, &guard_limit_1, "occupant-pkg")
+            .expect("First process should fit within ActiveProcessLimit=1");
+
+    let marker_limit = root.join("suspended_fail_closed_limit.marker");
+    let marker_limit_js = serde_json::to_string(&marker_limit.to_string_lossy()).unwrap();
+    let mut second_cmd = std::process::Command::new("node");
+    second_cmd.arg("-e").arg(format!(
+        "require('fs').writeFileSync({marker_limit_js}, 'ran');"
+    ));
+    let res_second =
+        spawn_contained_command_with_guard(&mut second_cmd, &guard_limit_1, "second-pkg");
+
+    assert!(guard_limit_1.terminate(0));
+    let _ = occupant.wait();
+
+    assert!(
+        res_second.is_err(),
+        "Kernel AssignProcessToJobObject rejection must fail closed"
+    );
+    assert!(
+        !marker_limit.exists(),
+        "Second script body must never run after AssignProcessToJobObject rejects it"
+    );
+}
+
+#[test]
+fn test_build_process_env_precomputed_skips_config_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let mut precomputed = HashMap::new();
+    precomputed.insert("PRECOMPUTED_ONLY_VAR".to_string(), "yes".to_string());
+    precomputed.insert("PATH".to_string(), "/custom/bin".to_string());
+
+    let mut ctx = LifecycleContext::new(
+        root,
+        root.join("nonexistent-pkg-dir"),
+        "precomputed-pkg",
+        "postinstall",
+        "echo hi",
+    );
+    ctx.config = None;
+    ctx.precomputed_env = Some(precomputed);
+
+    let env = build_process_env(&ctx);
+    assert_eq!(env.get("PRECOMPUTED_ONLY_VAR").map(String::as_str), Some("yes"));
+    assert_eq!(env.get("PATH").map(String::as_str), Some("/custom/bin"));
+    assert_eq!(env.get("npm_lifecycle_event").map(String::as_str), Some("postinstall"));
+    assert_eq!(env.get("npm_lifecycle_script").map(String::as_str), Some("echo hi"));
+    assert_eq!(env.get("npm_command").map(String::as_str), Some("install"));
+}
+
+#[tokio::test]
 async fn test_sigint_and_sigterm_exit_code_fidelity() {
     // 1. ScriptExitError exit code propagation
     let err_sigint = anyhow::Error::from(ScriptExitError {
@@ -1572,9 +1851,11 @@ async fn test_sigint_and_sigterm_exit_code_fidelity() {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
+        use std::os::windows::process::CommandExt;
         for target_code in [124u32, 130u32, 143u32] {
             let guard = process_guard::ProcessTreeGuard::new().unwrap();
             let mut cmd = std::process::Command::new("node");
+            cmd.creation_flags(process_guard::CREATE_NO_WINDOW);
             cmd.arg("-e").arg("setTimeout(() => {}, 30000)");
             let mut child = cmd.spawn().expect("Failed to spawn node process");
             assert!(guard.assign_process(child.as_raw_handle()));
@@ -5127,4 +5408,85 @@ async fn test_ensure_node_gyp_async_bootstrap_without_blocking() {
     .unwrap();
     let err = bootstrap_node_gyp_async(dir.path(), &cfg).await;
     assert!(err.is_err(), "unreachable local port must fail cleanly inside async bootstrap");
+}
+
+#[tokio::test]
+async fn test_topological_dep_and_root_hooks_share_env_and_scrub_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let dep_dir = root.join("node_modules").join("dep-env-pkg");
+    std::fs::create_dir_all(&dep_dir).unwrap();
+
+    let dep_out = root.join("dep_env.json");
+    let root_out = root.join("root_env.json");
+    let dep_out_js = serde_json::to_string(&dep_out.to_string_lossy()).unwrap();
+    let root_out_js = serde_json::to_string(&root_out.to_string_lossy()).unwrap();
+
+    let dep_script = root.join("dep_env_check.js");
+    let root_script = root.join("root_env_check.js");
+    let write_check_js = |out_js: &str| {
+        format!(
+            "require('fs').writeFileSync({out_js}, JSON.stringify({{\n\
+                event: process.env.npm_lifecycle_event,\n\
+                pkg: process.env.npm_package_name,\n\
+                script: process.env.npm_lifecycle_script,\n\
+                leaked: Object.keys(process.env).filter(k => k.toLowerCase().includes('authtoken'))\n\
+            }}));\n"
+        )
+    };
+    std::fs::write(&dep_script, write_check_js(&dep_out_js)).unwrap();
+    std::fs::write(&root_script, write_check_js(&root_out_js)).unwrap();
+
+    // Write .npmrc containing a credential token that must be scrubbed from script env
+    std::fs::write(
+        root.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=super_secret_batch_token\n",
+    )
+    .unwrap();
+
+    let mut dep_manifest = Manifest::default();
+    dep_manifest.name = Some("dep-env-pkg".to_string());
+    dep_manifest.version = Some("1.2.3".to_string());
+    dep_manifest.scripts.insert(
+        "postinstall".to_string(),
+        format!("node \"{}\"", dep_script.to_string_lossy().replace('\\', "/")),
+    );
+
+    let mut root_manifest = Manifest::default();
+    root_manifest.name = Some("root-env-pkg".to_string());
+    root_manifest.version = Some("9.9.9".to_string());
+    root_manifest.scripts.insert(
+        "prepare".to_string(),
+        format!(
+            "node \"{}\"",
+            root_script.to_string_lossy().replace('\\', "/")
+        ),
+    );
+
+    let dep_node = LifecyclePackageNode {
+        package_path: "node_modules/dep-env-pkg".to_string(),
+        disk_path: dep_dir,
+        manifest: dep_manifest,
+        source: PackageSource::Registry,
+        dependencies: vec![],
+        optional: false,
+    };
+
+    let opts = LifecycleOptions::new(root);
+    execute_topological(&[dep_node], &root_manifest, &opts)
+        .await
+        .expect("execute_topological should succeed for dep + root hooks");
+
+    let dep_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&dep_out).unwrap()).unwrap();
+    assert_eq!(dep_json["event"], "postinstall");
+    assert_eq!(dep_json["pkg"], "dep-env-pkg");
+    assert!(dep_json["leaked"].as_array().unwrap().is_empty());
+
+    let root_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&root_out).unwrap()).unwrap();
+    assert_eq!(root_json["event"], "prepare");
+    assert_eq!(root_json["pkg"], "root-env-pkg");
+    assert!(root_json["leaked"].as_array().unwrap().is_empty());
 }
