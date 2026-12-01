@@ -2375,6 +2375,7 @@ fn atomic_write_file_cleans_up_temp_files_on_success_and_error() {
             b"#!/bin/sh\necho 1\n",
             crate::AtomicWriteOptions {
                 unix_mode: Some(0o755),
+                ..Default::default()
             },
         )
         .unwrap();
