@@ -1561,7 +1561,7 @@ pub fn enrich_lockfile_from_installed_manifests(
 
 pub const FAST_PATH_STAMP_FILE: &str = ".rnpm-fast-noop.v1";
 pub const FAST_PATH_STAMP_REL_PATH: &str = "node_modules/.rnpm-fast-noop.v1";
-const STAMP_MAGIC: &[u8; 8] = b"RNFNP001";
+const STAMP_MAGIC: &[u8; 8] = b"RNFNP002";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -1585,14 +1585,10 @@ struct NpmrcProbe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AncestorProbe {
-    path: String,
-    exists: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DirectDepStamp {
+struct InstalledPkgStamp {
     rel_path: String,
+    dir_mtime_secs: u64,
+    dir_mtime_nanos: u32,
     must_be_symlink: bool,
 }
 
@@ -1603,10 +1599,11 @@ struct FastPathStamp {
     host_arch: String,
     options_config_hash: [u8; 32],
     env_fingerprint: [u8; 32],
+    npmrc_env_vars: Vec<(String, Option<String>)>,
     process_cli_fp: [u8; 32],
     cli_flags_fp: [u8; 32],
     npmrc_probes: Vec<NpmrcProbe>,
-    ancestor_probes: Vec<AncestorProbe>,
+    ancestor_probes: Vec<NpmrcProbe>,
     default_audit: bool,
     default_fund: bool,
     default_silent: bool,
@@ -1635,8 +1632,9 @@ struct FastPathStamp {
     workspaces: Vec<WorkspaceStamp>,
     scope_dirs: Vec<(String, u64, u32, u32)>,
     nested_nm_dirs: Vec<(String, u64, u32, u32)>,
+    nested_scope_dirs: Vec<(String, u64, u32, u32)>,
     top_level_symlinks: Vec<String>,
-    direct_deps: Vec<DirectDepStamp>,
+    installed_packages: Vec<InstalledPkgStamp>,
     workspace_targets: Vec<(String, u64, u64, u32)>,
 }
 
@@ -1787,6 +1785,17 @@ impl FastPathStamp {
         w.str(&self.host_arch);
         w.bytes32(&self.options_config_hash);
         w.bytes32(&self.env_fingerprint);
+        w.u32(self.npmrc_env_vars.len() as u32);
+        for (name, val) in &self.npmrc_env_vars {
+            w.str(name);
+            match val {
+                Some(v) => {
+                    w.u8(1);
+                    w.str(v);
+                }
+                None => w.u8(0),
+            }
+        }
         w.bytes32(&self.process_cli_fp);
         w.bytes32(&self.cli_flags_fp);
         w.u32(self.npmrc_probes.len() as u32);
@@ -1797,7 +1806,7 @@ impl FastPathStamp {
         w.u32(self.ancestor_probes.len() as u32);
         for probe in &self.ancestor_probes {
             w.str(&probe.path);
-            w.bool(probe.exists);
+            w.opt_file_stamp(probe.stamp.as_ref());
         }
         w.bool(self.default_audit);
         w.bool(self.default_fund);
@@ -1858,14 +1867,23 @@ impl FastPathStamp {
             w.u32(*nanos);
             w.u32(*count);
         }
+        w.u32(self.nested_scope_dirs.len() as u32);
+        for (path, secs, nanos, count) in &self.nested_scope_dirs {
+            w.str(path);
+            w.u64(*secs);
+            w.u32(*nanos);
+            w.u32(*count);
+        }
         w.u32(self.top_level_symlinks.len() as u32);
         for s in &self.top_level_symlinks {
             w.str(s);
         }
-        w.u32(self.direct_deps.len() as u32);
-        for d in &self.direct_deps {
-            w.str(&d.rel_path);
-            w.bool(d.must_be_symlink);
+        w.u32(self.installed_packages.len() as u32);
+        for pkg in &self.installed_packages {
+            w.str(&pkg.rel_path);
+            w.u64(pkg.dir_mtime_secs);
+            w.u32(pkg.dir_mtime_nanos);
+            w.bool(pkg.must_be_symlink);
         }
         w.u32(self.workspace_targets.len() as u32);
         for (path, len, secs, nanos) in &self.workspace_targets {
@@ -1892,6 +1910,20 @@ impl FastPathStamp {
         let host_arch = r.str()?;
         let options_config_hash = r.bytes32()?;
         let env_fingerprint = r.bytes32()?;
+        let npmrc_env_len = r.u32()? as usize;
+        if npmrc_env_len > 4096 {
+            return None;
+        }
+        let mut npmrc_env_vars = Vec::with_capacity(npmrc_env_len);
+        for _ in 0..npmrc_env_len {
+            let name = r.str()?;
+            let val = match r.u8()? {
+                0 => None,
+                1 => Some(r.str()?),
+                _ => return None,
+            };
+            npmrc_env_vars.push((name, val));
+        }
         let process_cli_fp = r.bytes32()?;
         let cli_flags_fp = r.bytes32()?;
 
@@ -1913,9 +1945,9 @@ impl FastPathStamp {
         }
         let mut ancestor_probes = Vec::with_capacity(anc_len);
         for _ in 0..anc_len {
-            ancestor_probes.push(AncestorProbe {
+            ancestor_probes.push(NpmrcProbe {
                 path: r.str()?,
-                exists: r.bool()?,
+                stamp: r.opt_file_stamp()?,
             });
         }
 
@@ -1997,6 +2029,15 @@ impl FastPathStamp {
             nested_nm_dirs.push((r.str()?, r.u64()?, r.u32()?, r.u32()?));
         }
 
+        let nested_scope_len = r.u32()? as usize;
+        if nested_scope_len > 65_536 {
+            return None;
+        }
+        let mut nested_scope_dirs = Vec::with_capacity(nested_scope_len);
+        for _ in 0..nested_scope_len {
+            nested_scope_dirs.push((r.str()?, r.u64()?, r.u32()?, r.u32()?));
+        }
+
         let sym_len = r.u32()? as usize;
         if sym_len > 65_536 {
             return None;
@@ -2006,14 +2047,16 @@ impl FastPathStamp {
             top_level_symlinks.push(r.str()?);
         }
 
-        let direct_len = r.u32()? as usize;
-        if direct_len > 65_536 {
+        let inst_len = r.u32()? as usize;
+        if inst_len > 131_072 {
             return None;
         }
-        let mut direct_deps = Vec::with_capacity(direct_len);
-        for _ in 0..direct_len {
-            direct_deps.push(DirectDepStamp {
+        let mut installed_packages = Vec::with_capacity(inst_len);
+        for _ in 0..inst_len {
+            installed_packages.push(InstalledPkgStamp {
                 rel_path: r.str()?,
+                dir_mtime_secs: r.u64()?,
+                dir_mtime_nanos: r.u32()?,
                 must_be_symlink: r.bool()?,
             });
         }
@@ -2037,6 +2080,7 @@ impl FastPathStamp {
             host_arch,
             options_config_hash,
             env_fingerprint,
+            npmrc_env_vars,
             process_cli_fp,
             cli_flags_fp,
             npmrc_probes,
@@ -2069,8 +2113,9 @@ impl FastPathStamp {
             workspaces,
             scope_dirs,
             nested_nm_dirs,
+            nested_scope_dirs,
             top_level_symlinks,
-            direct_deps,
+            installed_packages,
             workspace_targets,
         })
     }
@@ -2135,6 +2180,7 @@ pub struct PreConfigNoopQuery<'a> {
     pub strict_peer_deps: bool,
     pub offline: bool,
     pub bin_links_override: Option<bool>,
+    pub silent: bool,
     pub install_strategy: Option<&'a str>,
     pub os: Option<&'a str>,
     pub cpu: Option<&'a str>,
@@ -2161,6 +2207,7 @@ impl<'a> PreConfigNoopQuery<'a> {
             strict_peer_deps: false,
             offline: false,
             bin_links_override: None,
+            silent: false,
             install_strategy: None,
             os: None,
             cpu: None,
@@ -2190,10 +2237,32 @@ pub struct PreConfigHotNoopHit {
 }
 
 fn parse_omit_flags(omit: &[String], include: &[String]) -> (bool, bool, bool) {
-    let omit_dev = omit.iter().any(|s| s == "dev") && !include.iter().any(|i| i == "dev");
-    let omit_optional =
-        omit.iter().any(|s| s == "optional") && !include.iter().any(|i| i == "optional");
-    let omit_peer = omit.iter().any(|s| s == "peer") && !include.iter().any(|i| i == "peer");
+    let mut omit_dev = std::env::var("NODE_ENV").is_ok_and(|v| v == "production");
+    let mut omit_optional = false;
+    let mut omit_peer = false;
+
+    for val in omit {
+        for part in val.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "dev" | "development" | "prod" | "production" => omit_dev = true,
+                "optional" => omit_optional = true,
+                "peer" => omit_peer = true,
+                _ => {}
+            }
+        }
+    }
+
+    for val in include {
+        for part in val.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "dev" | "development" | "prod" | "production" => omit_dev = false,
+                "optional" => omit_optional = false,
+                "peer" => omit_peer = false,
+                _ => {}
+            }
+        }
+    }
+
     (omit_dev, omit_optional, omit_peer)
 }
 
@@ -2222,8 +2291,14 @@ pub fn compute_cli_flags_fingerprint(
     no_format_package_lock: bool,
     lockfile_version: Option<u32>,
 ) -> [u8; 32] {
-    let mut sorted_include = include.to_vec();
+    let mut sorted_include: Vec<String> = include
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
     sorted_include.sort();
+    sorted_include.dedup();
     let mut hasher = Sha256::new();
     hasher.update(
         format!(
@@ -2334,10 +2409,66 @@ fn compute_process_cli_fingerprint() -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn extract_npmrc_referenced_env_vars(bytes: &[u8], out: &mut HashSet<String>) {
+    if !bytes.contains(&b'$') {
+        return;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some(&(_, '$')) = chars.peek() {
+                chars.next();
+            }
+            continue;
+        }
+        if ch == '$' {
+            if let Some(&(_, '{')) = chars.peek() {
+                chars.next();
+                let rest = &text[idx + 2..];
+                let end = rest.find('}').unwrap_or(rest.len());
+                let inner = &rest[..end];
+                let name_end = inner
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(inner.len());
+                let name = &inner[..name_end];
+                if !name.is_empty() {
+                    out.insert(name.to_string());
+                }
+            } else {
+                let rest = &text[idx + 1..];
+                let name_end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(rest.len());
+                let name = &rest[..name_end];
+                if !name.is_empty() {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn file_stamp_and_bytes_from_path(path: &Path) -> Option<(FileStamp, Vec<u8>)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let stamp = file_stamp_from_bytes(&meta, &bytes)?;
+    Some((stamp, bytes))
+}
+
+struct NpmrcAndAncestorProbes {
+    npmrc_probes: Vec<NpmrcProbe>,
+    ancestor_probes: Vec<NpmrcProbe>,
+    npmrc_env_vars: Vec<(String, Option<String>)>,
+}
+
 fn collect_npmrc_and_ancestor_probes(
     project_dir: &Path,
     config: &Config,
-) -> (Vec<NpmrcProbe>, Vec<AncestorProbe>) {
+) -> NpmrcAndAncestorProbes {
     let mut candidate_paths: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut push_candidate = |p: PathBuf| {
@@ -2425,32 +2556,62 @@ fn collect_npmrc_and_ancestor_probes(
         }
     }
 
+    let mut env_var_names: HashSet<String> = HashSet::new();
     let npmrc_probes = candidate_paths
         .into_iter()
-        .map(|p| NpmrcProbe {
-            path: p.to_string_lossy().into_owned(),
-            stamp: file_stamp_from_path(&p),
+        .map(|p| {
+            let stamp = match file_stamp_and_bytes_from_path(&p) {
+                Some((s, bytes)) => {
+                    extract_npmrc_referenced_env_vars(&bytes, &mut env_var_names);
+                    Some(s)
+                }
+                None => None,
+            };
+            NpmrcProbe {
+                path: p.to_string_lossy().into_owned(),
+                stamp,
+            }
         })
         .collect();
 
     let mut ancestor_probes = Vec::new();
     for anc in project_dir.ancestors().skip(1) {
         let pkg = anc.join("package.json");
-        ancestor_probes.push(AncestorProbe {
+        ancestor_probes.push(NpmrcProbe {
             path: pkg.to_string_lossy().into_owned(),
-            exists: pkg.exists(),
+            stamp: file_stamp_from_path(&pkg),
         });
         let rc = anc.join(".npmrc");
-        ancestor_probes.push(AncestorProbe {
+        let rc_stamp = match file_stamp_and_bytes_from_path(&rc) {
+            Some((s, bytes)) => {
+                extract_npmrc_referenced_env_vars(&bytes, &mut env_var_names);
+                Some(s)
+            }
+            None => None,
+        };
+        ancestor_probes.push(NpmrcProbe {
             path: rc.to_string_lossy().into_owned(),
-            exists: rc.exists(),
+            stamp: rc_stamp,
         });
         if ws_root.as_deref() == Some(anc) {
             break;
         }
     }
 
-    (npmrc_probes, ancestor_probes)
+    let mut npmrc_env_vars: Vec<(String, Option<String>)> = env_var_names
+        .into_iter()
+        .map(|k| {
+            let val = std::env::var(&k).ok();
+            (k, val)
+        })
+        .collect();
+    npmrc_env_vars.sort_by(|a, b| a.0.cmp(&b.0));
+
+    NpmrcAndAncestorProbes {
+        npmrc_probes,
+        ancestor_probes,
+        npmrc_env_vars,
+    }
 }
 
 fn has_dev_engines_field(bytes: &[u8]) -> bool {
@@ -2697,8 +2858,10 @@ pub fn write_fast_path_stamp(
         }
     }
 
-    let workspace_members =
-        discover_workspaces_from_manifest(project_dir, root_manifest).unwrap_or_default();
+    let Ok(workspace_members) = discover_workspaces_from_manifest(project_dir, root_manifest)
+    else {
+        return Ok(());
+    };
     let has_workspaces = root_manifest.workspaces.is_some() || !workspace_members.is_empty();
     let mut workspaces: Vec<WorkspaceStamp> = workspace_members
         .iter()
@@ -2740,37 +2903,8 @@ pub fn write_fast_path_stamp(
     let (omit_dev, omit_optional, omit_peer) = effective_omit_flags(effective_opts);
     let platform_skipped = crate::lockfile_platform_skipped_packages(actual, &platform);
 
-    // Remove any legacy stamp before reading node_modules mtime.
-    let legacy_stamp_path = node_modules.join(".rnpm-fastpath.stamp");
-    if legacy_stamp_path.exists() {
-        let _ = std::fs::remove_file(&legacy_stamp_path);
-    }
-
-    // Ensure stamp file exists BEFORE capturing nm_dir_mtime and hidden_lock_stamp,
-    // and ensure hidden lockfile mtime >= node_modules directory mtime.
     let stamp_path = project_dir.join(FAST_PATH_STAMP_REL_PATH);
-    if !stamp_path.exists()
-        && std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&stamp_path)
-            .is_err()
-    {
-        return Ok(());
-    }
-    if let (Ok(nm_meta), Ok(hidden_meta)) = (
-        std::fs::symlink_metadata(&node_modules),
-        std::fs::symlink_metadata(&hidden_path),
-    ) {
-        if let (Ok(nm_mtime), Ok(hidden_mtime)) = (nm_meta.modified(), hidden_meta.modified()) {
-            if nm_mtime > hidden_mtime {
-                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&hidden_path) {
-                    let _ = f.set_modified(nm_mtime);
-                }
-            }
-        }
-    }
+    let legacy_stamp_path = node_modules.join(".rnpm-fastpath.stamp");
 
     let Ok(nm_meta) = std::fs::symlink_metadata(&node_modules) else {
         return Ok(());
@@ -2784,20 +2918,29 @@ pub fn write_fast_path_stamp(
     let Ok(nm_mtime) = nm_meta.modified() else {
         return Ok(());
     };
-    let Some((nm_dir_mtime_secs, nm_dir_mtime_nanos)) = system_time_to_pair_opt(nm_mtime) else {
+    let Some((mut nm_dir_mtime_secs, mut nm_dir_mtime_nanos)) = system_time_to_pair_opt(nm_mtime)
+    else {
         return Ok(());
     };
     let Ok(hidden_meta) = std::fs::symlink_metadata(&hidden_path) else {
         return Ok(());
     };
-    let Ok(hidden_mtime) = hidden_meta.modified() else {
+    let Ok(mut hidden_mtime) = hidden_meta.modified() else {
         return Ok(());
     };
-    if nm_mtime > hidden_mtime {
+    let hidden_readonly = hidden_meta.permissions().readonly();
+    if hidden_readonly && (nm_mtime > hidden_mtime || !stamp_path.exists()) {
         return Ok(());
     }
-    let Some(hidden_lock_stamp) = file_stamp_from_path(&hidden_path) else {
+    let Some(mut hidden_lock_stamp) = file_stamp_from_path(&hidden_path) else {
         return Ok(());
+    };
+    // Compare directory/package mtimes against at least nm_mtime when nm_mtime > hidden_mtime
+    // so clean recovery after transient node_modules updates can proceed safely before final sync.
+    let mtime_ceiling = if nm_mtime > hidden_mtime {
+        nm_mtime
+    } else {
+        hidden_mtime
     };
 
     // Scan node_modules on disk and match against hidden lockfile entries.
@@ -2824,13 +2967,16 @@ pub fn write_fast_path_stamp(
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
                 return Ok(());
             };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || rnpm_fs::is_junction(&entry.path()).unwrap_or(true)
+            {
                 return Ok(());
             }
             let Ok(mtime) = meta.modified() else {
                 return Ok(());
             };
-            if mtime > hidden_mtime {
+            if mtime > mtime_ceiling {
                 return Ok(());
             }
             let Some((secs, nanos)) = system_time_to_pair_opt(mtime) else {
@@ -2870,9 +3016,11 @@ pub fn write_fast_path_stamp(
 
     let mut top_level_symlinks = Vec::new();
     let mut nested_nm_dir_paths = HashSet::new();
+    let mut nested_scope_dir_paths = HashSet::new();
     let mut workspace_targets = Vec::new();
     let mut matched_top_keys = HashSet::new();
     let mut present_packages = HashSet::new();
+    let mut installed_packages: Vec<InstalledPkgStamp> = Vec::new();
 
     for (pkg_key, pkg_info) in &actual.packages {
         if pkg_key.is_empty() {
@@ -2932,6 +3080,21 @@ pub fn write_fast_path_stamp(
             if is_link && !*is_sym {
                 return Ok(());
             }
+            if (*is_sym || is_link) && !pkg_path.exists() {
+                return Ok(());
+            }
+            let Ok(dir_meta) = std::fs::symlink_metadata(pkg_path) else {
+                return Ok(());
+            };
+            let Ok(dir_mtime) = dir_meta.modified() else {
+                return Ok(());
+            };
+            if dir_mtime > mtime_ceiling {
+                return Ok(());
+            }
+            let Some((dir_secs, dir_nanos)) = system_time_to_pair_opt(dir_mtime) else {
+                return Ok(());
+            };
             let pkg_json = pkg_path.join("package.json");
             let Ok(pj_meta) = std::fs::metadata(&pkg_json) else {
                 return Ok(());
@@ -2942,19 +3105,36 @@ pub fn write_fast_path_stamp(
             matched_top_keys.insert(disk_rel_name.clone());
             present_packages.insert(normalized_key.to_string());
             if *is_sym || is_link {
-                top_level_symlinks.push(disk_rel_name);
+                top_level_symlinks.push(disk_rel_name.clone());
             }
+            installed_packages.push(InstalledPkgStamp {
+                rel_path: format!("node_modules/{disk_rel_name}"),
+                dir_mtime_secs: dir_secs,
+                dir_mtime_nanos: dir_nanos,
+                must_be_symlink: *is_sym || is_link,
+            });
         } else {
             let folder_path = project_dir.join(normalized_key.as_ref());
             let Ok(dir_meta) = std::fs::symlink_metadata(&folder_path) else {
                 return Ok(());
             };
+            let is_sym = dir_meta.file_type().is_symlink()
+                || rnpm_fs::is_junction(&folder_path).unwrap_or(false);
+            if is_link && !is_sym {
+                return Ok(());
+            }
+            if (is_sym || is_link) && !folder_path.exists() {
+                return Ok(());
+            }
             let Ok(dir_mtime) = dir_meta.modified() else {
                 return Ok(());
             };
-            if dir_mtime > hidden_mtime {
+            if dir_mtime > mtime_ceiling {
                 return Ok(());
             }
+            let Some((dir_secs, dir_nanos)) = system_time_to_pair_opt(dir_mtime) else {
+                return Ok(());
+            };
             let pkg_json = folder_path.join("package.json");
             let Ok(pj_meta) = std::fs::metadata(&pkg_json) else {
                 return Ok(());
@@ -2965,8 +3145,20 @@ pub fn write_fast_path_stamp(
             if let Some(idx) = normalized_key.rfind("/node_modules/") {
                 let nm_rel = &normalized_key[..idx + "/node_modules".len()];
                 nested_nm_dir_paths.insert(nm_rel.to_string());
+                let pkg_part = &normalized_key[idx + "/node_modules/".len()..];
+                if let Some((scope, _)) = pkg_part.split_once('/') {
+                    if scope.starts_with('@') {
+                        nested_scope_dir_paths.insert(format!("{nm_rel}/{scope}"));
+                    }
+                }
             }
             present_packages.insert(normalized_key.to_string());
+            installed_packages.push(InstalledPkgStamp {
+                rel_path: normalized_key.into_owned(),
+                dir_mtime_secs: dir_secs,
+                dir_mtime_nanos: dir_nanos,
+                must_be_symlink: is_sym || is_link,
+            });
         }
     }
 
@@ -2975,36 +3167,8 @@ pub fn write_fast_path_stamp(
         return Ok(());
     }
 
-    let mut direct_dep_names: HashSet<String> = HashSet::new();
-    for name in root_manifest.dependencies.keys() {
-        direct_dep_names.insert(name.clone());
-    }
-    if !omit_dev {
-        for name in root_manifest.dev_dependencies.keys() {
-            direct_dep_names.insert(name.clone());
-        }
-    }
-    if !omit_optional {
-        for name in root_manifest.optional_dependencies.keys() {
-            direct_dep_names.insert(name.clone());
-        }
-    }
-    if !omit_peer {
-        for name in root_manifest.peer_dependencies.keys() {
-            direct_dep_names.insert(name.clone());
-        }
-    }
-    let sym_set: HashSet<&str> = top_level_symlinks.iter().map(String::as_str).collect();
-    let mut direct_deps: Vec<DirectDepStamp> = direct_dep_names
-        .into_iter()
-        .filter(|name| matched_top_keys.contains(name.as_str()))
-        .map(|rel_path| DirectDepStamp {
-            must_be_symlink: sym_set.contains(rel_path.as_str()),
-            rel_path,
-        })
-        .collect();
-    direct_deps.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     top_level_symlinks.sort();
+    installed_packages.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let mut nested_nm_dirs = Vec::new();
     for nm_rel in nested_nm_dir_paths {
@@ -3012,10 +3176,16 @@ pub fn write_fast_path_stamp(
         let Ok(m) = std::fs::symlink_metadata(&p) else {
             return Ok(());
         };
-        if m.file_type().is_symlink() || !m.is_dir() {
+        if m.file_type().is_symlink() || !m.is_dir() || rnpm_fs::is_junction(&p).unwrap_or(true) {
             return Ok(());
         }
-        let Some((secs, nanos)) = m.modified().ok().and_then(system_time_to_pair_opt) else {
+        let Ok(mtime) = m.modified() else {
+            return Ok(());
+        };
+        if mtime > mtime_ceiling {
+            return Ok(());
+        }
+        let Some((secs, nanos)) = system_time_to_pair_opt(mtime) else {
             return Ok(());
         };
         let Ok(entries) = std::fs::read_dir(&p) else {
@@ -3025,6 +3195,9 @@ pub fn write_fast_path_stamp(
         for entry in entries.flatten() {
             let n = entry.file_name();
             let ns = n.to_string_lossy();
+            if ns.starts_with(".rnpm-trash") {
+                return Ok(());
+            }
             if !ns.starts_with('.') {
                 count = count.saturating_add(1);
             }
@@ -3032,7 +3205,49 @@ pub fn write_fast_path_stamp(
         nested_nm_dirs.push((nm_rel, secs, nanos, count));
     }
 
+    let mut nested_scope_dirs = Vec::new();
+    for scope_rel in nested_scope_dir_paths {
+        let p = project_dir.join(&scope_rel);
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            return Ok(());
+        };
+        if m.file_type().is_symlink() || !m.is_dir() || rnpm_fs::is_junction(&p).unwrap_or(true) {
+            return Ok(());
+        }
+        let Ok(mtime) = m.modified() else {
+            return Ok(());
+        };
+        if mtime > mtime_ceiling {
+            return Ok(());
+        }
+        let Some((secs, nanos)) = system_time_to_pair_opt(mtime) else {
+            return Ok(());
+        };
+        let Ok(entries) = std::fs::read_dir(&p) else {
+            return Ok(());
+        };
+        let mut count: u32 = 0;
+        for entry in entries.flatten() {
+            let n = entry.file_name();
+            let ns = n.to_string_lossy();
+            if ns.starts_with(".rnpm-trash") {
+                return Ok(());
+            }
+            if !ns.starts_with('.') {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&entry, &ft);
+                if ft.is_dir() || sym {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        nested_scope_dirs.push((scope_rel, secs, nanos, count));
+    }
+
     nested_nm_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    nested_scope_dirs.sort_by(|a, b| a.0.cmp(&b.0));
     workspace_targets.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut expected_bin_cmds = Vec::new();
@@ -3130,7 +3345,11 @@ pub fn write_fast_path_stamp(
         .config_override
         .as_ref()
         .expect("config_override set");
-    let (npmrc_probes, ancestor_probes) = collect_npmrc_and_ancestor_probes(project_dir, cfg);
+    let NpmrcAndAncestorProbes {
+        npmrc_probes,
+        ancestor_probes,
+        npmrc_env_vars,
+    } = collect_npmrc_and_ancestor_probes(project_dir, cfg);
     let env_fingerprint = compute_relevant_env_fingerprint();
     let process_cli_fp = compute_process_cli_fingerprint();
     let cli_flags_fp = effective_opts
@@ -3163,12 +3382,46 @@ pub fn write_fast_path_stamp(
         .clone()
         .unwrap_or_else(|| cfg.npmrc.registry.to_string());
 
+    // All read-only checks passed: now clean legacy stamp, align hidden lockfile mtime if needed,
+    // and atomically write the sidecar stamp.
+    if legacy_stamp_path.exists() {
+        let _ = std::fs::remove_file(&legacy_stamp_path);
+    }
+    if let (Ok(nm_now_meta), Ok(hidden_now_meta)) = (
+        std::fs::symlink_metadata(&node_modules),
+        std::fs::symlink_metadata(&hidden_path),
+    ) {
+        if let (Ok(nm_now), Ok(hidden_now)) = (nm_now_meta.modified(), hidden_now_meta.modified()) {
+            if nm_now > hidden_now {
+                if std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&hidden_path)
+                    .and_then(|f| f.set_modified(nm_now))
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                hidden_mtime = nm_now;
+                let Some(hl) = file_stamp_from_path(&hidden_path) else {
+                    return Ok(());
+                };
+                hidden_lock_stamp = hl;
+            }
+            if let Some((secs, nanos)) = system_time_to_pair_opt(nm_now) {
+                nm_dir_mtime_secs = secs;
+                nm_dir_mtime_nanos = nanos;
+            }
+        }
+    }
+    let _ = hidden_mtime;
+
     let mut stamp = FastPathStamp {
         rnpm_version: env!("CARGO_PKG_VERSION").to_string(),
         host_os: std::env::consts::OS.to_string(),
         host_arch: std::env::consts::ARCH.to_string(),
         options_config_hash,
         env_fingerprint,
+        npmrc_env_vars,
         process_cli_fp,
         cli_flags_fp,
         npmrc_probes,
@@ -3201,8 +3454,9 @@ pub fn write_fast_path_stamp(
         workspaces,
         scope_dirs,
         nested_nm_dirs,
+        nested_scope_dirs,
         top_level_symlinks,
-        direct_deps,
+        installed_packages,
         workspace_targets,
     };
 
@@ -3240,8 +3494,14 @@ pub fn write_fast_path_stamp(
                 std::fs::symlink_metadata(&hidden_path).and_then(|m| m.modified())
             {
                 if nm_after > hidden_after {
-                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&hidden_path) {
-                        let _ = f.set_modified(nm_after);
+                    if std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&hidden_path)
+                        .and_then(|f| f.set_modified(nm_after))
+                        .is_err()
+                    {
+                        let _ = std::fs::remove_file(&stamp_path);
+                        return Ok(());
                     }
                     if let Some(hl) = file_stamp_from_path(&hidden_path) {
                         stamp.hidden_lock = hl;
@@ -3303,6 +3563,11 @@ fn verify_stamp_filesystem_and_inputs(
         {
             return None;
         }
+        for (name, expected_val) in &stamp.npmrc_env_vars {
+            if std::env::var(name).ok().as_deref() != expected_val.as_deref() {
+                return None;
+            }
+        }
         for probe in &stamp.npmrc_probes {
             let p = Path::new(&probe.path);
             match &probe.stamp {
@@ -3316,9 +3581,18 @@ fn verify_stamp_filesystem_and_inputs(
                 }
             }
         }
-        for anc in &stamp.ancestor_probes {
-            if Path::new(&anc.path).exists() != anc.exists {
-                return None;
+    }
+
+    for anc in &stamp.ancestor_probes {
+        let p = Path::new(&anc.path);
+        match &anc.stamp {
+            Some(exp) => {
+                verify_file_stamp(p, exp)?;
+            }
+            None => {
+                if std::fs::symlink_metadata(p).is_ok() {
+                    return None;
+                }
             }
         }
     }
@@ -3387,7 +3661,7 @@ fn verify_stamp_filesystem_and_inputs(
     if stamp.has_workspaces {
         let manifest = Manifest::from_slice_readonly(&root_bytes).ok()?;
         let mut current_members =
-            discover_workspaces_from_manifest(project_dir, &manifest).unwrap_or_default();
+            discover_workspaces_from_manifest(project_dir, &manifest).ok()?;
         current_members.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
         if current_members.len() != stamp.workspaces.len() {
             return None;
@@ -3446,7 +3720,10 @@ fn verify_stamp_filesystem_and_inputs(
         if name_str.starts_with('@') {
             let &(exp_secs, exp_nanos, exp_count) = scope_map.get(name_str.as_ref())?;
             let meta = std::fs::symlink_metadata(entry.path()).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || rnpm_fs::is_junction(&entry.path()).unwrap_or(true)
+            {
                 return None;
             }
             let (secs, nanos) = meta.modified().ok().and_then(system_time_to_pair_opt)?;
@@ -3531,17 +3808,24 @@ fn verify_stamp_filesystem_and_inputs(
         }
     }
 
-    for dep in &stamp.direct_deps {
-        let dep_dir = node_modules.join(&dep.rel_path);
-        if dep.must_be_symlink {
-            let meta = std::fs::symlink_metadata(&dep_dir).ok()?;
-            let is_sym = meta.file_type().is_symlink()
-                || rnpm_fs::is_junction(&dep_dir).unwrap_or(false);
-            if !is_sym {
+    for pkg in &stamp.installed_packages {
+        let pkg_dir = project_dir.join(&pkg.rel_path);
+        let meta = std::fs::symlink_metadata(&pkg_dir).ok()?;
+        let is_sym =
+            meta.file_type().is_symlink() || rnpm_fs::is_junction(&pkg_dir).unwrap_or(false);
+        if pkg.must_be_symlink {
+            if !is_sym || !pkg_dir.exists() {
                 return None;
             }
+        } else if meta.file_type().is_symlink() || !meta.is_dir() || is_sym {
+            return None;
         }
-        let pj = dep_dir.join("package.json");
+        let mtime = meta.modified().ok()?;
+        let (secs, nanos) = system_time_to_pair_opt(mtime)?;
+        if secs != pkg.dir_mtime_secs || nanos != pkg.dir_mtime_nanos || mtime > hidden_mtime {
+            return None;
+        }
+        let pj = pkg_dir.join("package.json");
         let pj_meta = std::fs::metadata(&pj).ok()?;
         if !pj_meta.is_file() || pj_meta.len() == 0 {
             return None;
@@ -3551,7 +3835,10 @@ fn verify_stamp_filesystem_and_inputs(
     for (nm_rel, exp_secs, exp_nanos, exp_count) in &stamp.nested_nm_dirs {
         let p = project_dir.join(nm_rel);
         let meta = std::fs::symlink_metadata(&p).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || rnpm_fs::is_junction(&p).unwrap_or(true)
+        {
             return None;
         }
         let (secs, nanos) = meta.modified().ok().and_then(system_time_to_pair_opt)?;
@@ -3561,8 +3848,45 @@ fn verify_stamp_filesystem_and_inputs(
         let mut count: u32 = 0;
         for entry in std::fs::read_dir(&p).ok()?.flatten() {
             let n = entry.file_name();
-            if !n.to_string_lossy().starts_with('.') {
+            let ns = n.to_string_lossy();
+            if ns.starts_with(".rnpm-trash") {
+                return None;
+            }
+            if !ns.starts_with('.') {
                 count = count.saturating_add(1);
+            }
+        }
+        if count != *exp_count {
+            return None;
+        }
+    }
+
+    for (scope_rel, exp_secs, exp_nanos, exp_count) in &stamp.nested_scope_dirs {
+        let p = project_dir.join(scope_rel);
+        let meta = std::fs::symlink_metadata(&p).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || rnpm_fs::is_junction(&p).unwrap_or(true)
+        {
+            return None;
+        }
+        let (secs, nanos) = meta.modified().ok().and_then(system_time_to_pair_opt)?;
+        if secs != *exp_secs || nanos != *exp_nanos {
+            return None;
+        }
+        let mut count: u32 = 0;
+        for entry in std::fs::read_dir(&p).ok()?.flatten() {
+            let n = entry.file_name();
+            let ns = n.to_string_lossy();
+            if ns.starts_with(".rnpm-trash") {
+                return None;
+            }
+            if !ns.starts_with('.') {
+                let ft = entry.file_type().ok()?;
+                let sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&entry, &ft);
+                if ft.is_dir() || sym {
+                    count = count.saturating_add(1);
+                }
             }
         }
         if count != *exp_count {
@@ -3632,11 +3956,12 @@ pub fn try_pre_config_hot_noop_sync(
     }
 
     let effective_ignore = query.ignore_scripts || stamp.default_ignore_scripts;
+    let effective_silent = query.silent || stamp.default_silent;
     if verify_stamp_filesystem_and_inputs(
         query.project_dir,
         &stamp,
         effective_ignore,
-        stamp.default_silent,
+        effective_silent,
         true,
     )
     .is_none()
@@ -4765,5 +5090,212 @@ mod tests {
 
         // Restore cleanly to avoid leaving dangling reference warning on orig_stamp helper
         let _ = restore_stamp;
+    }
+
+    #[test]
+    fn test_jio2_review_regression_invariants() {
+        let tmp = tempdir().unwrap();
+        let parent = tmp.path().join("repo");
+        let root = parent.join("child");
+        let nm = root.join("node_modules");
+        let foo_dir = nm.join("foo");
+        let trans_dir = nm.join("trans");
+        let nested_unscoped = foo_dir.join("node_modules").join("nested-dep");
+        let nested_scope_pkg = foo_dir.join("node_modules").join("@nscope").join("sub");
+        let ws_glob_dir = root.join("pkgs");
+        std::fs::create_dir_all(&trans_dir).unwrap();
+        std::fs::create_dir_all(&nested_unscoped).unwrap();
+        std::fs::create_dir_all(&nested_scope_pkg).unwrap();
+        std::fs::create_dir_all(&ws_glob_dir).unwrap();
+        std::fs::write(
+            parent.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"child","version":"1.0.0","workspaces":["pkgs/*"],"dependencies":{"foo":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            foo_dir.join("package.json"),
+            r#"{"name":"foo","version":"1.0.0","dependencies":{"trans":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            trans_dir.join("package.json"),
+            r#"{"name":"trans","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nested_unscoped.join("package.json"),
+            r#"{"name":"nested-dep","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nested_scope_pkg.join("package.json"),
+            r#"{"name":"@nscope/sub","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let mut lockfile = LockfileV3::new("child", Some("1.0.0".to_string()));
+        lockfile.packages.insert(
+            "".to_string(),
+            LockfilePackage {
+                dependencies: Some(BTreeMap::from([("foo".to_string(), "^1.0.0".to_string())])),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/foo".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/trans".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/foo/node_modules/nested-dep".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/foo/node_modules/@nscope/sub".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.save_to_file(&root.join("package-lock.json")).unwrap();
+        lockfile.save_hidden(&root).unwrap();
+
+        let make_opts = || {
+            let mut opts = InstallOptions::default();
+            opts.project_dir = root.clone();
+            opts.cli_flags_fingerprint = Some(cli_flags_fingerprint_from_options(&opts));
+            let cfg = Config::load(Some(&root)).unwrap_or_default();
+            opts.config_override = Some(cfg.clone());
+            crate::normalize_install_options_with_config(&mut opts, &cfg).unwrap();
+            opts
+        };
+
+        // Ensure early bail in write_fast_path_stamp leaves NO 0-byte stamp on disk.
+        let early_trash = nm.join(".rnpm-trash-early");
+        std::fs::create_dir_all(&early_trash).unwrap();
+        write_fast_path_stamp(
+            &root,
+            &make_opts(),
+            None,
+            None,
+            Some(0),
+            Some(false),
+            Some(false),
+        )
+        .unwrap();
+        let stamp_path = root.join(FAST_PATH_STAMP_REL_PATH);
+        assert!(
+            !stamp_path.exists(),
+            "early bail in write_fast_path_stamp must not leave a 0-byte sidecar"
+        );
+        std::fs::remove_dir_all(&early_trash).unwrap();
+
+        let opts = make_opts();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(stamp_path.is_file());
+        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+            .unwrap()
+            .is_some());
+
+        // 1.1: `--omit` aliases & case-insensitive tokens must miss pre_config.
+        for bad_omit in ["development", "prod", "production", "DEV", "Optional", "Peer"] {
+            let omit_arr = vec![bad_omit.to_string()];
+            let mut q = PreConfigNoopQuery::new(&root);
+            q.omit = &omit_arr;
+            assert!(
+                try_pre_config_hot_noop_sync(&q).unwrap().is_none(),
+                "--omit={bad_omit} must invalidate pre_config fast path"
+            );
+        }
+        // `--omit=development --include=production` matches default `(false,false,false)` on omit flags,
+        // while still differing on `inc=["production"]` if original stamp had `inc=[]` (safe miss).
+        let omit_alias = vec!["development".to_string()];
+        let inc_alias = vec!["production".to_string()];
+        assert_eq!(parse_omit_flags(&omit_alias, &inc_alias), (false, false, false));
+
+        // 1.2: Corrupted/deleted transitive `node_modules/trans/package.json` must miss BOTH paths.
+        let trans_pj = trans_dir.join("package.json");
+        let trans_bytes = std::fs::read(&trans_pj).unwrap();
+        std::fs::remove_file(&trans_pj).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::write(&trans_pj, &trans_bytes).unwrap();
+        lockfile.save_hidden(&root).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+            .unwrap()
+            .is_some());
+
+        // 1.2: Truncating nested unscoped `nested-dep/package.json` to 0 bytes must miss BOTH paths.
+        let nested_pj = nested_unscoped.join("package.json");
+        let nested_bytes = std::fs::read(&nested_pj).unwrap();
+        std::fs::write(&nested_pj, b"").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::write(&nested_pj, &nested_bytes).unwrap();
+        lockfile.save_hidden(&root).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+
+        // 1.3: Deleting nested scoped package leaving empty `@nscope` dir must miss BOTH paths.
+        std::fs::remove_dir_all(&nested_scope_pkg).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::create_dir_all(&nested_scope_pkg).unwrap();
+        std::fs::write(
+            nested_scope_pkg.join("package.json"),
+            r#"{"name":"@nscope/sub","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        lockfile.save_hidden(&root).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+
+        // 1.4: Editing ancestor `package.json` in-place must invalidate BOTH paths.
+        let orig_parent = std::fs::read(parent.join("package.json")).unwrap();
+        std::fs::write(
+            parent.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0","workspaces":["child"]}"#,
+        )
+        .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::write(parent.join("package.json"), &orig_parent).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+            .unwrap()
+            .is_some());
+
+        // 1.6: Invalid workspace member JSON (with previously 0 members) must NOT swallow Err and hit!
+        let broken_ws = ws_glob_dir.join("broken");
+        std::fs::create_dir_all(&broken_ws).unwrap();
+        std::fs::write(broken_ws.join("package.json"), b"{not valid json").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
     }
 }

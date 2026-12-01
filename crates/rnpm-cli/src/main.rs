@@ -11128,8 +11128,13 @@ fn main() {
                 && current_dir
                     .join(rnpm_install::FAST_PATH_STAMP_REL_PATH)
                     .is_file()
+                && rnpm_config::find_workspace_root(&current_dir).is_none()
             {
                 let pre_install_start = std::time::Instant::now();
+                let cli_silent = cli_overrides
+                    .as_ref()
+                    .and_then(|o| o.get("loglevel"))
+                    .is_some_and(|v| v == "silent");
                 let query = rnpm_install::PreConfigNoopQuery {
                     project_dir: &current_dir,
                     omit,
@@ -11141,6 +11146,7 @@ fn main() {
                     strict_peer_deps,
                     offline,
                     bin_links_override: if no_bin_links { Some(false) } else { bin_links },
+                    silent: cli_silent,
                     install_strategy: install_strategy.as_deref(),
                     os: os.as_deref(),
                     cpu: cpu.as_deref(),
@@ -11164,10 +11170,6 @@ fn main() {
                     } else {
                         hit.default_fund
                     };
-                    let cli_silent = cli_overrides
-                        .as_ref()
-                        .and_then(|o| o.get("loglevel"))
-                        .is_some_and(|v| v == "silent");
                     let effective_silent = cli_silent || hit.default_silent;
                     let install_offline = offline || hit.default_offline;
                     if !audit_val || install_offline {
@@ -11316,7 +11318,9 @@ fn main() {
             };
             let mut speculative_audit = prep_opts.spawn_speculative_audit();
 
-            let pre_installer_hit = if let Some(hit) = pre_config_hit_summary {
+            let pre_installer_hit = if let Some(hit) = pre_config_hit_summary
+                .filter(|_| !prep_opts.timing_val && prep_opts.report_dir == current_dir)
+            {
                 Some(rnpm_install::InstallSummary {
                     packages_installed: 0,
                     reify: Some(rnpm_install::ReifyReport {

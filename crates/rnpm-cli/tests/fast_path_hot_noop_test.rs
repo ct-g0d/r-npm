@@ -207,3 +207,185 @@ fn test_pre_config_hot_noop_cli_end_to_end_and_env_invalidations() {
         "extra package arg must bypass fast path"
     );
 }
+
+#[test]
+fn test_pre_config_hot_noop_omit_aliases_npmrc_env_and_workspace_subdir() {
+    let tmp = tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let pkg_a = repo.join("packages").join("a");
+    let iso = tmp.path().join("iso");
+    let cache = iso.join("cache");
+    let prefix = iso.join("prefix");
+    let appdata = iso.join("appdata");
+    let localappdata = iso.join("localappdata");
+    let logs_dir = iso.join("logs");
+    let userconfig = iso.join("user.npmrc");
+    let globalconfig = iso.join("global.npmrc");
+    std::fs::create_dir_all(pkg_a.join("node_modules").join("prod-dep")).unwrap();
+    std::fs::create_dir_all(pkg_a.join("node_modules").join("dev-dep")).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&prefix).unwrap();
+    std::fs::create_dir_all(&appdata).unwrap();
+    std::fs::create_dir_all(&localappdata).unwrap();
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(&userconfig, "").unwrap();
+    std::fs::write(&globalconfig, "").unwrap();
+
+    // Parent dir starts WITHOUT workspaces
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"outer","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_a.join("package.json"),
+        r#"{"name":"pkg-a","version":"1.0.0","dependencies":{"prod-dep":"^1.0.0"},"devDependencies":{"dev-dep":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_a.join("node_modules").join("prod-dep").join("package.json"),
+        r#"{"name":"prod-dep","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_a.join("node_modules").join("dev-dep").join("package.json"),
+        r#"{"name":"dev-dep","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let mut lockfile = rnpm_lockfile::LockfileV3::new("pkg-a", Some("1.0.0".to_string()));
+    lockfile.packages.insert(
+        "".to_string(),
+        rnpm_lockfile::LockfilePackage {
+            dependencies: Some(BTreeMap::from([("prod-dep".to_string(), "^1.0.0".to_string())])),
+            dev_dependencies: Some(BTreeMap::from([("dev-dep".to_string(), "^1.0.0".to_string())])),
+            ..Default::default()
+        },
+    );
+    lockfile.packages.insert(
+        "node_modules/prod-dep".to_string(),
+        rnpm_lockfile::LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            resolved: Some("https://registry.npmjs.org/prod-dep/-/prod-dep-1.0.0.tgz".to_string()),
+            integrity: Some(
+                "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    .to_string(),
+            ),
+            ..Default::default()
+        },
+    );
+    lockfile.packages.insert(
+        "node_modules/dev-dep".to_string(),
+        rnpm_lockfile::LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            dev: Some(true),
+            resolved: Some("https://registry.npmjs.org/dev-dep/-/dev-dep-1.0.0.tgz".to_string()),
+            integrity: Some(
+                "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    .to_string(),
+            ),
+            ..Default::default()
+        },
+    );
+    lockfile.save_to_file(&pkg_a.join("package-lock.json")).unwrap();
+    lockfile.save_hidden(&pkg_a).unwrap();
+
+    let run_in_dir = |dir: &std::path::Path, args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rnpm"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.current_dir(dir)
+            .args(args)
+            .env("HOME", &iso)
+            .env("USERPROFILE", &iso)
+            .env("APPDATA", &appdata)
+            .env("LOCALAPPDATA", &localappdata)
+            .env("NPM_CONFIG_CACHE", &cache)
+            .env("NPM_CONFIG_PREFIX", &prefix)
+            .env("NPM_CONFIG_LOGS_DIR", &logs_dir)
+            .env("NPM_CONFIG_USERCONFIG", &userconfig)
+            .env("NPM_CONFIG_GLOBALCONFIG", &globalconfig)
+            .env_remove("NODE_ENV")
+            .env_remove("RNPM_TIMING");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    // 1. Project .npmrc using custom env var interpolation `${CUSTOM_SILENT_VAL}`
+    std::fs::write(pkg_a.join(".npmrc"), "loglevel=${CUSTOM_LOGLEVEL:-notice}\n").unwrap();
+    let p1 = run_in_dir(
+        &pkg_a,
+        &["install", "--offline", "--no-audit", "--no-fund"],
+        &[("CUSTOM_LOGLEVEL", "notice")],
+    );
+    assert!(p1.status.success(), "{}", String::from_utf8_lossy(&p1.stderr));
+    assert!(String::from_utf8_lossy(&p1.stdout).contains("up to date in "));
+
+    // Changing arbitrary custom env var referenced by `.npmrc` must invalidate pre_config
+    let p2 = run_in_dir(
+        &pkg_a,
+        &["install", "--offline", "--no-audit", "--no-fund"],
+        &[("CUSTOM_LOGLEVEL", "silent")],
+    );
+    assert!(p2.status.success());
+    assert!(
+        String::from_utf8_lossy(&p2.stdout).trim().is_empty(),
+        "custom interpolated env var change must bypass stale pre_config stamp"
+    );
+
+    // Re-stamp cleanly without .npmrc override
+    std::fs::remove_file(pkg_a.join(".npmrc")).unwrap();
+    let p3 = run_in_dir(&pkg_a, &["install", "--offline", "--no-audit", "--no-fund"], &[]);
+    assert!(p3.status.success());
+    assert!(pkg_a.join(rnpm_install::FAST_PATH_STAMP_REL_PATH).is_file());
+
+    // 2. `--omit=development` must bypass pre_config stamp and prune `dev-dep`
+    let omit_dev_out = run_in_dir(
+        &pkg_a,
+        &["install", "--offline", "--no-audit", "--no-fund", "--omit=development"],
+        &[],
+    );
+    assert!(
+        omit_dev_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&omit_dev_out.stderr)
+    );
+    assert!(
+        !pkg_a.join("node_modules").join("dev-dep").exists(),
+        "--omit=development must invalidate pre-config sidecar and prune dev-dep"
+    );
+
+    // 3. Re-add dev-dep to hidden/node_modules? Easier: clean stamp via normal install, then convert parent `repo`
+    // into a workspace root -> running `rnpm install` inside `pkg_a` must redirect to `repo`, NOT hit local stamp!
+    let p4 = run_in_dir(
+        &pkg_a,
+        &["install", "--offline", "--no-audit", "--no-fund", "--omit=dev"],
+        &[],
+    );
+    assert!(p4.status.success());
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"outer","version":"1.0.0","workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    let ws_redirect = run_in_dir(
+        &pkg_a,
+        &["install", "--offline", "--no-audit", "--no-fund", "--omit=dev"],
+        &[],
+    );
+    assert!(
+        !ws_redirect.status.success(),
+        "workspace member install after ancestor edit must redirect to repo root and fail offline rather than hitting local pkg_a stamp; stdout={}, stderr={}",
+        String::from_utf8_lossy(&ws_redirect.stdout),
+        String::from_utf8_lossy(&ws_redirect.stderr),
+    );
+    assert!(
+        !String::from_utf8_lossy(&ws_redirect.stdout).contains("up to date"),
+        "must not print up to date from stale member stamp after ancestor becomes workspace root"
+    );
+}
