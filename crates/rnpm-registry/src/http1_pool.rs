@@ -140,7 +140,23 @@ impl Http1Pool {
             let candidate = {
                 let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
                 let shard_ref = &mut *guard;
-                let item = if let Some(list) = shard_ref.by_host.get_mut(key) {
+                let back_expired = shard_ref
+                    .by_host
+                    .get(key)
+                    .and_then(|list| list.back())
+                    .is_some_and(|back| now.saturating_duration_since(back.last_used) >= idle_timeout);
+                let item = if back_expired {
+                    // Because sockets are inserted in chronological order under the lock, if the
+                    // newest socket (back) is expired then every socket for this host is expired;
+                    // drain them in this same lock acquisition and drop outside the lock.
+                    if let Some(mut list) = shard_ref.by_host.remove(key) {
+                        shard_ref.total_idle -= list.len();
+                        while let Some(c) = list.pop_front() {
+                            to_drop.push(c.stream);
+                        }
+                    }
+                    None
+                } else if let Some(list) = shard_ref.by_host.get_mut(key) {
                     let popped = list.pop_back();
                     if popped.is_some() {
                         shard_ref.total_idle -= 1;
@@ -161,25 +177,6 @@ impl Http1Pool {
                 break None;
             };
             let age = now.saturating_duration_since(candidate.last_used);
-            if age >= idle_timeout {
-                to_drop.push(candidate.stream);
-                // Because sockets are inserted in chronological order, if the newest
-                // socket (back) is expired then every remaining socket for this host is
-                // also expired; drain them out of the shard and drop outside the lock.
-                {
-                    let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(mut list) = guard.by_host.remove(key) {
-                        guard.total_idle -= list.len();
-                        while let Some(c) = list.pop_front() {
-                            to_drop.push(c.stream);
-                        }
-                    }
-                    if guard.total_idle == 0 {
-                        guard.fifo_order.clear();
-                    }
-                }
-                break None;
-            }
             if age < HOT_CHECKOUT_PROBE_AGE {
                 break Some(candidate.stream);
             }
@@ -2474,9 +2471,10 @@ async fn read_chunked_body(
         if remaining > 0 {
             buf.clear();
             pos = 0;
+            scratch.clear();
             let target_cap = remaining.min(CHUNK_SCRATCH_CAP);
             if scratch.capacity() < target_cap {
-                scratch.reserve(target_cap - scratch.len());
+                scratch.reserve(target_cap);
             }
             while remaining > 0 {
                 scratch.clear();
