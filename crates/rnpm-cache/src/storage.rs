@@ -3543,6 +3543,7 @@ impl Cache {
             self.root.join("_fingerprints"),
             self.root.join("packs"),
             self.root.join("cas"),
+            self.root.join(".rnpm-fast-noop"),
         ];
 
         for dir in &targets {

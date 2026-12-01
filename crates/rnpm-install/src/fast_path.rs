@@ -141,6 +141,19 @@ pub(crate) fn compute_project_fingerprint_with_inputs(
         }
     }
 
+    // 4. .npmrc configuration & registry settings + 5. Options impacting resolution and tree structure
+    hash_config_and_options(&mut hasher, project_dir, options, lockfile_version_num);
+
+    let digest = hasher.finalize();
+    Ok(HEXLOWER.encode(&digest))
+}
+
+fn hash_config_and_options(
+    hasher: &mut Sha256,
+    project_dir: &Path,
+    options: &InstallOptions,
+    lockfile_version_num: Option<u32>,
+) {
     // 4. .npmrc configuration & registry settings
     let config: std::borrow::Cow<'_, Config> = if let Some(ref c) = options.config_override {
         std::borrow::Cow::Borrowed(c)
@@ -307,9 +320,6 @@ pub(crate) fn compute_project_fingerprint_with_inputs(
         )
         .as_bytes(),
     );
-
-    let digest = hasher.finalize();
-    Ok(HEXLOWER.encode(&digest))
 }
 
 /// Validate hidden lockfile (`node_modules/.package-lock.json`).
@@ -1549,6 +1559,2541 @@ pub fn enrich_lockfile_from_installed_manifests(
     }
 }
 
+const FAST_NOOP_CACHE_SUBDIR: &str = ".rnpm-fast-noop";
+const STAMP_MAGIC: &[u8; 8] = b"RNFNP003";
+static TEMP_STAMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn canonical_project_dir_key(project_dir: &Path) -> String {
+    let resolved = std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let cleaned = path_clean::clean(resolved);
+    #[cfg(windows)]
+    {
+        let s = cleaned.to_string_lossy();
+        let stripped = s
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| s.into_owned());
+        stripped.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        cleaned.to_string_lossy().into_owned()
+    }
+}
+
+fn env_npm_config_cache_dir() -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    for (k_os, v_os) in std::env::vars_os() {
+        let k = k_os.to_string_lossy();
+        if k.eq_ignore_ascii_case("npm_config_cache") && !v_os.is_empty() {
+            let p = PathBuf::from(v_os);
+            if k == "npm_config_cache" {
+                return Some(p);
+            }
+            if fallback.is_none() {
+                fallback = Some(p);
+            }
+        }
+    }
+    fallback
+}
+
+fn resolve_fast_noop_stamp_path_inner(
+    project_dir: &Path,
+    explicit_cache_dir: Option<&Path>,
+    config: Option<&Config>,
+) -> (PathBuf, String) {
+    let cache_root = explicit_cache_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            rnpm_config::get_process_cli_overrides()
+                .as_ref()
+                .and_then(|o| o.get("cache"))
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            config.and_then(|cfg| {
+                cfg.npmrc
+                    .settings
+                    .get("cache")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+        })
+        .or_else(env_npm_config_cache_dir)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|a| PathBuf::from(a).join("rnpm").join("cache"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(".rnpm-cache"));
+
+    let key = canonical_project_dir_key(project_dir);
+    let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+    let hex = HEXLOWER.encode(&digest);
+    (
+        cache_root
+            .join(FAST_NOOP_CACHE_SUBDIR)
+            .join(format!("{hex}.v1")),
+        key,
+    )
+}
+
+/// Resolve the out-of-tree sidecar stamp path in rnpm's cache directory for `project_dir`.
+pub fn resolve_fast_noop_stamp_path(project_dir: &Path, cache_dir: Option<&Path>) -> PathBuf {
+    resolve_fast_noop_stamp_path_inner(project_dir, cache_dir, None).0
+}
+
+pub(crate) fn remove_fast_path_stamp(project_dir: &Path, options: &InstallOptions) {
+    let (stamp_path, _) = resolve_fast_noop_stamp_path_inner(
+        project_dir,
+        options.cache_dir.as_deref(),
+        options.config_override.as_ref(),
+    );
+    let _ = std::fs::remove_file(stamp_path);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceStamp {
+    relative_path: String,
+    pkg_json: Option<FileStamp>,
+    npmrc: Option<FileStamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NpmrcProbe {
+    path: String,
+    stamp: Option<FileStamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledPkgStamp {
+    rel_path: String,
+    dir_mtime_secs: u64,
+    dir_mtime_nanos: u32,
+    must_be_symlink: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FastPathStamp {
+    canonical_project_dir: String,
+    rnpm_version: String,
+    host_os: String,
+    host_arch: String,
+    options_config_hash: [u8; 32],
+    env_fingerprint: [u8; 32],
+    npmrc_env_vars: Vec<(String, Option<String>)>,
+    process_cli_fp: [u8; 32],
+    cli_flags_fp: [u8; 32],
+    npmrc_probes: Vec<NpmrcProbe>,
+    ancestor_probes: Vec<NpmrcProbe>,
+    default_audit: bool,
+    default_fund: bool,
+    default_silent: bool,
+    default_force: bool,
+    default_offline: bool,
+    default_ignore_scripts: bool,
+    default_registry: String,
+    root_manifest: FileStamp,
+    shrinkwrap: Option<FileStamp>,
+    package_lock: Option<FileStamp>,
+    hidden_lock: FileStamp,
+    nm_dir_mtime_secs: u64,
+    nm_dir_mtime_nanos: u32,
+    top_level_count: u32,
+    inventory: u64,
+    funding_count: Option<u64>,
+    has_dev_engines: bool,
+    root_has_install_hooks: bool,
+    has_script_warnings: bool,
+    has_unsatisfied_peer_deps: bool,
+    bin_links_enabled: bool,
+    bin_dir_stamp: Option<(u64, u32, u32)>,
+    expected_bin_cmds: Vec<String>,
+    expected_bin_files: Vec<String>,
+    has_workspaces: bool,
+    workspaces: Vec<WorkspaceStamp>,
+    scope_dirs: Vec<(String, u64, u32, u32)>,
+    nested_nm_dirs: Vec<(String, u64, u32, u32)>,
+    nested_scope_dirs: Vec<(String, u64, u32, u32)>,
+    top_level_symlinks: Vec<String>,
+    installed_packages: Vec<InstalledPkgStamp>,
+    workspace_targets: Vec<(String, u64, u64, u32)>,
+}
+
+struct StampWriter(Vec<u8>);
+
+impl StampWriter {
+    fn new() -> Self {
+        let mut buf = Vec::with_capacity(4096);
+        buf.extend_from_slice(STAMP_MAGIC);
+        Self(buf)
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+
+    fn bool(&mut self, v: bool) {
+        self.0.push(u8::from(v));
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn bytes32(&mut self, b: &[u8; 32]) {
+        self.0.extend_from_slice(b);
+    }
+
+    fn str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        self.u32(bytes.len() as u32);
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            Some(n) => {
+                self.u8(1);
+                self.u64(n);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn file_stamp(&mut self, fs: &FileStamp) {
+        self.u64(fs.len);
+        self.u64(fs.mtime_secs);
+        self.u32(fs.mtime_nanos);
+        self.bytes32(&fs.sha256);
+    }
+
+    fn opt_file_stamp(&mut self, opt: Option<&FileStamp>) {
+        match opt {
+            Some(fs) => {
+                self.u8(1);
+                self.file_stamp(fs);
+            }
+            None => self.u8(0),
+        }
+    }
+
+    fn finish_with_checksum(mut self) -> Vec<u8> {
+        let checksum: [u8; 32] = Sha256::digest(&self.0).into();
+        self.0.extend_from_slice(&checksum);
+        self.0
+    }
+}
+
+struct StampReader<'a>(&'a [u8]);
+
+impl<'a> StampReader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    fn bytes32(&mut self) -> Option<[u8; 32]> {
+        self.take(32)?.try_into().ok()
+    }
+
+    fn str(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes).ok().map(str::to_string)
+    }
+
+    fn opt_u64(&mut self) -> Option<Option<u64>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(self.u64()?)),
+            _ => None,
+        }
+    }
+
+    fn file_stamp(&mut self) -> Option<FileStamp> {
+        Some(FileStamp {
+            len: self.u64()?,
+            mtime_secs: self.u64()?,
+            mtime_nanos: self.u32()?,
+            sha256: self.bytes32()?,
+        })
+    }
+
+    fn opt_file_stamp(&mut self) -> Option<Option<FileStamp>> {
+        match self.u8()? {
+            0 => Some(None),
+            1 => Some(Some(self.file_stamp()?)),
+            _ => None,
+        }
+    }
+}
+
+impl FastPathStamp {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = StampWriter::new();
+        w.str(&self.canonical_project_dir);
+        w.str(&self.rnpm_version);
+        w.str(&self.host_os);
+        w.str(&self.host_arch);
+        w.bytes32(&self.options_config_hash);
+        w.bytes32(&self.env_fingerprint);
+        w.u32(self.npmrc_env_vars.len() as u32);
+        for (name, val) in &self.npmrc_env_vars {
+            w.str(name);
+            match val {
+                Some(v) => {
+                    w.u8(1);
+                    w.str(v);
+                }
+                None => w.u8(0),
+            }
+        }
+        w.bytes32(&self.process_cli_fp);
+        w.bytes32(&self.cli_flags_fp);
+        w.u32(self.npmrc_probes.len() as u32);
+        for probe in &self.npmrc_probes {
+            w.str(&probe.path);
+            w.opt_file_stamp(probe.stamp.as_ref());
+        }
+        w.u32(self.ancestor_probes.len() as u32);
+        for probe in &self.ancestor_probes {
+            w.str(&probe.path);
+            w.opt_file_stamp(probe.stamp.as_ref());
+        }
+        w.bool(self.default_audit);
+        w.bool(self.default_fund);
+        w.bool(self.default_silent);
+        w.bool(self.default_force);
+        w.bool(self.default_offline);
+        w.bool(self.default_ignore_scripts);
+        w.str(&self.default_registry);
+        w.file_stamp(&self.root_manifest);
+        w.opt_file_stamp(self.shrinkwrap.as_ref());
+        w.opt_file_stamp(self.package_lock.as_ref());
+        w.file_stamp(&self.hidden_lock);
+        w.u64(self.nm_dir_mtime_secs);
+        w.u32(self.nm_dir_mtime_nanos);
+        w.u32(self.top_level_count);
+        w.u64(self.inventory);
+        w.opt_u64(self.funding_count);
+        w.bool(self.has_dev_engines);
+        w.bool(self.root_has_install_hooks);
+        w.bool(self.has_script_warnings);
+        w.bool(self.has_unsatisfied_peer_deps);
+        w.bool(self.bin_links_enabled);
+        match self.bin_dir_stamp {
+            Some((secs, nanos, count)) => {
+                w.u8(1);
+                w.u64(secs);
+                w.u32(nanos);
+                w.u32(count);
+            }
+            None => w.u8(0),
+        }
+        w.u32(self.expected_bin_cmds.len() as u32);
+        for cmd in &self.expected_bin_cmds {
+            w.str(cmd);
+        }
+        w.u32(self.expected_bin_files.len() as u32);
+        for f in &self.expected_bin_files {
+            w.str(f);
+        }
+        w.bool(self.has_workspaces);
+        w.u32(self.workspaces.len() as u32);
+        for ws in &self.workspaces {
+            w.str(&ws.relative_path);
+            w.opt_file_stamp(ws.pkg_json.as_ref());
+            w.opt_file_stamp(ws.npmrc.as_ref());
+        }
+        w.u32(self.scope_dirs.len() as u32);
+        for (name, secs, nanos, count) in &self.scope_dirs {
+            w.str(name);
+            w.u64(*secs);
+            w.u32(*nanos);
+            w.u32(*count);
+        }
+        w.u32(self.nested_nm_dirs.len() as u32);
+        for (path, secs, nanos, count) in &self.nested_nm_dirs {
+            w.str(path);
+            w.u64(*secs);
+            w.u32(*nanos);
+            w.u32(*count);
+        }
+        w.u32(self.nested_scope_dirs.len() as u32);
+        for (path, secs, nanos, count) in &self.nested_scope_dirs {
+            w.str(path);
+            w.u64(*secs);
+            w.u32(*nanos);
+            w.u32(*count);
+        }
+        w.u32(self.top_level_symlinks.len() as u32);
+        for s in &self.top_level_symlinks {
+            w.str(s);
+        }
+        w.u32(self.installed_packages.len() as u32);
+        for pkg in &self.installed_packages {
+            w.str(&pkg.rel_path);
+            w.u64(pkg.dir_mtime_secs);
+            w.u32(pkg.dir_mtime_nanos);
+            w.bool(pkg.must_be_symlink);
+        }
+        w.u32(self.workspace_targets.len() as u32);
+        for (path, len, secs, nanos) in &self.workspace_targets {
+            w.str(path);
+            w.u64(*len);
+            w.u64(*secs);
+            w.u32(*nanos);
+        }
+        w.finish_with_checksum()
+    }
+
+    fn decode_and_verify(raw: &[u8]) -> Option<Self> {
+        if raw.len() < STAMP_MAGIC.len() + 32 || !raw.starts_with(STAMP_MAGIC) {
+            return None;
+        }
+        let (payload, checksum) = raw.split_at(raw.len() - 32);
+        let expected: [u8; 32] = Sha256::digest(payload).into();
+        if checksum != expected {
+            return None;
+        }
+        let mut r = StampReader(&payload[STAMP_MAGIC.len()..]);
+        let canonical_project_dir = r.str()?;
+        let rnpm_version = r.str()?;
+        let host_os = r.str()?;
+        let host_arch = r.str()?;
+        let options_config_hash = r.bytes32()?;
+        let env_fingerprint = r.bytes32()?;
+        let npmrc_env_len = r.u32()? as usize;
+        if npmrc_env_len > 4096 {
+            return None;
+        }
+        let mut npmrc_env_vars = Vec::with_capacity(npmrc_env_len);
+        for _ in 0..npmrc_env_len {
+            let name = r.str()?;
+            let val = match r.u8()? {
+                0 => None,
+                1 => Some(r.str()?),
+                _ => return None,
+            };
+            npmrc_env_vars.push((name, val));
+        }
+        let process_cli_fp = r.bytes32()?;
+        let cli_flags_fp = r.bytes32()?;
+
+        let npmrc_len = r.u32()? as usize;
+        if npmrc_len > 1024 {
+            return None;
+        }
+        let mut npmrc_probes = Vec::with_capacity(npmrc_len);
+        for _ in 0..npmrc_len {
+            npmrc_probes.push(NpmrcProbe {
+                path: r.str()?,
+                stamp: r.opt_file_stamp()?,
+            });
+        }
+
+        let anc_len = r.u32()? as usize;
+        if anc_len > 1024 {
+            return None;
+        }
+        let mut ancestor_probes = Vec::with_capacity(anc_len);
+        for _ in 0..anc_len {
+            ancestor_probes.push(NpmrcProbe {
+                path: r.str()?,
+                stamp: r.opt_file_stamp()?,
+            });
+        }
+
+        let default_audit = r.bool()?;
+        let default_fund = r.bool()?;
+        let default_silent = r.bool()?;
+        let default_force = r.bool()?;
+        let default_offline = r.bool()?;
+        let default_ignore_scripts = r.bool()?;
+        let default_registry = r.str()?;
+
+        let root_manifest = r.file_stamp()?;
+        let shrinkwrap = r.opt_file_stamp()?;
+        let package_lock = r.opt_file_stamp()?;
+        let hidden_lock = r.file_stamp()?;
+        let nm_dir_mtime_secs = r.u64()?;
+        let nm_dir_mtime_nanos = r.u32()?;
+        let top_level_count = r.u32()?;
+        let inventory = r.u64()?;
+        let funding_count = r.opt_u64()?;
+        let has_dev_engines = r.bool()?;
+        let root_has_install_hooks = r.bool()?;
+        let has_script_warnings = r.bool()?;
+        let has_unsatisfied_peer_deps = r.bool()?;
+        let bin_links_enabled = r.bool()?;
+        let bin_dir_stamp = match r.u8()? {
+            0 => None,
+            1 => Some((r.u64()?, r.u32()?, r.u32()?)),
+            _ => return None,
+        };
+
+        let bin_cmd_len = r.u32()? as usize;
+        if bin_cmd_len > 65_536 {
+            return None;
+        }
+        let mut expected_bin_cmds = Vec::with_capacity(bin_cmd_len);
+        for _ in 0..bin_cmd_len {
+            expected_bin_cmds.push(r.str()?);
+        }
+
+        let bin_file_len = r.u32()? as usize;
+        if bin_file_len > 131_072 {
+            return None;
+        }
+        let mut expected_bin_files = Vec::with_capacity(bin_file_len);
+        for _ in 0..bin_file_len {
+            expected_bin_files.push(r.str()?);
+        }
+
+        let has_workspaces = r.bool()?;
+        let ws_len = r.u32()? as usize;
+        if ws_len > 65_536 {
+            return None;
+        }
+        let mut workspaces = Vec::with_capacity(ws_len);
+        for _ in 0..ws_len {
+            workspaces.push(WorkspaceStamp {
+                relative_path: r.str()?,
+                pkg_json: r.opt_file_stamp()?,
+                npmrc: r.opt_file_stamp()?,
+            });
+        }
+
+        let scope_len = r.u32()? as usize;
+        if scope_len > 65_536 {
+            return None;
+        }
+        let mut scope_dirs = Vec::with_capacity(scope_len);
+        for _ in 0..scope_len {
+            scope_dirs.push((r.str()?, r.u64()?, r.u32()?, r.u32()?));
+        }
+
+        let nested_nm_len = r.u32()? as usize;
+        if nested_nm_len > 65_536 {
+            return None;
+        }
+        let mut nested_nm_dirs = Vec::with_capacity(nested_nm_len);
+        for _ in 0..nested_nm_len {
+            nested_nm_dirs.push((r.str()?, r.u64()?, r.u32()?, r.u32()?));
+        }
+
+        let nested_scope_len = r.u32()? as usize;
+        if nested_scope_len > 65_536 {
+            return None;
+        }
+        let mut nested_scope_dirs = Vec::with_capacity(nested_scope_len);
+        for _ in 0..nested_scope_len {
+            nested_scope_dirs.push((r.str()?, r.u64()?, r.u32()?, r.u32()?));
+        }
+
+        let sym_len = r.u32()? as usize;
+        if sym_len > 65_536 {
+            return None;
+        }
+        let mut top_level_symlinks = Vec::with_capacity(sym_len);
+        for _ in 0..sym_len {
+            top_level_symlinks.push(r.str()?);
+        }
+
+        let inst_len = r.u32()? as usize;
+        if inst_len > 131_072 {
+            return None;
+        }
+        let mut installed_packages = Vec::with_capacity(inst_len);
+        for _ in 0..inst_len {
+            installed_packages.push(InstalledPkgStamp {
+                rel_path: r.str()?,
+                dir_mtime_secs: r.u64()?,
+                dir_mtime_nanos: r.u32()?,
+                must_be_symlink: r.bool()?,
+            });
+        }
+
+        let ws_target_len = r.u32()? as usize;
+        if ws_target_len > 65_536 {
+            return None;
+        }
+        let mut workspace_targets = Vec::with_capacity(ws_target_len);
+        for _ in 0..ws_target_len {
+            workspace_targets.push((r.str()?, r.u64()?, r.u64()?, r.u32()?));
+        }
+
+        if !r.0.is_empty() {
+            return None;
+        }
+
+        Some(Self {
+            canonical_project_dir,
+            rnpm_version,
+            host_os,
+            host_arch,
+            options_config_hash,
+            env_fingerprint,
+            npmrc_env_vars,
+            process_cli_fp,
+            cli_flags_fp,
+            npmrc_probes,
+            ancestor_probes,
+            default_audit,
+            default_fund,
+            default_silent,
+            default_force,
+            default_offline,
+            default_ignore_scripts,
+            default_registry,
+            root_manifest,
+            shrinkwrap,
+            package_lock,
+            hidden_lock,
+            nm_dir_mtime_secs,
+            nm_dir_mtime_nanos,
+            top_level_count,
+            inventory,
+            funding_count,
+            has_dev_engines,
+            root_has_install_hooks,
+            has_script_warnings,
+            has_unsatisfied_peer_deps,
+            bin_links_enabled,
+            bin_dir_stamp,
+            expected_bin_cmds,
+            expected_bin_files,
+            has_workspaces,
+            workspaces,
+            scope_dirs,
+            nested_nm_dirs,
+            nested_scope_dirs,
+            top_level_symlinks,
+            installed_packages,
+            workspace_targets,
+        })
+    }
+}
+
+fn system_time_to_pair_opt(t: SystemTime) -> Option<(u64, u32)> {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+}
+
+fn file_stamp_from_bytes(meta: &std::fs::Metadata, bytes: &[u8]) -> Option<FileStamp> {
+    if !meta.is_file() {
+        return None;
+    }
+    let (mtime_secs, mtime_nanos) = system_time_to_pair_opt(meta.modified().ok()?)?;
+    Some(FileStamp {
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+        sha256: Sha256::digest(bytes).into(),
+    })
+}
+
+fn file_stamp_from_path(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    file_stamp_from_bytes(&meta, &bytes)
+}
+
+fn verify_file_stamp(path: &Path, expected: &FileStamp) -> Option<(SystemTime, Vec<u8>)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() != expected.len {
+        return None;
+    }
+    let mtime = meta.modified().ok()?;
+    let (secs, nanos) = system_time_to_pair_opt(mtime)?;
+    if secs != expected.mtime_secs || nanos != expected.mtime_nanos {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    if digest != expected.sha256 {
+        return None;
+    }
+    Some((mtime, bytes))
+}
+
+/// Query parameters for the pre-`Config::load` hot-noop sidecar check.
+#[derive(Debug, Clone)]
+pub struct PreConfigNoopQuery<'a> {
+    pub project_dir: &'a Path,
+    pub omit: &'a [String],
+    pub include: &'a [String],
+    pub ignore_scripts: bool,
+    pub foreground_scripts: bool,
+    pub strict_sandbox: bool,
+    pub legacy_peer_deps: bool,
+    pub strict_peer_deps: bool,
+    pub offline: bool,
+    pub bin_links_override: Option<bool>,
+    pub silent: bool,
+    pub install_strategy: Option<&'a str>,
+    pub os: Option<&'a str>,
+    pub cpu: Option<&'a str>,
+    pub libc: Option<&'a str>,
+    pub registry_url: Option<&'a str>,
+    pub cache_dir: Option<&'a Path>,
+    pub package_lock_override: Option<bool>,
+    pub no_package_lock: bool,
+    pub format_package_lock_override: Option<bool>,
+    pub no_format_package_lock: bool,
+    pub lockfile_version: Option<u32>,
+}
+
+impl<'a> PreConfigNoopQuery<'a> {
+    pub fn new(project_dir: &'a Path) -> Self {
+        Self {
+            project_dir,
+            omit: &[],
+            include: &[],
+            ignore_scripts: false,
+            foreground_scripts: false,
+            strict_sandbox: false,
+            legacy_peer_deps: false,
+            strict_peer_deps: false,
+            offline: false,
+            bin_links_override: None,
+            silent: false,
+            install_strategy: None,
+            os: None,
+            cpu: None,
+            libc: None,
+            registry_url: None,
+            cache_dir: None,
+            package_lock_override: None,
+            no_package_lock: false,
+            format_package_lock_override: None,
+            no_format_package_lock: false,
+            lockfile_version: None,
+        }
+    }
+}
+
+/// Summary returned by [`try_pre_config_hot_noop_sync`] on a verified hit.
+#[derive(Debug, Clone)]
+pub struct PreConfigHotNoopHit {
+    pub inventory: usize,
+    pub funding_count: Option<usize>,
+    pub default_audit: bool,
+    pub default_fund: bool,
+    pub default_silent: bool,
+    pub default_offline: bool,
+    pub default_registry: String,
+    pub lockfile_path: PathBuf,
+}
+
+fn parse_omit_flags(omit: &[String], include: &[String]) -> (bool, bool, bool) {
+    let mut omit_dev = std::env::var("NODE_ENV").is_ok_and(|v| v == "production");
+    let mut omit_optional = false;
+    let mut omit_peer = false;
+
+    for val in omit {
+        for part in val.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "dev" | "development" | "prod" | "production" => omit_dev = true,
+                "optional" => omit_optional = true,
+                "peer" => omit_peer = true,
+                _ => {}
+            }
+        }
+    }
+
+    for val in include {
+        for part in val.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "dev" | "development" | "prod" | "production" => omit_dev = false,
+                "optional" => omit_optional = false,
+                "peer" => omit_peer = false,
+                _ => {}
+            }
+        }
+    }
+
+    (omit_dev, omit_optional, omit_peer)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cli_flags_fingerprint(
+    omit_dev: bool,
+    omit_optional: bool,
+    omit_peer: bool,
+    include: &[String],
+    ignore_scripts: bool,
+    foreground_scripts: bool,
+    strict_sandbox: bool,
+    legacy_peer_deps: bool,
+    strict_peer_deps: bool,
+    offline: bool,
+    bin_links_override: Option<bool>,
+    install_strategy: Option<&str>,
+    os: Option<&str>,
+    cpu: Option<&str>,
+    libc: Option<&str>,
+    registry_url: Option<&str>,
+    cache_dir: Option<&Path>,
+    package_lock_override: Option<bool>,
+    no_package_lock: bool,
+    format_package_lock_override: Option<bool>,
+    no_format_package_lock: bool,
+    lockfile_version: Option<u32>,
+) -> [u8; 32] {
+    let mut sorted_include: Vec<String> = include
+        .iter()
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    sorted_include.sort();
+    sorted_include.dedup();
+    let mut hasher = Sha256::new();
+    hasher.update(
+        format!(
+            "omit={omit_dev},{omit_optional},{omit_peer}|inc={sorted_include:?}|is={ignore_scripts}|fg={foreground_scripts}|sb={strict_sandbox}|lp={legacy_peer_deps}|sp={strict_peer_deps}|off={offline}|bl={bin_links_override:?}|st={install_strategy:?}|os={os:?}|cpu={cpu:?}|libc={libc:?}|reg={registry_url:?}|cache={:?}|pl={package_lock_override:?}|npl={no_package_lock}|fpl={format_package_lock_override:?}|nfpl={no_format_package_lock}|lv={lockfile_version:?}",
+            cache_dir.map(|p| p.to_string_lossy().into_owned()),
+        )
+        .as_bytes(),
+    );
+    hasher.finalize().into()
+}
+
+/// Compute the pre-config CLI flags fingerprint from [`InstallOptions`] before config merging.
+pub fn cli_flags_fingerprint_from_options(options: &InstallOptions) -> [u8; 32] {
+    let (omit_dev, omit_optional, omit_peer) = effective_omit_flags(options);
+    let bin_links_override = (!options.bin_links).then_some(false);
+    let install_strategy = match options.install_strategy {
+        InstallStrategy::Hoisted => None,
+        InstallStrategy::Linked => Some("linked"),
+        InstallStrategy::Nested => Some("nested"),
+        InstallStrategy::Shallow => Some("shallow"),
+    };
+    let pkg_lock_override = (!options.package_lock).then_some(false);
+    compute_cli_flags_fingerprint(
+        omit_dev,
+        omit_optional,
+        omit_peer,
+        &options.include,
+        options.ignore_scripts,
+        options.foreground_scripts,
+        options.strict_sandbox,
+        options.legacy_peer_deps,
+        options.strict_peer_deps,
+        options.offline,
+        bin_links_override,
+        install_strategy,
+        options.os.as_deref(),
+        options.cpu.as_deref(),
+        options.libc.as_deref(),
+        options.registry_url.as_deref(),
+        options.cache_dir.as_deref(),
+        pkg_lock_override,
+        options.no_package_lock,
+        options.format_package_lock,
+        options.format_package_lock == Some(false),
+        options.lockfile_version,
+    )
+}
+
+fn compute_relevant_env_fingerprint() -> [u8; 32] {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (k_os, v_os) in std::env::vars_os() {
+        let k = k_os.to_string_lossy();
+        let lower = k.to_ascii_lowercase();
+        let is_relevant = lower.starts_with("npm_config_")
+            || lower.starts_with("rnpm_")
+            || matches!(
+                lower.as_str(),
+                "node_env"
+                    | "home"
+                    | "userprofile"
+                    | "appdata"
+                    | "localappdata"
+                    | "prefix"
+                    | "userconfig"
+                    | "globalconfig"
+                    | "http_proxy"
+                    | "https_proxy"
+                    | "no_proxy"
+                    | "all_proxy"
+                    | "ci"
+            );
+        if is_relevant {
+            pairs.push((k.into_owned(), v_os.to_string_lossy().into_owned()));
+        }
+    }
+    pairs.sort();
+    let mut hasher = Sha256::new();
+    for (k, v) in pairs {
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize().into()
+}
+
+fn compute_process_cli_fingerprint() -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    if let Some(uc) = rnpm_config::get_process_userconfig() {
+        hasher.update(b"uc=");
+        hasher.update(uc.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    }
+    if let Some(gc) = rnpm_config::get_process_globalconfig() {
+        hasher.update(b"gc=");
+        hasher.update(gc.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    }
+    if let Some(cli_map) = rnpm_config::get_process_cli_overrides() {
+        for (k, v) in cli_map {
+            hasher.update(b"cli=");
+            hasher.update(k.as_bytes());
+            hasher.update(b"=");
+            hasher.update(v.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn extract_npmrc_referenced_env_vars(bytes: &[u8], out: &mut HashSet<String>) {
+    if !bytes.contains(&b'$') {
+        return;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some(&(_, '$')) = chars.peek() {
+                chars.next();
+            }
+            continue;
+        }
+        if ch == '$' {
+            if let Some(&(_, '{')) = chars.peek() {
+                chars.next();
+                let rest = &text[idx + 2..];
+                let end = rest.find('}').unwrap_or(rest.len());
+                let inner = &rest[..end];
+                let name_end = inner
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(inner.len());
+                let name = &inner[..name_end];
+                if !name.is_empty() {
+                    out.insert(name.to_string());
+                }
+            } else {
+                let rest = &text[idx + 1..];
+                let name_end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(rest.len());
+                let name = &rest[..name_end];
+                if !name.is_empty() {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn file_stamp_and_bytes_from_path(path: &Path) -> Option<(FileStamp, Vec<u8>)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let stamp = file_stamp_from_bytes(&meta, &bytes)?;
+    Some((stamp, bytes))
+}
+
+struct NpmrcAndAncestorProbes {
+    npmrc_probes: Vec<NpmrcProbe>,
+    ancestor_probes: Vec<NpmrcProbe>,
+    npmrc_env_vars: Vec<(String, Option<String>)>,
+}
+
+fn collect_npmrc_and_ancestor_probes(
+    project_dir: &Path,
+    config: &Config,
+) -> NpmrcAndAncestorProbes {
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_candidate = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && p.as_os_str() != "false" && seen.insert(p.clone()) {
+            candidate_paths.push(p);
+        }
+    };
+
+    let cli_map = rnpm_config::get_process_cli_overrides();
+    let builtin_path = cli_map
+        .as_ref()
+        .and_then(|cli| cli.get("builtinconfig").or_else(|| cli.get("--builtinconfig")))
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("npm_config_builtinconfig")
+                .or_else(|| std::env::var_os("NPM_CONFIG_BUILTINCONFIG"))
+                .map(PathBuf::from)
+        });
+    if let Some(p) = builtin_path {
+        push_candidate(p);
+    }
+
+    let disable_global = rnpm_config::get_process_globalconfig()
+        .is_some_and(|p| p.as_os_str() == "false")
+        || cli_map
+            .as_ref()
+            .and_then(|cli| cli.get("globalconfig").or_else(|| cli.get("--globalconfig")))
+            .is_some_and(|v| v == "false");
+    if !disable_global {
+        let explicit_global = rnpm_config::get_process_globalconfig()
+            .or_else(|| {
+                cli_map
+                    .as_ref()
+                    .and_then(|cli| cli.get("globalconfig").or_else(|| cli.get("--globalconfig")))
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("npm_config_globalconfig")
+                    .or_else(|| std::env::var_os("NPM_CONFIG_GLOBALCONFIG"))
+                    .map(PathBuf::from)
+            });
+        if let Some(p) = explicit_global {
+            push_candidate(p);
+        } else {
+            push_candidate(rnpm_config::find_global_prefix().join("etc").join("npmrc"));
+            #[cfg(unix)]
+            push_candidate(PathBuf::from("/etc/npmrc"));
+        }
+    }
+
+    let disable_user = rnpm_config::get_process_userconfig()
+        .is_some_and(|p| p.as_os_str() == "false")
+        || cli_map
+            .as_ref()
+            .and_then(|cli| cli.get("userconfig").or_else(|| cli.get("--userconfig")))
+            .is_some_and(|v| v == "false");
+    if !disable_user {
+        let user_path = rnpm_config::get_process_userconfig()
+            .or_else(|| {
+                cli_map
+                    .as_ref()
+                    .and_then(|cli| cli.get("userconfig").or_else(|| cli.get("--userconfig")))
+                    .map(PathBuf::from)
+            })
+            .or_else(|| {
+                std::env::var_os("npm_config_userconfig")
+                    .or_else(|| std::env::var_os("NPM_CONFIG_USERCONFIG"))
+                    .map(PathBuf::from)
+            })
+            .or_else(|| config.npmrc.settings.get("userconfig").map(PathBuf::from))
+            .or_else(rnpm_config::find_user_npmrc);
+        if let Some(p) = user_path {
+            push_candidate(p);
+        }
+    }
+
+    let ws_root = rnpm_config::find_workspace_root(project_dir);
+    if let Some(ref ws) = ws_root {
+        push_candidate(ws.join(".npmrc"));
+    }
+    push_candidate(project_dir.join(".npmrc"));
+    for layer in &config.layers {
+        if let Some(ref src) = layer.source {
+            push_candidate(src.clone());
+        }
+    }
+
+    let mut env_var_names: HashSet<String> = HashSet::new();
+    let npmrc_probes = candidate_paths
+        .into_iter()
+        .map(|p| {
+            let stamp = match file_stamp_and_bytes_from_path(&p) {
+                Some((s, bytes)) => {
+                    extract_npmrc_referenced_env_vars(&bytes, &mut env_var_names);
+                    Some(s)
+                }
+                None => None,
+            };
+            NpmrcProbe {
+                path: p.to_string_lossy().into_owned(),
+                stamp,
+            }
+        })
+        .collect();
+
+    let mut ancestor_probes = Vec::new();
+    for anc in project_dir.ancestors().skip(1) {
+        let pkg = anc.join("package.json");
+        ancestor_probes.push(NpmrcProbe {
+            path: pkg.to_string_lossy().into_owned(),
+            stamp: file_stamp_from_path(&pkg),
+        });
+        let rc = anc.join(".npmrc");
+        let rc_stamp = match file_stamp_and_bytes_from_path(&rc) {
+            Some((s, bytes)) => {
+                extract_npmrc_referenced_env_vars(&bytes, &mut env_var_names);
+                Some(s)
+            }
+            None => None,
+        };
+        ancestor_probes.push(NpmrcProbe {
+            path: rc.to_string_lossy().into_owned(),
+            stamp: rc_stamp,
+        });
+        if ws_root.as_deref() == Some(anc) {
+            break;
+        }
+    }
+
+    let mut npmrc_env_vars: Vec<(String, Option<String>)> = env_var_names
+        .into_iter()
+        .map(|k| {
+            let val = std::env::var(&k).ok();
+            (k, val)
+        })
+        .collect();
+    npmrc_env_vars.sort_by(|a, b| a.0.cmp(&b.0));
+
+    NpmrcAndAncestorProbes {
+        npmrc_probes,
+        ancestor_probes,
+        npmrc_env_vars,
+    }
+}
+
+fn has_dev_engines_field(bytes: &[u8]) -> bool {
+    if !bytes.windows(12).any(|w| w == b"\"devEngines\"")
+        && !bytes.windows(2).any(|w| w == b"\\u")
+    {
+        return false;
+    }
+    let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    serde_json::from_slice::<serde_json::Value>(clean)
+        .ok()
+        .is_some_and(|v| v.get("devEngines").is_some())
+}
+
+fn dir_has_leftover_trash(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".rnpm-trash") {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_fast_path_options_config_hash(
+    project_dir: &Path,
+    options: &InstallOptions,
+    lockfile_version_num: Option<u32>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hash_config_and_options(&mut hasher, project_dir, options, lockfile_version_num);
+    if let Ok(node_env) = std::env::var("NODE_ENV") {
+        hasher.update(b"\nNODE_ENV=");
+        hasher.update(node_env.as_bytes());
+    }
+    if let Ok(store_env) = std::env::var("RNPM_STORE_DIR") {
+        hasher.update(b"\nRNPM_STORE_DIR=");
+        hasher.update(store_env.as_bytes());
+    }
+    if let Some(ref cache_dir) = options.cache_dir {
+        hasher.update(b"\ncache_dir=");
+        hasher.update(cache_dir.to_string_lossy().as_bytes());
+    }
+    hasher.update(format!("\nno_save={}", options.no_save).as_bytes());
+    if let Some(ref cfg) = options.config_override {
+        hasher.update(
+            format!(
+                "\npolicy_cfg:engine_strict={}:strict_allow={}:allow_all={}:allow_scripts={:?}:json={:?}:loglevel={:?}",
+                cfg.get_bool("engine-strict").unwrap_or(false),
+                cfg.get_bool("strict-allow-scripts").unwrap_or(false),
+                cfg.get_bool("dangerously-allow-all-scripts").unwrap_or(false),
+                cfg.get("allow-scripts"),
+                cfg.get_bool("json"),
+                cfg.get("loglevel"),
+            )
+            .as_bytes(),
+        );
+    }
+    hasher.finalize().into()
+}
+
+fn is_pre_installer_eligible(options: &InstallOptions) -> bool {
+    !options.is_global
+        && options.packages.is_empty()
+        && !options.force
+        && !options.dry_run
+        && !options.package_lock_only
+        && options.unlocked_packages.is_empty()
+        && options.vulnerability_constraints.is_empty()
+        && options.workspace.is_empty()
+        && !options.workspaces
+        && !options.workspace_root
+        && options.install_strategy != InstallStrategy::Linked
+}
+
+fn effective_omit_flags(options: &InstallOptions) -> (bool, bool, bool) {
+    let omit_dev = options.omit_dev && !options.include.iter().any(|i| i == "dev");
+    let omit_optional = options.omit_optional && !options.include.iter().any(|i| i == "optional");
+    let omit_peer = options.omit_peer && !options.include.iter().any(|i| i == "peer");
+    (omit_dev, omit_optional, omit_peer)
+}
+
+fn is_lockfile_pkg_skipped_or_omitted(
+    pkg_key: &str,
+    pkg_info: &rnpm_lockfile::LockfilePackage,
+    platform: &Platform,
+    platform_skipped: &HashSet<String>,
+    omit_dev: bool,
+    omit_optional: bool,
+    omit_peer: bool,
+) -> bool {
+    let is_platform_skipped = platform_skipped.contains(pkg_key)
+        || pkg_info
+            .extra
+            .get("skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || ((pkg_info.is_effective_optional() || pkg_info.is_peer_optional())
+            && !platform.matches_with_libc(
+                pkg_info.os.as_deref(),
+                pkg_info.cpu.as_deref(),
+                pkg_info.libc.as_deref(),
+            ));
+
+    let dev_opt = pkg_info.dev_optional.unwrap_or(false);
+    let is_dev = (pkg_info.is_dev() || pkg_info.dev.unwrap_or(false)) && !dev_opt;
+    let is_opt = (pkg_info.is_effective_optional() || pkg_info.is_peer_optional()) && !dev_opt;
+    let is_peer = pkg_info.peer.unwrap_or(false) || pkg_info.peer_optional.unwrap_or(false);
+    let is_omitted = (omit_dev && is_dev)
+        || (omit_optional && is_opt)
+        || (omit_dev && omit_optional && dev_opt)
+        || (omit_peer && is_peer);
+
+    is_platform_skipped || is_omitted
+}
+
+fn bin_shim_exists(bin_files: &HashSet<String>, bin_name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let lower = bin_name.to_ascii_lowercase();
+        bin_files.contains(&format!("{lower}.cmd"))
+            || bin_files.contains(&lower)
+            || bin_files.contains(&format!("{lower}.ps1"))
+    }
+    #[cfg(not(windows))]
+    {
+        bin_files.contains(bin_name)
+    }
+}
+
+/// Write or refresh `node_modules/.rnpm-fastpath.stamp` for the current installed tree.
+///
+/// Ensures `node_modules` directory mtime never exceeds `.package-lock.json` mtime.
+/// Silently skips writing the stamp if the tree is incomplete, ineligible, or invalid.
+pub fn write_fast_path_stamp(
+    project_dir: &Path,
+    options: &InstallOptions,
+    preloaded_root: Option<(&[u8], &Manifest)>,
+    preloaded_hidden: Option<&LockfileV3>,
+    funding_count: Option<usize>,
+    has_script_warnings: Option<bool>,
+    has_unsatisfied_peer_deps: Option<bool>,
+) -> Result<()> {
+    if !is_pre_installer_eligible(options) {
+        return Ok(());
+    }
+    let node_modules = project_dir.join("node_modules");
+    let hidden_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+    if !node_modules.is_dir() || !hidden_path.is_file() {
+        return Ok(());
+    }
+    if has_unsatisfied_peer_deps == Some(true) {
+        return Ok(());
+    }
+
+    let mut normalized_opts;
+    let effective_opts: &InstallOptions = if options.config_override.is_some() {
+        options
+    } else {
+        normalized_opts = options.clone();
+        let cfg = if normalized_opts.force_non_root_policy {
+            Config::load(None).unwrap_or_default()
+        } else {
+            Config::load(Some(project_dir)).unwrap_or_default()
+        };
+        normalized_opts.config_override = Some(cfg.clone());
+        crate::normalize_install_options_with_config(&mut normalized_opts, &cfg)?;
+        &normalized_opts
+    };
+
+    let manifest_path = project_dir.join("package.json");
+    let root_bytes_owned;
+    let root_manifest_owned;
+    let (pkg_json_bytes, root_manifest): (&[u8], &Manifest) = match preloaded_root {
+        Some((b, m)) => (b, m),
+        None => {
+            let Ok(bytes) = std::fs::read(&manifest_path) else {
+                return Ok(());
+            };
+            root_bytes_owned = bytes;
+            let Ok(m) = Manifest::from_slice_readonly(&root_bytes_owned) else {
+                return Ok(());
+            };
+            root_manifest_owned = m;
+            (&root_bytes_owned, &root_manifest_owned)
+        }
+    };
+    let Ok(root_meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return Ok(());
+    };
+    let Some(root_manifest_stamp) = file_stamp_from_bytes(&root_meta, pkg_json_bytes) else {
+        return Ok(());
+    };
+
+    let shrinkwrap_path = project_dir.join("npm-shrinkwrap.json");
+    let lockfile_path = project_dir.join("package-lock.json");
+    let shrinkwrap_stamp = file_stamp_from_path(&shrinkwrap_path);
+    let package_lock_stamp = file_stamp_from_path(&lockfile_path);
+
+    let lockfile_version_num = if shrinkwrap_path.is_file() {
+        std::fs::read_to_string(&shrinkwrap_path)
+            .ok()
+            .and_then(|s| crate::detect_lockfile_version(&s))
+    } else if lockfile_path.is_file() {
+        std::fs::read_to_string(&lockfile_path)
+            .ok()
+            .and_then(|s| crate::detect_lockfile_version(&s))
+    } else {
+        None
+    };
+
+    let actual_owned;
+    let actual: &LockfileV3 = match preloaded_hidden {
+        Some(l) => l,
+        None => {
+            let Ok(l) = LockfileV3::from_file_readonly(&hidden_path) else {
+                return Ok(());
+            };
+            actual_owned = l;
+            &actual_owned
+        }
+    };
+
+    if has_unsatisfied_peer_deps.is_none()
+        && !effective_opts.legacy_peer_deps
+        && actual.packages.values().any(|p| {
+            p.peer_dependencies
+                .as_ref()
+                .is_some_and(|peers| !peers.is_empty())
+        })
+    {
+        let proj_lock_path = crate::project_lockfile_path(project_dir);
+        let proj_lock = if effective_opts.package_lock_enabled() {
+            LockfileV3::load_from_file_readonly(&proj_lock_path).ok()
+        } else {
+            None
+        };
+        let peer_lock = proj_lock.as_ref().unwrap_or(actual);
+        let graph = crate::peer_graph_from_lockfile(peer_lock, root_manifest);
+        if crate::has_unsatisfied_peer_dependency(&graph) {
+            return Ok(());
+        }
+    }
+
+    let Ok(workspace_members) = discover_workspaces_from_manifest(project_dir, root_manifest)
+    else {
+        return Ok(());
+    };
+    let has_workspaces = root_manifest.workspaces.is_some() || !workspace_members.is_empty();
+    let mut workspaces: Vec<WorkspaceStamp> = workspace_members
+        .iter()
+        .map(|member| WorkspaceStamp {
+            relative_path: member.relative_path.clone(),
+            pkg_json: file_stamp_from_path(&member.path.join("package.json")),
+            npmrc: file_stamp_from_path(&member.path.join(".npmrc")),
+        })
+        .collect();
+    workspaces.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    let script_warnings_flag = match has_script_warnings {
+        Some(v) => v,
+        None => {
+            let cfg = effective_opts
+                .config_override
+                .as_ref()
+                .expect("config_override set");
+            let sp = crate::policy::ScriptPolicy::load(project_dir, cfg, false);
+            let ws_paths: HashSet<String> = workspace_members
+                .iter()
+                .map(|m| m.relative_path.clone())
+                .collect();
+            !sp.warnings.is_empty()
+                || crate::policy::unreviewed_scripts_warning_with_hints(
+                    actual,
+                    project_dir,
+                    &ws_paths,
+                    &sp,
+                    false,
+                    None,
+                    None,
+                )
+                .is_some()
+        }
+    };
+
+    let platform = effective_opts.platform();
+    let (omit_dev, omit_optional, omit_peer) = effective_omit_flags(effective_opts);
+    let platform_skipped = crate::lockfile_platform_skipped_packages(actual, &platform);
+
+    let (stamp_path, canonical_project_dir) = resolve_fast_noop_stamp_path_inner(
+        project_dir,
+        effective_opts.cache_dir.as_deref(),
+        effective_opts.config_override.as_ref(),
+    );
+
+    let Ok(nm_meta) = std::fs::symlink_metadata(&node_modules) else {
+        return Ok(());
+    };
+    if nm_meta.file_type().is_symlink()
+        || !nm_meta.is_dir()
+        || rnpm_fs::is_junction(&node_modules).unwrap_or(true)
+    {
+        return Ok(());
+    }
+    let Ok(nm_mtime) = nm_meta.modified() else {
+        return Ok(());
+    };
+    let Some((nm_dir_mtime_secs, nm_dir_mtime_nanos)) = system_time_to_pair_opt(nm_mtime) else {
+        return Ok(());
+    };
+    let Ok(hidden_meta) = std::fs::symlink_metadata(&hidden_path) else {
+        return Ok(());
+    };
+    let Ok(hidden_mtime) = hidden_meta.modified() else {
+        return Ok(());
+    };
+    if nm_mtime > hidden_mtime {
+        return Ok(());
+    }
+    let Some(hidden_lock_stamp) = file_stamp_from_path(&hidden_path) else {
+        return Ok(());
+    };
+    let mtime_ceiling = hidden_mtime;
+
+    // Scan node_modules on disk and match against hidden lockfile entries.
+    let mut disk_top_dirs: HashMap<String, (PathBuf, bool)> = HashMap::new();
+    let mut scope_dirs: Vec<(String, u64, u32, u32)> = Vec::new();
+    let Ok(nm_entries) = std::fs::read_dir(&node_modules) else {
+        return Ok(());
+    };
+    let mut top_level_count: u32 = 0;
+    for entry in nm_entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".rnpm-trash") {
+            return Ok(());
+        }
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_symlink = rnpm_fs::is_dir_entry_reparse_or_symlink(&entry, &ft);
+        if name_str.starts_with('@') {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                return Ok(());
+            };
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || rnpm_fs::is_junction(&entry.path()).unwrap_or(true)
+            {
+                return Ok(());
+            }
+            let Ok(mtime) = meta.modified() else {
+                return Ok(());
+            };
+            if mtime > mtime_ceiling {
+                return Ok(());
+            }
+            let Some((secs, nanos)) = system_time_to_pair_opt(mtime) else {
+                return Ok(());
+            };
+            let Ok(sub_entries) = std::fs::read_dir(entry.path()) else {
+                return Ok(());
+            };
+            let mut sub_count: u32 = 0;
+            for sub in sub_entries.flatten() {
+                let sub_name = sub.file_name();
+                let sub_str = sub_name.to_string_lossy();
+                if sub_str.starts_with(".rnpm-trash") {
+                    return Ok(());
+                }
+                if sub_str.starts_with('.') {
+                    continue;
+                }
+                let Ok(sub_ft) = sub.file_type() else {
+                    continue;
+                };
+                let sub_sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&sub, &sub_ft);
+                if !(sub_ft.is_dir() || sub_sym) {
+                    continue;
+                }
+                sub_count = sub_count.saturating_add(1);
+                top_level_count = top_level_count.saturating_add(1);
+                disk_top_dirs.insert(format!("{name_str}/{sub_str}"), (sub.path(), sub_sym));
+            }
+            scope_dirs.push((name_str.to_string(), secs, nanos, sub_count));
+        } else if ft.is_dir() || is_symlink {
+            top_level_count = top_level_count.saturating_add(1);
+            disk_top_dirs.insert(name_str.to_string(), (entry.path(), is_symlink));
+        }
+    }
+    scope_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut top_level_symlinks = Vec::new();
+    let mut nested_nm_dir_paths = HashSet::new();
+    let mut nested_scope_dir_paths = HashSet::new();
+    let mut workspace_targets = Vec::new();
+    let mut matched_top_keys = HashSet::new();
+    let mut present_packages = HashSet::new();
+    let mut installed_packages: Vec<InstalledPkgStamp> = Vec::new();
+
+    for (pkg_key, pkg_info) in &actual.packages {
+        if pkg_key.is_empty() {
+            continue;
+        }
+        let normalized_key: Cow<str> = if pkg_key.contains('\\') {
+            Cow::Owned(pkg_key.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(pkg_key)
+        };
+        if !normalized_key.starts_with("node_modules/")
+            && !normalized_key.contains("/node_modules/")
+        {
+            let ws_pkg_json = project_dir.join(normalized_key.as_ref()).join("package.json");
+            let Ok(m) = std::fs::metadata(&ws_pkg_json) else {
+                return Ok(());
+            };
+            if !m.is_file() || m.len() == 0 {
+                return Ok(());
+            }
+            let Some((secs, nanos)) = m.modified().ok().and_then(system_time_to_pair_opt) else {
+                return Ok(());
+            };
+            workspace_targets.push((normalized_key.into_owned(), m.len(), secs, nanos));
+            continue;
+        }
+
+        if is_lockfile_pkg_skipped_or_omitted(
+            pkg_key,
+            pkg_info,
+            &platform,
+            &platform_skipped,
+            omit_dev,
+            omit_optional,
+            omit_peer,
+        ) {
+            continue;
+        }
+
+        let is_nested = normalized_key.contains("/node_modules/");
+        let is_link = pkg_info.link == Some(true);
+        if !is_nested {
+            let rel_name = normalized_key
+                .strip_prefix("node_modules/")
+                .unwrap_or(normalized_key.as_ref());
+            let found = disk_top_dirs.get(rel_name).map(|v| (rel_name.to_string(), v));
+            #[cfg(windows)]
+            let found = found.or_else(|| {
+                disk_top_dirs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(rel_name))
+                    .map(|(k, v)| (k.clone(), v))
+            });
+            let Some((disk_rel_name, (pkg_path, is_sym))) = found else {
+                return Ok(());
+            };
+            if is_link && !*is_sym {
+                return Ok(());
+            }
+            if (*is_sym || is_link) && !pkg_path.exists() {
+                return Ok(());
+            }
+            let Ok(dir_meta) = std::fs::symlink_metadata(pkg_path) else {
+                return Ok(());
+            };
+            let Ok(dir_mtime) = dir_meta.modified() else {
+                return Ok(());
+            };
+            if dir_mtime > mtime_ceiling {
+                return Ok(());
+            }
+            let Some((dir_secs, dir_nanos)) = system_time_to_pair_opt(dir_mtime) else {
+                return Ok(());
+            };
+            let pkg_json = pkg_path.join("package.json");
+            let Ok(pj_meta) = std::fs::metadata(&pkg_json) else {
+                return Ok(());
+            };
+            if !pj_meta.is_file() || pj_meta.len() == 0 {
+                return Ok(());
+            }
+            matched_top_keys.insert(disk_rel_name.clone());
+            present_packages.insert(normalized_key.to_string());
+            if *is_sym || is_link {
+                top_level_symlinks.push(disk_rel_name.clone());
+            }
+            installed_packages.push(InstalledPkgStamp {
+                rel_path: format!("node_modules/{disk_rel_name}"),
+                dir_mtime_secs: dir_secs,
+                dir_mtime_nanos: dir_nanos,
+                must_be_symlink: *is_sym || is_link,
+            });
+        } else {
+            let folder_path = project_dir.join(normalized_key.as_ref());
+            let Ok(dir_meta) = std::fs::symlink_metadata(&folder_path) else {
+                return Ok(());
+            };
+            let is_sym = dir_meta.file_type().is_symlink()
+                || rnpm_fs::is_junction(&folder_path).unwrap_or(false);
+            if is_link && !is_sym {
+                return Ok(());
+            }
+            if (is_sym || is_link) && !folder_path.exists() {
+                return Ok(());
+            }
+            let Ok(dir_mtime) = dir_meta.modified() else {
+                return Ok(());
+            };
+            if dir_mtime > mtime_ceiling {
+                return Ok(());
+            }
+            let Some((dir_secs, dir_nanos)) = system_time_to_pair_opt(dir_mtime) else {
+                return Ok(());
+            };
+            let pkg_json = folder_path.join("package.json");
+            let Ok(pj_meta) = std::fs::metadata(&pkg_json) else {
+                return Ok(());
+            };
+            if !pj_meta.is_file() || pj_meta.len() == 0 {
+                return Ok(());
+            }
+            if let Some(idx) = normalized_key.rfind("/node_modules/") {
+                let nm_rel = &normalized_key[..idx + "/node_modules".len()];
+                nested_nm_dir_paths.insert(nm_rel.to_string());
+                let pkg_part = &normalized_key[idx + "/node_modules/".len()..];
+                if let Some((scope, _)) = pkg_part.split_once('/') {
+                    if scope.starts_with('@') {
+                        nested_scope_dir_paths.insert(format!("{nm_rel}/{scope}"));
+                    }
+                }
+            }
+            present_packages.insert(normalized_key.to_string());
+            installed_packages.push(InstalledPkgStamp {
+                rel_path: normalized_key.into_owned(),
+                dir_mtime_secs: dir_secs,
+                dir_mtime_nanos: dir_nanos,
+                must_be_symlink: is_sym || is_link,
+            });
+        }
+    }
+
+    // Refuse to stamp if there are extraneous directories on disk.
+    if matched_top_keys.len() != disk_top_dirs.len() {
+        return Ok(());
+    }
+
+    top_level_symlinks.sort();
+    installed_packages.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let mut nested_nm_dirs = Vec::new();
+    for nm_rel in nested_nm_dir_paths {
+        let p = project_dir.join(&nm_rel);
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            return Ok(());
+        };
+        if m.file_type().is_symlink() || !m.is_dir() || rnpm_fs::is_junction(&p).unwrap_or(true) {
+            return Ok(());
+        }
+        let Ok(mtime) = m.modified() else {
+            return Ok(());
+        };
+        if mtime > mtime_ceiling {
+            return Ok(());
+        }
+        let Some((secs, nanos)) = system_time_to_pair_opt(mtime) else {
+            return Ok(());
+        };
+        let Ok(entries) = std::fs::read_dir(&p) else {
+            return Ok(());
+        };
+        let mut count: u32 = 0;
+        for entry in entries.flatten() {
+            let n = entry.file_name();
+            let ns = n.to_string_lossy();
+            if ns.starts_with(".rnpm-trash") {
+                return Ok(());
+            }
+            if !ns.starts_with('.') {
+                count = count.saturating_add(1);
+            }
+        }
+        nested_nm_dirs.push((nm_rel, secs, nanos, count));
+    }
+
+    let mut nested_scope_dirs = Vec::new();
+    for scope_rel in nested_scope_dir_paths {
+        let p = project_dir.join(&scope_rel);
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            return Ok(());
+        };
+        if m.file_type().is_symlink() || !m.is_dir() || rnpm_fs::is_junction(&p).unwrap_or(true) {
+            return Ok(());
+        }
+        let Ok(mtime) = m.modified() else {
+            return Ok(());
+        };
+        if mtime > mtime_ceiling {
+            return Ok(());
+        }
+        let Some((secs, nanos)) = system_time_to_pair_opt(mtime) else {
+            return Ok(());
+        };
+        let Ok(entries) = std::fs::read_dir(&p) else {
+            return Ok(());
+        };
+        let mut count: u32 = 0;
+        for entry in entries.flatten() {
+            let n = entry.file_name();
+            let ns = n.to_string_lossy();
+            if ns.starts_with(".rnpm-trash") {
+                return Ok(());
+            }
+            if !ns.starts_with('.') {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&entry, &ft);
+                if ft.is_dir() || sym {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        nested_scope_dirs.push((scope_rel, secs, nanos, count));
+    }
+
+    nested_nm_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    nested_scope_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    workspace_targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut expected_bin_cmds = Vec::new();
+    let mut expected_bin_files = Vec::new();
+    let bin_dir = node_modules.join(".bin");
+    let bin_dir_meta = std::fs::symlink_metadata(&bin_dir).ok();
+    let bin_dir_exists = bin_dir_meta.as_ref().is_some_and(|m| m.is_dir());
+    let mut bin_dir_stamp: Option<(u64, u32, u32)> = None;
+    if effective_opts.bin_links {
+        let known_bins = build_known_bins_map(actual);
+        let mut bin_files_on_disk = HashSet::new();
+        let mut bin_entry_count: u32 = 0;
+        if bin_dir_exists {
+            if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+                for entry in entries.flatten() {
+                    bin_entry_count = bin_entry_count.saturating_add(1);
+                    let s = entry.file_name().to_string_lossy().to_string();
+                    #[cfg(windows)]
+                    bin_files_on_disk.insert(s.to_ascii_lowercase());
+                    #[cfg(not(windows))]
+                    bin_files_on_disk.insert(s);
+                }
+            }
+            if let Some((secs, nanos)) = bin_dir_meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(system_time_to_pair_opt)
+            {
+                bin_dir_stamp = Some((secs, nanos, bin_entry_count));
+            }
+        }
+        let mut cmd_set = HashSet::new();
+        for (loc, bins) in &known_bins {
+            let normalized: Cow<str> = if loc.contains('\\') {
+                Cow::Owned(loc.replace('\\', "/"))
+            } else {
+                Cow::Borrowed(loc)
+            };
+            if !present_packages.contains(normalized.as_ref()) {
+                continue;
+            }
+            let is_top_level = normalized
+                .strip_prefix("node_modules/")
+                .is_some_and(|rest| !rest.contains("/node_modules/"));
+            if !is_top_level {
+                continue;
+            }
+            for (bin_name, _) in bins {
+                if !bin_dir_exists || !bin_shim_exists(&bin_files_on_disk, bin_name) {
+                    return Ok(());
+                }
+                cmd_set.insert(bin_name.clone());
+            }
+        }
+        expected_bin_cmds = cmd_set.into_iter().collect();
+        expected_bin_cmds.sort();
+
+        if bin_dir_exists && !expected_bin_cmds.is_empty() {
+            let mut files_set = HashSet::new();
+            for cmd in &expected_bin_cmds {
+                #[cfg(windows)]
+                {
+                    let lower = cmd.to_ascii_lowercase();
+                    for candidate in [format!("{lower}.cmd"), lower.clone(), format!("{lower}.ps1")] {
+                        if bin_files_on_disk.contains(&candidate) {
+                            files_set.insert(candidate);
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    if bin_files_on_disk.contains(cmd) {
+                        files_set.insert(cmd.clone());
+                    }
+                }
+            }
+            expected_bin_files = files_set.into_iter().collect();
+            expected_bin_files.sort();
+        }
+    }
+
+    let resolved_funding = match funding_count {
+        Some(c) => Some(c as u64),
+        None => Some(crate::compute_top_level_funding_count(
+            effective_opts,
+            actual,
+            project_dir,
+            Some(&platform_skipped),
+            &HashMap::new(),
+            &HashMap::new(),
+        ) as u64),
+    };
+
+    let cfg = effective_opts
+        .config_override
+        .as_ref()
+        .expect("config_override set");
+    let NpmrcAndAncestorProbes {
+        npmrc_probes,
+        ancestor_probes,
+        npmrc_env_vars,
+    } = collect_npmrc_and_ancestor_probes(project_dir, cfg);
+    let env_fingerprint = compute_relevant_env_fingerprint();
+    let process_cli_fp = compute_process_cli_fingerprint();
+    let cli_flags_fp = effective_opts
+        .cli_flags_fingerprint
+        .unwrap_or_else(|| cli_flags_fingerprint_from_options(effective_opts));
+    let has_dev_engines = has_dev_engines_field(pkg_json_bytes);
+    let inventory = (actual.packages.len() + usize::from(!actual.packages.contains_key(""))) as u64;
+    let options_config_hash = compute_fast_path_options_config_hash(
+        project_dir,
+        effective_opts,
+        lockfile_version_num,
+    );
+
+    let default_audit = cfg.get_bool("audit").unwrap_or(true);
+    let default_fund = cfg.get_bool("fund").unwrap_or(true);
+    let default_silent =
+        cfg.get("loglevel") == Some("silent") || cfg.get_bool("silent").unwrap_or(false);
+    let default_force = cfg.get_bool("force").unwrap_or(false)
+        || cfg.get_bool("json").unwrap_or(false)
+        || cfg.get_bool("long").unwrap_or(false)
+        || cfg.get_bool("timing").unwrap_or(false)
+        || cfg.get_bool("global").unwrap_or(false)
+        || cfg.get_bool("dry-run").unwrap_or(false)
+        || cfg.get_bool("workspaces").unwrap_or(false)
+        || cfg.get("workspace").is_some_and(|v| !v.is_empty());
+    let default_offline = effective_opts.offline;
+    let default_ignore_scripts = effective_opts.ignore_scripts;
+    let default_registry = effective_opts
+        .registry_url
+        .clone()
+        .unwrap_or_else(|| cfg.npmrc.registry.to_string());
+
+    let stamp = FastPathStamp {
+        canonical_project_dir,
+        rnpm_version: env!("CARGO_PKG_VERSION").to_string(),
+        host_os: std::env::consts::OS.to_string(),
+        host_arch: std::env::consts::ARCH.to_string(),
+        options_config_hash,
+        env_fingerprint,
+        npmrc_env_vars,
+        process_cli_fp,
+        cli_flags_fp,
+        npmrc_probes,
+        ancestor_probes,
+        default_audit,
+        default_fund,
+        default_silent,
+        default_force,
+        default_offline,
+        default_ignore_scripts,
+        default_registry,
+        root_manifest: root_manifest_stamp,
+        shrinkwrap: shrinkwrap_stamp,
+        package_lock: package_lock_stamp,
+        hidden_lock: hidden_lock_stamp,
+        nm_dir_mtime_secs,
+        nm_dir_mtime_nanos,
+        top_level_count,
+        inventory,
+        funding_count: resolved_funding,
+        has_dev_engines,
+        root_has_install_hooks: crate::root_has_install_hooks(root_manifest),
+        has_script_warnings: script_warnings_flag,
+        has_unsatisfied_peer_deps: false,
+        bin_links_enabled: effective_opts.bin_links,
+        bin_dir_stamp,
+        expected_bin_cmds,
+        expected_bin_files,
+        has_workspaces,
+        workspaces,
+        scope_dirs,
+        nested_nm_dirs,
+        nested_scope_dirs,
+        top_level_symlinks,
+        installed_packages,
+        workspace_targets,
+    };
+
+    // Never write into node_modules/ — persist atomically under <cache_dir>/.rnpm-fast-noop/.
+    if let Some(parent) = stamp_path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return Ok(());
+        }
+    }
+    let encoded = stamp.encode();
+    let seq = TEMP_STAMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        stamp_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("stamp"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = stamp_path.with_file_name(tmp_name);
+    let write_ok = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&encoded)?;
+            f.flush()
+        })
+        .is_ok();
+    if !write_ok {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Ok(());
+    }
+    if std::fs::rename(&tmp_path, &stamp_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    Ok(())
+}
+
+fn verify_stamp_filesystem_and_inputs(
+    project_dir: &Path,
+    stamp: &FastPathStamp,
+    ignore_scripts: bool,
+    silent: bool,
+    verify_npmrc_and_env: bool,
+) -> Option<(Option<u32>, Vec<u8>)> {
+    if stamp.rnpm_version != env!("CARGO_PKG_VERSION")
+        || stamp.host_os != std::env::consts::OS
+        || stamp.host_arch != std::env::consts::ARCH
+        || stamp.canonical_project_dir != canonical_project_dir_key(project_dir)
+    {
+        return None;
+    }
+    if stamp.default_force
+        || stamp.has_dev_engines
+        || stamp.root_has_install_hooks
+        || stamp.has_unsatisfied_peer_deps
+    {
+        return None;
+    }
+    if stamp.has_script_warnings && !ignore_scripts && !silent {
+        return None;
+    }
+
+    if verify_npmrc_and_env {
+        if compute_relevant_env_fingerprint() != stamp.env_fingerprint
+            || compute_process_cli_fingerprint() != stamp.process_cli_fp
+        {
+            return None;
+        }
+        for (name, expected_val) in &stamp.npmrc_env_vars {
+            if std::env::var(name).ok().as_deref() != expected_val.as_deref() {
+                return None;
+            }
+        }
+        for probe in &stamp.npmrc_probes {
+            let p = Path::new(&probe.path);
+            match &probe.stamp {
+                Some(exp) => {
+                    verify_file_stamp(p, exp)?;
+                }
+                None => {
+                    if std::fs::symlink_metadata(p).is_ok() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    for anc in &stamp.ancestor_probes {
+        let p = Path::new(&anc.path);
+        match &anc.stamp {
+            Some(exp) => {
+                verify_file_stamp(p, exp)?;
+            }
+            None => {
+                if std::fs::symlink_metadata(p).is_ok() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let manifest_path = project_dir.join("package.json");
+    let (_, root_bytes) = verify_file_stamp(&manifest_path, &stamp.root_manifest)?;
+
+    let shrinkwrap_path = project_dir.join("npm-shrinkwrap.json");
+    let lockfile_path = project_dir.join("package-lock.json");
+    let mut lockfile_version_num = None;
+
+    match &stamp.shrinkwrap {
+        Some(expected_sw) => {
+            let (_, sw_bytes) = verify_file_stamp(&shrinkwrap_path, expected_sw)?;
+            lockfile_version_num = std::str::from_utf8(&sw_bytes)
+                .ok()
+                .and_then(crate::detect_lockfile_version);
+        }
+        None => {
+            if std::fs::symlink_metadata(&shrinkwrap_path).is_ok() {
+                return None;
+            }
+        }
+    }
+
+    match &stamp.package_lock {
+        Some(expected_pl) => {
+            let (_, pl_bytes) = verify_file_stamp(&lockfile_path, expected_pl)?;
+            if lockfile_version_num.is_none() {
+                lockfile_version_num = std::str::from_utf8(&pl_bytes)
+                    .ok()
+                    .and_then(crate::detect_lockfile_version);
+            }
+        }
+        None => {
+            if std::fs::symlink_metadata(&lockfile_path).is_ok() {
+                return None;
+            }
+        }
+    }
+
+    let hidden_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+    let (hidden_mtime, _) = verify_file_stamp(&hidden_path, &stamp.hidden_lock)?;
+
+    let node_modules = project_dir.join("node_modules");
+    let nm_meta = std::fs::symlink_metadata(&node_modules).ok()?;
+    if nm_meta.file_type().is_symlink()
+        || !nm_meta.is_dir()
+        || rnpm_fs::is_junction(&node_modules).unwrap_or(true)
+    {
+        return None;
+    }
+    let nm_mtime = nm_meta.modified().ok()?;
+    let (nm_secs, nm_nanos) = system_time_to_pair_opt(nm_mtime)?;
+    if nm_secs != stamp.nm_dir_mtime_secs
+        || nm_nanos != stamp.nm_dir_mtime_nanos
+        || nm_mtime > hidden_mtime
+    {
+        return None;
+    }
+
+    if dir_has_leftover_trash(project_dir) {
+        return None;
+    }
+
+    if stamp.has_workspaces {
+        let manifest = Manifest::from_slice_readonly(&root_bytes).ok()?;
+        let mut current_members =
+            discover_workspaces_from_manifest(project_dir, &manifest).ok()?;
+        current_members.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        if current_members.len() != stamp.workspaces.len() {
+            return None;
+        }
+        for (member, expected_ws) in current_members.iter().zip(&stamp.workspaces) {
+            if member.relative_path != expected_ws.relative_path {
+                return None;
+            }
+            let member_pkg = member.path.join("package.json");
+            match &expected_ws.pkg_json {
+                Some(exp) => {
+                    verify_file_stamp(&member_pkg, exp)?;
+                }
+                None => {
+                    if std::fs::symlink_metadata(&member_pkg).is_ok() {
+                        return None;
+                    }
+                }
+            }
+            let member_npmrc = member.path.join(".npmrc");
+            match &expected_ws.npmrc {
+                Some(exp) => {
+                    verify_file_stamp(&member_npmrc, exp)?;
+                }
+                None => {
+                    if std::fs::symlink_metadata(&member_npmrc).is_ok() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    let scope_map: HashMap<&str, (u64, u32, u32)> = stamp
+        .scope_dirs
+        .iter()
+        .map(|(n, s, ns, c)| (n.as_str(), (*s, *ns, *c)))
+        .collect();
+    let sym_set: HashSet<&str> = stamp.top_level_symlinks.iter().map(String::as_str).collect();
+
+    let nm_entries = std::fs::read_dir(&node_modules).ok()?;
+    let mut matched_scopes = 0usize;
+    let mut top_count: u32 = 0;
+    let mut seen_symlinks = 0usize;
+    for entry in nm_entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(".rnpm-trash") {
+            return None;
+        }
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type().ok()?;
+        let is_sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&entry, &ft);
+        if name_str.starts_with('@') {
+            let &(exp_secs, exp_nanos, exp_count) = scope_map.get(name_str.as_ref())?;
+            let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+            if meta.file_type().is_symlink()
+                || !meta.is_dir()
+                || rnpm_fs::is_junction(&entry.path()).unwrap_or(true)
+            {
+                return None;
+            }
+            let (secs, nanos) = meta.modified().ok().and_then(system_time_to_pair_opt)?;
+            if secs != exp_secs || nanos != exp_nanos {
+                return None;
+            }
+            matched_scopes += 1;
+            let sub_entries = std::fs::read_dir(entry.path()).ok()?;
+            let mut sub_count: u32 = 0;
+            for sub in sub_entries.flatten() {
+                let sub_name = sub.file_name();
+                let sub_str = sub_name.to_string_lossy();
+                if sub_str.starts_with(".rnpm-trash") {
+                    return None;
+                }
+                if sub_str.starts_with('.') {
+                    continue;
+                }
+                let sub_ft = sub.file_type().ok()?;
+                let sub_sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&sub, &sub_ft);
+                if !(sub_ft.is_dir() || sub_sym) {
+                    continue;
+                }
+                sub_count = sub_count.saturating_add(1);
+                top_count = top_count.saturating_add(1);
+                let rel = format!("{name_str}/{sub_str}");
+                if sym_set.contains(rel.as_str()) {
+                    if !sub_sym {
+                        return None;
+                    }
+                    seen_symlinks += 1;
+                }
+            }
+            if sub_count != exp_count {
+                return None;
+            }
+        } else if ft.is_dir() || is_sym {
+            top_count = top_count.saturating_add(1);
+            if sym_set.contains(name_str.as_ref()) {
+                if !is_sym {
+                    return None;
+                }
+                seen_symlinks += 1;
+            }
+        }
+    }
+    if matched_scopes != stamp.scope_dirs.len()
+        || top_count != stamp.top_level_count
+        || seen_symlinks != stamp.top_level_symlinks.len()
+    {
+        return None;
+    }
+
+    if stamp.bin_links_enabled {
+        let bin_dir = node_modules.join(".bin");
+        match stamp.bin_dir_stamp {
+            Some((exp_secs, exp_nanos, exp_count)) => {
+                let b_meta = std::fs::symlink_metadata(&bin_dir).ok()?;
+                if !b_meta.is_dir() {
+                    return None;
+                }
+                let (secs, nanos) = b_meta.modified().ok().and_then(system_time_to_pair_opt)?;
+                if secs != exp_secs || nanos != exp_nanos {
+                    return None;
+                }
+                let mut count: u32 = 0;
+                for _ in std::fs::read_dir(&bin_dir).ok()?.flatten() {
+                    count = count.saturating_add(1);
+                }
+                if count != exp_count {
+                    return None;
+                }
+            }
+            None => {
+                if !stamp.expected_bin_cmds.is_empty()
+                    || !stamp.expected_bin_files.is_empty()
+                    || std::fs::symlink_metadata(&bin_dir).is_ok()
+                {
+                    return None;
+                }
+            }
+        }
+    }
+
+    for pkg in &stamp.installed_packages {
+        let pkg_dir = project_dir.join(&pkg.rel_path);
+        let meta = std::fs::symlink_metadata(&pkg_dir).ok()?;
+        let is_sym =
+            meta.file_type().is_symlink() || rnpm_fs::is_junction(&pkg_dir).unwrap_or(false);
+        if pkg.must_be_symlink {
+            if !is_sym || !pkg_dir.exists() {
+                return None;
+            }
+        } else if meta.file_type().is_symlink() || !meta.is_dir() || is_sym {
+            return None;
+        }
+        let mtime = meta.modified().ok()?;
+        let (secs, nanos) = system_time_to_pair_opt(mtime)?;
+        if secs != pkg.dir_mtime_secs || nanos != pkg.dir_mtime_nanos || mtime > hidden_mtime {
+            return None;
+        }
+        let pj = pkg_dir.join("package.json");
+        let pj_meta = std::fs::metadata(&pj).ok()?;
+        if !pj_meta.is_file() || pj_meta.len() == 0 {
+            return None;
+        }
+    }
+
+    for (nm_rel, exp_secs, exp_nanos, exp_count) in &stamp.nested_nm_dirs {
+        let p = project_dir.join(nm_rel);
+        let meta = std::fs::symlink_metadata(&p).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || rnpm_fs::is_junction(&p).unwrap_or(true)
+        {
+            return None;
+        }
+        let (secs, nanos) = meta.modified().ok().and_then(system_time_to_pair_opt)?;
+        if secs != *exp_secs || nanos != *exp_nanos {
+            return None;
+        }
+        let mut count: u32 = 0;
+        for entry in std::fs::read_dir(&p).ok()?.flatten() {
+            let n = entry.file_name();
+            let ns = n.to_string_lossy();
+            if ns.starts_with(".rnpm-trash") {
+                return None;
+            }
+            if !ns.starts_with('.') {
+                count = count.saturating_add(1);
+            }
+        }
+        if count != *exp_count {
+            return None;
+        }
+    }
+
+    for (scope_rel, exp_secs, exp_nanos, exp_count) in &stamp.nested_scope_dirs {
+        let p = project_dir.join(scope_rel);
+        let meta = std::fs::symlink_metadata(&p).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_dir()
+            || rnpm_fs::is_junction(&p).unwrap_or(true)
+        {
+            return None;
+        }
+        let (secs, nanos) = meta.modified().ok().and_then(system_time_to_pair_opt)?;
+        if secs != *exp_secs || nanos != *exp_nanos {
+            return None;
+        }
+        let mut count: u32 = 0;
+        for entry in std::fs::read_dir(&p).ok()?.flatten() {
+            let n = entry.file_name();
+            let ns = n.to_string_lossy();
+            if ns.starts_with(".rnpm-trash") {
+                return None;
+            }
+            if !ns.starts_with('.') {
+                let ft = entry.file_type().ok()?;
+                let sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&entry, &ft);
+                if ft.is_dir() || sym {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        if count != *exp_count {
+            return None;
+        }
+    }
+
+    for (ws_rel, exp_len, exp_secs, exp_nanos) in &stamp.workspace_targets {
+        let pj = project_dir.join(ws_rel).join("package.json");
+        let meta = std::fs::metadata(&pj).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() != *exp_len {
+            return None;
+        }
+        let (secs, nanos) = meta.modified().ok().and_then(system_time_to_pair_opt)?;
+        if secs != *exp_secs || nanos != *exp_nanos {
+            return None;
+        }
+    }
+
+    Some((lockfile_version_num, root_bytes))
+}
+
+/// Ultra-lightweight pre-`Config::load` hot-noop sidecar check stored under `<cache_dir>/.rnpm-fast-noop/`.
+///
+/// Validates CLI flags, relevant env vars, `.npmrc` chain (including absent files), manifests,
+/// lockfiles, and `node_modules` tree integrity without calling `Config::load`, `Installer::new`,
+/// `Cache::new`, `PackStore::new`, `ScriptPolicy::load`, or spawning Tokio/worker threads.
+pub fn try_pre_config_hot_noop_sync(
+    query: &PreConfigNoopQuery<'_>,
+) -> Result<Option<PreConfigHotNoopHit>> {
+    let stamp_path = resolve_fast_noop_stamp_path(query.project_dir, query.cache_dir);
+    let Ok(stamp_bytes) = std::fs::read(&stamp_path) else {
+        return Ok(None);
+    };
+    let Some(stamp) = FastPathStamp::decode_and_verify(&stamp_bytes) else {
+        return Ok(None);
+    };
+
+    let (omit_dev, omit_optional, omit_peer) = parse_omit_flags(query.omit, query.include);
+    let query_cli_fp = compute_cli_flags_fingerprint(
+        omit_dev,
+        omit_optional,
+        omit_peer,
+        query.include,
+        query.ignore_scripts,
+        query.foreground_scripts,
+        query.strict_sandbox,
+        query.legacy_peer_deps,
+        query.strict_peer_deps,
+        query.offline,
+        query.bin_links_override,
+        query.install_strategy,
+        query.os,
+        query.cpu,
+        query.libc,
+        query.registry_url,
+        query.cache_dir,
+        query.package_lock_override,
+        query.no_package_lock,
+        query.format_package_lock_override,
+        query.no_format_package_lock,
+        query.lockfile_version,
+    );
+    if query_cli_fp != stamp.cli_flags_fp {
+        debug!("Pre-config fast path miss: CLI flags mismatch");
+        return Ok(None);
+    }
+
+    let effective_ignore = query.ignore_scripts || stamp.default_ignore_scripts;
+    let effective_silent = query.silent || stamp.default_silent;
+    if verify_stamp_filesystem_and_inputs(
+        query.project_dir,
+        &stamp,
+        effective_ignore,
+        effective_silent,
+        true,
+    )
+    .is_none()
+    {
+        return Ok(None);
+    }
+
+    let (lockfile_path, _) = crate::resolve_lockfile_path(query.project_dir);
+    Ok(Some(PreConfigHotNoopHit {
+        inventory: stamp.inventory as usize,
+        funding_count: stamp.funding_count.map(|c| c as usize),
+        default_audit: stamp.default_audit,
+        default_fund: stamp.default_fund,
+        default_silent: stamp.default_silent,
+        default_offline: stamp.default_offline,
+        default_registry: stamp.default_registry,
+        lockfile_path,
+    }))
+}
+
+/// Pre-`Installer::new` hot-noop fast path using the out-of-tree sidecar in `<cache_dir>/.rnpm-fast-noop/`.
+///
+/// Validates all project manifests, lockfiles, configs, CLI options, `node_modules` tree,
+/// package manifests, and `.bin` shims without initializing `Installer`, `Cache`, `PackStore`,
+/// or `RegistryClient`. Returns `Ok(None)` on any mismatch or ineligible condition.
+pub fn try_pre_installer_hot_noop_sync(
+    options: &InstallOptions,
+) -> Result<Option<crate::InstallSummary>> {
+    if !is_pre_installer_eligible(options) {
+        debug!("Pre-installer fast path miss: ineligible options");
+        return Ok(None);
+    }
+    let project_dir = &options.project_dir;
+
+    let mut normalized_opts;
+    let effective_opts: &InstallOptions = if options.config_override.is_some() {
+        options
+    } else {
+        normalized_opts = options.clone();
+        let cfg = if normalized_opts.force_non_root_policy {
+            Config::load(None).unwrap_or_default()
+        } else {
+            Config::load(Some(project_dir)).unwrap_or_default()
+        };
+        normalized_opts.config_override = Some(cfg.clone());
+        if crate::normalize_install_options_with_config(&mut normalized_opts, &cfg).is_err() {
+            debug!("Pre-installer fast path miss: normalize options failed");
+            return Ok(None);
+        }
+        &normalized_opts
+    };
+
+    let (stamp_path, _) = resolve_fast_noop_stamp_path_inner(
+        project_dir,
+        effective_opts.cache_dir.as_deref(),
+        effective_opts.config_override.as_ref(),
+    );
+    let Ok(stamp_bytes) = std::fs::read(&stamp_path) else {
+        debug!("Pre-installer fast path miss: stamp unreadable");
+        return Ok(None);
+    };
+    let Some(stamp) = FastPathStamp::decode_and_verify(&stamp_bytes) else {
+        debug!("Pre-installer fast path miss: stamp decode/checksum failed");
+        return Ok(None);
+    };
+
+    if stamp.bin_links_enabled != effective_opts.bin_links {
+        debug!("Pre-installer fast path miss: bin_links mismatch");
+        return Ok(None);
+    }
+
+    let Some((lockfile_version_num, _)) = verify_stamp_filesystem_and_inputs(
+        project_dir,
+        &stamp,
+        effective_opts.ignore_scripts,
+        effective_opts.silent,
+        false,
+    ) else {
+        return Ok(None);
+    };
+
+    let current_opts_hash =
+        compute_fast_path_options_config_hash(project_dir, effective_opts, lockfile_version_num);
+    if current_opts_hash != stamp.options_config_hash {
+        debug!("Pre-installer fast path miss: options/config hash mismatch");
+        return Ok(None);
+    }
+
+    debug!("Pre-installer fast path HIT (inventory={})", stamp.inventory);
+    let (resolved_lock_path, _) = crate::resolve_lockfile_path(project_dir);
+    Ok(Some(crate::InstallSummary {
+        reify: Some(crate::ReifyReport {
+            changes: Vec::new(),
+            inventory: stamp.inventory as usize,
+            peer_warnings: Vec::new(),
+        }),
+        packages_installed: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        lockfile_path: resolved_lock_path,
+        timing: None,
+        funding_count: stamp.funding_count.map(|c| c as usize),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2167,5 +4712,649 @@ mod tests {
             }
             _ => panic!("Expected BundledDependencies::List"),
         }
+    }
+
+    #[test]
+    fn test_pre_installer_sidecar_roundtrip_and_invalidations() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nm = root.join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"sidecar-test","version":"1.0.0","dependencies":{"foo":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let foo_dir = nm.join("foo");
+        std::fs::create_dir_all(&foo_dir).unwrap();
+        std::fs::write(
+            foo_dir.join("package.json"),
+            r#"{"name":"foo","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let mut lockfile = LockfileV3::new("sidecar-test", Some("1.0.0".to_string()));
+        let mut root_pkg = LockfilePackage::default();
+        let mut deps = BTreeMap::new();
+        deps.insert("foo".to_string(), "^1.0.0".to_string());
+        root_pkg.dependencies = Some(deps);
+        lockfile.packages.insert("".to_string(), root_pkg);
+
+        let mut foo_pkg = LockfilePackage::default();
+        foo_pkg.version = Some("1.0.0".to_string());
+        lockfile
+            .packages
+            .insert("node_modules/foo".to_string(), foo_pkg);
+        lockfile.save_to_file(&root.join("package-lock.json")).unwrap();
+        lockfile.save_hidden(root).unwrap();
+
+        let cache_dir = root.join("cache");
+        let mut opts = InstallOptions::default();
+        opts.project_dir = root.to_path_buf();
+        opts.cache_dir = Some(cache_dir.clone());
+        let cfg = Config::default();
+        opts.config_override = Some(cfg.clone());
+        crate::normalize_install_options_with_config(&mut opts, &cfg).unwrap();
+
+        write_fast_path_stamp(root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(!root.join("node_modules/.rnpm-fast-noop.v1").exists());
+        let stamp_path = resolve_fast_noop_stamp_path(root, Some(&cache_dir));
+        assert!(stamp_path.is_file());
+        assert!(validate_hidden_lockfile(root, Some(&opts)));
+
+        let hit = try_pre_installer_hot_noop_sync(&opts).unwrap();
+        assert!(hit.is_some(), "Expected pre-installer sidecar fast path hit");
+        assert_eq!(hit.unwrap().reify.unwrap().inventory, 2);
+
+        // Corrupt stamp -> safe miss
+        let orig_stamp = std::fs::read(&stamp_path).unwrap();
+        std::fs::write(&stamp_path, b"corrupt").unwrap();
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::write(&stamp_path, &orig_stamp).unwrap();
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_some());
+
+        // Same-length edit to package.json -> safe miss
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"sidecar-test","version":"1.0.0","dependencies":{"foo":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_pre_config_sidecar_roundtrip_and_all_invalidations() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nm = root.join("node_modules");
+        let scope_dir = nm.join("@scope");
+        let bin_dir = nm.join(".bin");
+        let foo_dir = nm.join("foo");
+        let nested_dir = foo_dir.join("node_modules").join("nested-dep");
+        let scoped_dir = scope_dir.join("bar");
+        let ws_dir = root.join("packages").join("ws-a");
+
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::create_dir_all(&scoped_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let root_pkg_orig = r#"{"name":"precfg-test","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"foo":"^1.0.0","@scope/bar":"^1.0.0"}}"#;
+        std::fs::write(root.join("package.json"), root_pkg_orig).unwrap();
+        std::fs::write(
+            ws_dir.join("package.json"),
+            r#"{"name":"@ws/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            foo_dir.join("package.json"),
+            r#"{"name":"foo","version":"1.0.0","bin":{"foo-cli":"cli.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(foo_dir.join("cli.js"), "console.log('hi');\n").unwrap();
+        std::fs::write(
+            nested_dir.join("package.json"),
+            r#"{"name":"nested-dep","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            scoped_dir.join("package.json"),
+            r#"{"name":"@scope/bar","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        let shim_paths = vec![bin_dir.join("foo-cli.cmd"), bin_dir.join("foo-cli")];
+        #[cfg(not(windows))]
+        let shim_paths = vec![bin_dir.join("foo-cli")];
+        for sp in &shim_paths {
+            std::fs::write(sp, "#!/bin/sh\n").unwrap();
+        }
+
+        let mut lockfile = LockfileV3::new("precfg-test", Some("1.0.0".to_string()));
+        let mut root_lp = LockfilePackage::default();
+        root_lp.dependencies = Some(BTreeMap::from([
+            ("foo".to_string(), "^1.0.0".to_string()),
+            ("@scope/bar".to_string(), "^1.0.0".to_string()),
+        ]));
+        lockfile.packages.insert("".to_string(), root_lp);
+        lockfile.packages.insert(
+            "packages/ws-a".to_string(),
+            LockfilePackage {
+                name: Some("@ws/a".to_string()),
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut foo_lp = LockfilePackage::default();
+        foo_lp.version = Some("1.0.0".to_string());
+        foo_lp.bin = Some(rnpm_lockfile::PackageBin::Map(BTreeMap::from([(
+            "foo-cli".to_string(),
+            "cli.js".to_string(),
+        )])));
+        lockfile
+            .packages
+            .insert("node_modules/foo".to_string(), foo_lp);
+        lockfile.packages.insert(
+            "node_modules/foo/node_modules/nested-dep".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/@scope/bar".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.save_to_file(&root.join("package-lock.json")).unwrap();
+        lockfile.save_hidden(root).unwrap();
+
+        let cache_dir = tmp.path().join("rnpm-cache");
+        let make_query = || {
+            let mut q = PreConfigNoopQuery::new(root);
+            q.cache_dir = Some(&cache_dir);
+            q
+        };
+        let make_opts = || {
+            let mut opts = InstallOptions::default();
+            opts.project_dir = root.to_path_buf();
+            opts.cache_dir = Some(cache_dir.clone());
+            opts.cli_flags_fingerprint = Some(cli_flags_fingerprint_from_options(&opts));
+            let cfg = Config::load(Some(root)).unwrap_or_default();
+            opts.config_override = Some(cfg.clone());
+            crate::normalize_install_options_with_config(&mut opts, &cfg).unwrap();
+            opts
+        };
+
+        let opts = make_opts();
+        write_fast_path_stamp(root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(!root.join("node_modules/.rnpm-fast-noop.v1").exists());
+        assert!(!root.join("node_modules/.rnpm-fastpath.stamp").exists());
+        let stamp_path = resolve_fast_noop_stamp_path(root, Some(&cache_dir));
+        let orig_stamp = std::fs::read(&stamp_path).unwrap();
+        let decoded = FastPathStamp::decode_and_verify(&orig_stamp).expect("stamp decode");
+        let hidden_path = root.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+        let orig_hidden = std::fs::read(&hidden_path).unwrap();
+
+        let restore_stamp = || {
+            std::fs::write(&stamp_path, &orig_stamp).unwrap();
+            std::fs::write(&hidden_path, &orig_hidden).unwrap();
+            let hidden_mtime = std::fs::symlink_metadata(&hidden_path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            if let Ok(nm_f) = std::fs::File::open(&nm) {
+                let _ = nm_f.set_modified(hidden_mtime);
+            }
+        };
+
+        // 1. Pre-config fast path hits cleanly.
+        assert!(
+            try_pre_installer_hot_noop_sync(&opts).unwrap().is_some(),
+            "expected pre-installer fast path hit (stamp={:?})",
+            decoded.bin_dir_stamp
+        );
+        let hit = try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected pre-config fast path hit: default_force={}, has_dev_engines={}, root_hooks={}, has_script_warnings={}, peer_deps={}, stamp_len={}",
+                    decoded.default_force,
+                    decoded.has_dev_engines,
+                    decoded.root_has_install_hooks,
+                    decoded.has_script_warnings,
+                    decoded.has_unsatisfied_peer_deps,
+                    orig_stamp.len()
+                )
+            });
+        assert!(hit.inventory >= 4);
+
+        // 2. CLI flag variations miss pre-config check.
+        let omit_vec = vec!["dev".to_string()];
+        let inc_vec = vec!["optional".to_string()];
+        let mut q_omit = make_query();
+        q_omit.omit = &omit_vec;
+        assert!(try_pre_config_hot_noop_sync(&q_omit).unwrap().is_none());
+
+        let mut q_inc = make_query();
+        q_inc.include = &inc_vec;
+        assert!(try_pre_config_hot_noop_sync(&q_inc).unwrap().is_none());
+
+        let mut q_offline = make_query();
+        q_offline.offline = true;
+        assert!(try_pre_config_hot_noop_sync(&q_offline).unwrap().is_none());
+
+        let mut q_ignore = make_query();
+        q_ignore.ignore_scripts = true;
+        assert!(try_pre_config_hot_noop_sync(&q_ignore).unwrap().is_none());
+
+        let mut q_strat = make_query();
+        q_strat.install_strategy = Some("nested");
+        assert!(try_pre_config_hot_noop_sync(&q_strat).unwrap().is_none());
+
+        // 3. Manifest same-length edit -> miss, restore -> hit.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"precfg-test","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"foo":"^1.0.1","@scope/bar":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::write(root.join("package.json"), root_pkg_orig).unwrap();
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // 4. package-lock.json deleted -> miss, restored & re-stamped -> hit.
+        let lock_bytes = std::fs::read(root.join("package-lock.json")).unwrap();
+        std::fs::remove_file(root.join("package-lock.json")).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::write(root.join("package-lock.json"), &lock_bytes).unwrap();
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // 5. npm-shrinkwrap.json added -> miss, removed -> hit.
+        std::fs::write(root.join("npm-shrinkwrap.json"), &lock_bytes).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::remove_file(root.join("npm-shrinkwrap.json")).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // 6. .npmrc created -> miss; stamped with .npmrc -> hit; edited -> miss; deleted -> miss.
+        std::fs::write(root.join(".npmrc"), "fund=false\n").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+        let hit_npmrc = try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .expect("expected hit after re-stamping with .npmrc");
+        assert!(!hit_npmrc.default_fund);
+        std::fs::write(root.join(".npmrc"), "fund=true\n").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::remove_file(root.join(".npmrc")).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+
+        // 7. Workspace manifest & .npmrc changes -> miss.
+        let orig_ws_pkg = std::fs::read(ws_dir.join("package.json")).unwrap();
+        std::fs::write(
+            ws_dir.join("package.json"),
+            r#"{"name":"@ws/a","version":"1.0.1"}"#,
+        )
+        .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::write(ws_dir.join("package.json"), &orig_ws_pkg).unwrap();
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+        std::fs::write(ws_dir.join(".npmrc"), "ignore-scripts=true\n").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::remove_file(ws_dir.join(".npmrc")).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // 8. Deleted bin shim -> miss.
+        let removed_shim = shim_paths[0].clone();
+        let shim_bytes = std::fs::read(&removed_shim).unwrap();
+        std::fs::remove_file(&removed_shim).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::write(&removed_shim, &shim_bytes).unwrap();
+        lockfile.save_hidden(root).unwrap();
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // 9. Deleted scoped package, nested package, or leftover trash -> miss.
+        std::fs::remove_dir_all(&scoped_dir).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::create_dir_all(&scoped_dir).unwrap();
+        std::fs::write(
+            scoped_dir.join("package.json"),
+            r#"{"name":"@scope/bar","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        lockfile.save_hidden(root).unwrap();
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+
+        std::fs::remove_dir_all(&nested_dir).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(
+            nested_dir.join("package.json"),
+            r#"{"name":"nested-dep","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        lockfile.save_hidden(root).unwrap();
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+
+        let trash_dir = nm.join(".rnpm-trash-test");
+        std::fs::create_dir_all(&trash_dir).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        std::fs::remove_dir_all(&trash_dir).unwrap();
+        lockfile.save_hidden(root).unwrap();
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+
+        // Corrupt / truncated stamp -> miss
+        std::fs::write(&stamp_path, b"RNFNP003").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // node_modules replaced with junction/symlink -> miss
+        #[cfg(windows)]
+        {
+            let real_nm = root.join("node_modules_real");
+            std::fs::rename(&nm, &real_nm).unwrap();
+            rnpm_fs::create_junction(&nm, &real_nm).unwrap();
+            assert!(try_pre_config_hot_noop_sync(&make_query())
+                .unwrap()
+                .is_none());
+            std::fs::remove_dir(&nm).unwrap();
+            std::fs::rename(&real_nm, &nm).unwrap();
+            lockfile.save_hidden(root).unwrap();
+            write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
+                .unwrap();
+            assert!(try_pre_config_hot_noop_sync(&make_query())
+                .unwrap()
+                .is_some());
+        }
+
+        // 10. Root postinstall/prepare lifecycle script -> refuses fast path!
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"precfg-test","version":"1.0.0","scripts":{"postinstall":"echo hi"},"workspaces":["packages/*"],"dependencies":{"foo":"^1.0.0","@scope/bar":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let post_opts = make_opts();
+        write_fast_path_stamp(root, &post_opts, None, None, Some(0), Some(false), Some(false))
+            .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&post_opts).unwrap().is_none());
+
+        // Restore cleanly to avoid leaving dangling reference warning on orig_stamp helper
+        let _ = restore_stamp;
+    }
+
+    #[test]
+    fn test_jio2_review_regression_invariants() {
+        let tmp = tempdir().unwrap();
+        let parent = tmp.path().join("repo");
+        let root = parent.join("child");
+        let nm = root.join("node_modules");
+        let foo_dir = nm.join("foo");
+        let trans_dir = nm.join("trans");
+        let nested_unscoped = foo_dir.join("node_modules").join("nested-dep");
+        let nested_scope_pkg = foo_dir.join("node_modules").join("@nscope").join("sub");
+        let ws_glob_dir = root.join("pkgs");
+        std::fs::create_dir_all(&trans_dir).unwrap();
+        std::fs::create_dir_all(&nested_unscoped).unwrap();
+        std::fs::create_dir_all(&nested_scope_pkg).unwrap();
+        std::fs::create_dir_all(&ws_glob_dir).unwrap();
+        std::fs::write(
+            parent.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"child","version":"1.0.0","workspaces":["pkgs/*"],"dependencies":{"foo":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            foo_dir.join("package.json"),
+            r#"{"name":"foo","version":"1.0.0","dependencies":{"trans":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            trans_dir.join("package.json"),
+            r#"{"name":"trans","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nested_unscoped.join("package.json"),
+            r#"{"name":"nested-dep","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            nested_scope_pkg.join("package.json"),
+            r#"{"name":"@nscope/sub","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let mut lockfile = LockfileV3::new("child", Some("1.0.0".to_string()));
+        lockfile.packages.insert(
+            "".to_string(),
+            LockfilePackage {
+                dependencies: Some(BTreeMap::from([("foo".to_string(), "^1.0.0".to_string())])),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/foo".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/trans".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/foo/node_modules/nested-dep".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.packages.insert(
+            "node_modules/foo/node_modules/@nscope/sub".to_string(),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lockfile.save_to_file(&root.join("package-lock.json")).unwrap();
+        lockfile.save_hidden(&root).unwrap();
+
+        let cache_dir = tmp.path().join("rnpm-cache");
+        let make_query = || {
+            let mut q = PreConfigNoopQuery::new(&root);
+            q.cache_dir = Some(&cache_dir);
+            q
+        };
+        let make_opts = || {
+            let mut opts = InstallOptions::default();
+            opts.project_dir = root.clone();
+            opts.cache_dir = Some(cache_dir.clone());
+            opts.cli_flags_fingerprint = Some(cli_flags_fingerprint_from_options(&opts));
+            let cfg = Config::load(Some(&root)).unwrap_or_default();
+            opts.config_override = Some(cfg.clone());
+            crate::normalize_install_options_with_config(&mut opts, &cfg).unwrap();
+            opts
+        };
+
+        // Ensure early bail in write_fast_path_stamp leaves NO stamp on disk (neither in node_modules nor cache).
+        let early_trash = nm.join(".rnpm-trash-early");
+        std::fs::create_dir_all(&early_trash).unwrap();
+        write_fast_path_stamp(
+            &root,
+            &make_opts(),
+            None,
+            None,
+            Some(0),
+            Some(false),
+            Some(false),
+        )
+        .unwrap();
+        let stamp_path = resolve_fast_noop_stamp_path(&root, Some(&cache_dir));
+        assert!(
+            !stamp_path.exists(),
+            "early bail in write_fast_path_stamp must not leave an out-of-tree sidecar"
+        );
+        assert!(!root.join("node_modules/.rnpm-fast-noop.v1").exists());
+        std::fs::remove_dir_all(&early_trash).unwrap();
+
+        let opts = make_opts();
+        lockfile.save_hidden(&root).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(!root.join("node_modules/.rnpm-fast-noop.v1").exists());
+        assert!(stamp_path.is_file());
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // 1.1: `--omit` aliases & case-insensitive tokens must miss pre_config.
+        for bad_omit in ["development", "prod", "production", "DEV", "Optional", "Peer"] {
+            let omit_arr = vec![bad_omit.to_string()];
+            let mut q = make_query();
+            q.omit = &omit_arr;
+            assert!(
+                try_pre_config_hot_noop_sync(&q).unwrap().is_none(),
+                "--omit={bad_omit} must invalidate pre_config fast path"
+            );
+        }
+        // `--omit=development --include=production` matches default `(false,false,false)` on omit flags,
+        // while still differing on `inc=["production"]` if original stamp had `inc=[]` (safe miss).
+        let omit_alias = vec!["development".to_string()];
+        let inc_alias = vec!["production".to_string()];
+        assert_eq!(parse_omit_flags(&omit_alias, &inc_alias), (false, false, false));
+
+        // 1.2: Corrupted/deleted transitive `node_modules/trans/package.json` must miss BOTH paths.
+        let trans_pj = trans_dir.join("package.json");
+        let trans_bytes = std::fs::read(&trans_pj).unwrap();
+        std::fs::remove_file(&trans_pj).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::write(&trans_pj, &trans_bytes).unwrap();
+        lockfile.save_hidden(&root).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // 1.2: Truncating nested unscoped `nested-dep/package.json` to 0 bytes must miss BOTH paths.
+        let nested_pj = nested_unscoped.join("package.json");
+        let nested_bytes = std::fs::read(&nested_pj).unwrap();
+        std::fs::write(&nested_pj, b"").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::write(&nested_pj, &nested_bytes).unwrap();
+        lockfile.save_hidden(&root).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+
+        // 1.3: Deleting nested scoped package leaving empty `@nscope` dir must miss BOTH paths.
+        std::fs::remove_dir_all(&nested_scope_pkg).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::create_dir_all(&nested_scope_pkg).unwrap();
+        std::fs::write(
+            nested_scope_pkg.join("package.json"),
+            r#"{"name":"@nscope/sub","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        lockfile.save_hidden(&root).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+
+        // 1.4: Editing ancestor `package.json` in-place must invalidate BOTH paths.
+        let orig_parent = std::fs::read(parent.join("package.json")).unwrap();
+        std::fs::write(
+            parent.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0","workspaces":["child"]}"#,
+        )
+        .unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
+        std::fs::write(parent.join("package.json"), &orig_parent).unwrap();
+        write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_some());
+
+        // 1.6: Invalid workspace member JSON (with previously 0 members) must NOT swallow Err and hit!
+        let broken_ws = ws_glob_dir.join("broken");
+        std::fs::create_dir_all(&broken_ws).unwrap();
+        std::fs::write(broken_ws.join("package.json"), b"{not valid json").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
+            .unwrap()
+            .is_none());
+        assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
     }
 }

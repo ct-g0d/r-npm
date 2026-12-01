@@ -6449,11 +6449,76 @@ struct PreparedInstallExecution {
     speculative_audit: Option<audit::SpeculativeAuditHandle>,
 }
 
-fn prepare_install_execution(
+struct PreparedInstallOptions {
+    report_dir: PathBuf,
+    effective_config: rnpm_config::Config,
+    registry: Option<String>,
+    audit_val: bool,
+    fund_val: bool,
+    dry_run: bool,
+    effective_silent: bool,
+    json: bool,
+    timing_val: bool,
+    start_time: std::time::Instant,
+    install_offline: bool,
+    package_lock_val: bool,
+    no_save: bool,
+    omit_dev: bool,
+    omit_optional: bool,
+    omit_peer: bool,
+    options: InstallOptions,
+}
+
+impl PreparedInstallOptions {
+    fn spawn_speculative_audit(&self) -> Option<audit::SpeculativeAuditHandle> {
+        if self.options.packages.is_empty()
+            && !self.dry_run
+            && self.audit_val
+            && !self.options.is_global
+            && !self.install_offline
+            && self.package_lock_val
+            && !self.no_save
+            && !self.omit_dev
+            && !self.omit_optional
+            && !self.omit_peer
+        {
+            audit::spawn_speculative_post_install_audit(
+                &self.report_dir,
+                self.registry.as_deref(),
+                &self.effective_config,
+            )
+        } else {
+            None
+        }
+    }
+
+    fn into_execution(
+        self,
+        speculative_audit: Option<audit::SpeculativeAuditHandle>,
+    ) -> anyhow::Result<PreparedInstallExecution> {
+        let installer = Installer::new(self.options)?;
+        Ok(PreparedInstallExecution {
+            report_dir: self.report_dir,
+            effective_config: self.effective_config,
+            registry: self.registry,
+            audit_val: self.audit_val,
+            fund_val: self.fund_val,
+            dry_run: self.dry_run,
+            effective_silent: self.effective_silent,
+            json: self.json,
+            timing_val: self.timing_val,
+            start_time: self.start_time,
+            installer,
+            speculative_audit,
+        })
+    }
+}
+
+fn prepare_install_options(
     cmd: Commands,
     current_dir: &Path,
     config: &rnpm_config::Config,
-) -> anyhow::Result<PreparedInstallExecution> {
+) -> anyhow::Result<PreparedInstallOptions> {
     let Commands::Install {
         packages,
         registry,
@@ -6502,7 +6567,7 @@ fn prepare_install_execution(
         bin_links,
     } = cmd
     else {
-        unreachable!("prepare_install_execution requires Commands::Install");
+        unreachable!("prepare_install_options requires Commands::Install");
     };
 
     if json {
@@ -6572,6 +6637,30 @@ fn prepare_install_execution(
         });
 
     let (omit_dev, omit_optional, omit_peer) = parse_omit_and_include_options(&omit, &include);
+    let raw_cli_flags_fp = rnpm_install::compute_cli_flags_fingerprint(
+        omit_dev,
+        omit_optional,
+        omit_peer,
+        &include,
+        ignore_scripts,
+        foreground_scripts,
+        strict_sandbox,
+        legacy_peer_deps,
+        strict_peer_deps,
+        offline,
+        if no_bin_links { Some(false) } else { bin_links },
+        install_strategy.as_deref(),
+        os.as_deref(),
+        cpu.as_deref(),
+        libc.as_deref(),
+        registry.as_deref(),
+        cache.as_deref(),
+        package_lock,
+        no_package_lock,
+        format_package_lock,
+        no_format_package_lock,
+        lockfile_version,
+    );
     let package_lock_val = if no_package_lock || package_lock == Some(false) {
         false
     } else {
@@ -6649,7 +6738,7 @@ fn prepare_install_execution(
     };
     let install_config_override = (!global).then(|| effective_config.clone());
 
-    let options = InstallOptions {
+    let mut options = InstallOptions {
         project_dir: target_dir,
         init_cwd: std::env::current_dir().ok(),
         is_global: global,
@@ -6699,32 +6788,14 @@ fn prepare_install_execution(
         silent: effective_silent,
         bin_links: bin_links_val,
         config_override: install_config_override,
+        cli_flags_fingerprint: Some(raw_cli_flags_fp),
         ..Default::default()
     };
+    rnpm_install::normalize_install_options_with_config(&mut options, &effective_config)?;
 
     let start_time = std::time::Instant::now();
     let install_offline = offline || effective_config.get_bool("offline").unwrap_or(false);
-    let speculative_audit = if options.packages.is_empty()
-        && !dry_run
-        && audit_val
-        && !global
-        && !install_offline
-        && package_lock_val
-        && !no_save
-        && !omit_dev
-        && !omit_optional
-        && !omit_peer
-    {
-        audit::spawn_speculative_post_install_audit(
-            &report_dir,
-            registry.as_deref(),
-            &effective_config,
-        )
-    } else {
-        None
-    };
-    let installer = Installer::new(options)?;
-    Ok(PreparedInstallExecution {
+    Ok(PreparedInstallOptions {
         report_dir,
         effective_config,
         registry,
@@ -6735,9 +6806,24 @@ fn prepare_install_execution(
         json,
         timing_val,
         start_time,
-        installer,
-        speculative_audit,
+        install_offline,
+        package_lock_val,
+        no_save,
+        omit_dev,
+        omit_optional,
+        omit_peer,
+        options,
     })
+}
+
+fn prepare_install_execution(
+    cmd: Commands,
+    current_dir: &Path,
+    config: &rnpm_config::Config,
+) -> anyhow::Result<PreparedInstallExecution> {
+    let prep_opts = prepare_install_options(cmd, current_dir, config)?;
+    let speculative_audit = prep_opts.spawn_speculative_audit();
+    prep_opts.into_execution(speculative_audit)
 }
 
 fn silent_from_config(config: &rnpm_config::Config) -> bool {
@@ -6880,6 +6966,30 @@ pub(crate) async fn run_cli_with_config(
 
             let (omit_dev, omit_optional, omit_peer) =
                 parse_omit_and_include_options(&omit, &include);
+            let raw_cli_flags_fp = rnpm_install::compute_cli_flags_fingerprint(
+                omit_dev,
+                omit_optional,
+                omit_peer,
+                &include,
+                ignore_scripts,
+                foreground_scripts,
+                strict_sandbox,
+                legacy_peer_deps,
+                strict_peer_deps,
+                offline,
+                if no_bin_links { Some(false) } else { bin_links },
+                install_strategy.as_deref(),
+                os.as_deref(),
+                cpu.as_deref(),
+                libc.as_deref(),
+                registry.as_deref(),
+                cache.as_deref(),
+                package_lock,
+                no_package_lock,
+                format_package_lock,
+                no_format_package_lock,
+                lockfile_version,
+            );
             let package_lock_val = if no_package_lock || package_lock == Some(false) {
                 false
             } else {
@@ -6949,6 +7059,7 @@ pub(crate) async fn run_cli_with_config(
                 detached_trash,
                 bin_links: bin_links_val,
                 config_override: ci_config_override,
+                cli_flags_fingerprint: Some(raw_cli_flags_fp),
                 ..Default::default()
             };
 
@@ -9939,11 +10050,43 @@ fn try_parse_fast_command_with_overrides(
             let mut json = false;
             let mut no_bin_links = false;
             let mut bin_links = None;
+            let mut pending_userconfig: Option<PathBuf> = None;
+            let mut pending_globalconfig: Option<PathBuf> = None;
 
             let mut i = 0;
             while i < rest.len() {
                 let tok = rest[i].as_str();
-                if let Some(val) = tok.strip_prefix("--registry=") {
+                if let Some(val) = tok.strip_prefix("--userconfig=") {
+                    if pending_userconfig.is_some() {
+                        return None;
+                    }
+                    pending_userconfig = Some(PathBuf::from(val));
+                } else if tok == "--userconfig" {
+                    if pending_userconfig.is_some() {
+                        return None;
+                    }
+                    i += 1;
+                    let val = rest.get(i)?;
+                    if val.starts_with('-') {
+                        return None;
+                    }
+                    pending_userconfig = Some(PathBuf::from(val));
+                } else if let Some(val) = tok.strip_prefix("--globalconfig=") {
+                    if pending_globalconfig.is_some() {
+                        return None;
+                    }
+                    pending_globalconfig = Some(PathBuf::from(val));
+                } else if tok == "--globalconfig" {
+                    if pending_globalconfig.is_some() {
+                        return None;
+                    }
+                    i += 1;
+                    let val = rest.get(i)?;
+                    if val.starts_with('-') {
+                        return None;
+                    }
+                    pending_globalconfig = Some(PathBuf::from(val));
+                } else if let Some(val) = tok.strip_prefix("--registry=") {
                     if registry.is_some() {
                         return None;
                     }
@@ -10377,6 +10520,12 @@ fn try_parse_fast_command_with_overrides(
                     bin_links,
                 }
             };
+            if let Some(uc) = pending_userconfig {
+                rnpm_config::set_process_userconfig(uc);
+            }
+            if let Some(gc) = pending_globalconfig {
+                rnpm_config::set_process_globalconfig(gc);
+            }
             Some((Cli { command }, overrides))
         }
         "test" | "tst" | "t" | "start" | "stop" | "restart" => {
@@ -10627,6 +10776,35 @@ fn init_cli_request_context(command_name: &str, config: &rnpm_config::Config) {
 }
 
 fn main() {
+    // Fast path: internal detached trash worker and bare `--version` / `-v` / `-V`
+    // before mutating process env vars, initializing tracing, or allocating CLI vectors.
+    let mut raw_args_os = std::env::args_os();
+    let arg0_os = raw_args_os.next();
+    let arg1_os = raw_args_os.next();
+    let arg2_os = raw_args_os.next();
+    let is_npx = arg0_os
+        .as_ref()
+        .is_some_and(|a| npx::is_npx_argv0(&a.to_string_lossy()));
+
+    if let Some(ref first) = arg1_os {
+        if first == "__internal_clean_trash" {
+            if let Some(p) = arg2_os {
+                let _ = rnpm_fs::remove_dir_all_safe(&PathBuf::from(p));
+            }
+            for path_arg in raw_args_os {
+                let _ = rnpm_fs::remove_dir_all_safe(&PathBuf::from(path_arg));
+            }
+            std::process::exit(0);
+        }
+        if !is_npx
+            && arg2_os.is_none()
+            && (first == "--version" || first == "-v" || first == "-V")
+        {
+            println!("{}", crate::version::NPM_VERSION);
+            std::process::exit(0);
+        }
+    }
+
     // Suppress mimalloc warning output on stderr under high memory pressure
     if std::env::var_os("MIMALLOC_SHOW_ERRORS").is_none() {
         std::env::set_var("MIMALLOC_SHOW_ERRORS", "0");
@@ -10635,37 +10813,24 @@ fn main() {
         std::env::set_var("MIMALLOC_VERBOSE", "0");
     }
 
-    // Fast path: internal detached trash worker process
-    let mut raw_args = std::env::args_os();
-    let _bin = raw_args.next();
-    if let Some(first) = raw_args.next() {
-        if first == "__internal_clean_trash" {
-            for path_arg in raw_args {
-                let p = PathBuf::from(path_arg);
-                let _ = rnpm_fs::remove_dir_all_safe(&p);
-            }
-            std::process::exit(0);
-        }
-    }
-
     if std::env::var_os("RUST_LOG").is_some() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(EnvFilter::from_default_env())
             .try_init();
     }
 
-    let raw_args_vec: Vec<String> = std::env::args().collect();
-    let is_npx = raw_args_vec
-        .first()
-        .map(|a| npx::is_npx_argv0(a))
-        .unwrap_or(false);
-
-    if !is_npx
-        && raw_args_vec.len() == 2
-        && matches!(raw_args_vec[1].as_str(), "--version" | "-v" | "-V")
-    {
-        println!("{}", crate::version::NPM_VERSION);
-        std::process::exit(0);
+    let mut raw_args_vec = Vec::with_capacity(4);
+    if let Some(a0) = arg0_os {
+        raw_args_vec.push(a0.to_string_lossy().into_owned());
+    }
+    if let Some(a1) = arg1_os {
+        raw_args_vec.push(a1.to_string_lossy().into_owned());
+    }
+    if let Some(a2) = arg2_os {
+        raw_args_vec.push(a2.to_string_lossy().into_owned());
+    }
+    for a in raw_args_os {
+        raw_args_vec.push(a.to_string_lossy().into_owned());
     }
 
     let effective_args: Vec<String> = if is_npx {
@@ -10676,12 +10841,35 @@ fn main() {
         raw_args_vec.clone()
     };
 
-    let (filtered_args, scoped_registries) = extract_scoped_registries(effective_args);
+    let needs_scoped_registry_extract = effective_args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a.contains(":registry") || a.contains("/registry"));
+    let (filtered_args, scoped_registries) = if needs_scoped_registry_extract {
+        extract_scoped_registries(effective_args)
+    } else {
+        (effective_args, BTreeMap::new())
+    };
     let warn_workspaces = filtered_args
         .iter()
         .take_while(|a| a.as_str() != "--")
         .any(|a| a == "-ws");
-    let filtered_args = normalize_cli_args(filtered_args);
+    let needs_arg_normalization = filtered_args.iter().enumerate().any(|(idx, a)| {
+        (idx == 1 && a == "-v")
+            || a == "--production"
+            || a == "--legacy-bundling"
+            || a == "--global-style"
+            || a == "-ws"
+            || a == "-wa"
+            || a.starts_with("-ws=")
+            || a.starts_with("--git-tag-version")
+            || a.starts_with("--commit-hooks")
+    });
+    let filtered_args = if needs_arg_normalization {
+        normalize_cli_args(filtered_args)
+    } else {
+        filtered_args
+    };
 
     if let Some((_, msg)) = check_unsupported_cli_invocation(&filtered_args) {
         eprintln!("{msg}");
@@ -10844,11 +11032,200 @@ fn main() {
 
     let cli_overrides = rnpm_config::get_process_cli_overrides();
     let current_dir = resolve_command_dir(&cli.command, &inv_cwd, cli_overrides.as_ref());
-    let effective_config = match ambient_config {
-        Some(cfg) if should_reuse_ambient_config(&current_dir, &inv_cwd, cli_overrides.as_ref()) => {
-            cfg
+
+    // Pre-Config::load hot-noop sidecar fast path (stored out-of-tree under `<cache_dir>/.rnpm-fast-noop/`).
+    // Skips Config::load, Installer::new, Cache, PackStore, ScriptPolicy, and Tokio on hit.
+    let mut pre_config_hit: Option<(rnpm_config::Config, rnpm_install::PreConfigHotNoopHit)> = None;
+    let reused_ambient = ambient_config
+        .as_ref()
+        .is_some_and(|_| should_reuse_ambient_config(&current_dir, &inv_cwd, cli_overrides.as_ref()));
+    let cli_blocks_pre_config = cli_overrides.as_ref().is_some_and(|o| {
+        o.contains_key("prefix")
+            || o.contains_key("force")
+            || o.contains_key("timing")
+            || o.contains_key("json")
+            || o.contains_key("long")
+            || o.contains_key("global")
+            || o.contains_key("dry-run")
+            || o.contains_key("workspace")
+            || o.contains_key("workspaces")
+            || o.get("loglevel").is_some_and(|v| v == "error")
+    });
+    let env_timing_set = std::env::var("RNPM_TIMING")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !reused_ambient
+        && scoped_registries.is_empty()
+        && !cli_blocks_pre_config
+        && !env_timing_set
+    {
+        if let Commands::Install {
+            ref packages,
+            ref registry,
+            ref cache,
+            offline,
+            force,
+            ignore_scripts,
+            foreground_scripts,
+            strict_sandbox,
+            ref omit,
+            legacy_peer_deps,
+            strict_peer_deps,
+            package_lock_only,
+            ref include,
+            no_package_lock,
+            no_format_package_lock,
+            format_package_lock,
+            lockfile_version,
+            package_lock,
+            dry_run,
+            ref os,
+            ref cpu,
+            ref libc,
+            no_audit,
+            audit,
+            no_fund,
+            fund,
+            workspace_root,
+            ref workspace,
+            workspaces,
+            save_dev,
+            save_exact,
+            ref save_prefix,
+            save_prod,
+            save_optional,
+            save_peer,
+            no_save,
+            global,
+            ref prefix,
+            timing,
+            ref install_strategy,
+            json,
+            no_bin_links,
+            bin_links,
+            ..
+        } = cli.command
+        {
+            if packages.is_empty()
+                && !force
+                && !dry_run
+                && !package_lock_only
+                && !global
+                && !workspaces
+                && workspace.is_empty()
+                && !workspace_root
+                && prefix.is_none()
+                && !json
+                && !timing
+                && audit != Some(true)
+                && fund != Some(true)
+                && !save_dev
+                && !save_exact
+                && save_prefix.is_none()
+                && !save_prod
+                && !save_optional
+                && !save_peer
+                && !no_save
+                && rnpm_install::resolve_fast_noop_stamp_path(&current_dir, cache.as_deref())
+                    .is_file()
+                && rnpm_config::find_workspace_root(&current_dir).is_none()
+            {
+                let pre_install_start = std::time::Instant::now();
+                let cli_silent = cli_overrides
+                    .as_ref()
+                    .and_then(|o| o.get("loglevel"))
+                    .is_some_and(|v| v == "silent");
+                let query = rnpm_install::PreConfigNoopQuery {
+                    project_dir: &current_dir,
+                    omit,
+                    include,
+                    ignore_scripts,
+                    foreground_scripts,
+                    strict_sandbox,
+                    legacy_peer_deps,
+                    strict_peer_deps,
+                    offline,
+                    bin_links_override: if no_bin_links { Some(false) } else { bin_links },
+                    silent: cli_silent,
+                    install_strategy: install_strategy.as_deref(),
+                    os: os.as_deref(),
+                    cpu: cpu.as_deref(),
+                    libc: libc.as_deref(),
+                    registry_url: registry.as_deref(),
+                    cache_dir: cache.as_deref(),
+                    package_lock_override: package_lock,
+                    no_package_lock,
+                    format_package_lock_override: format_package_lock,
+                    no_format_package_lock,
+                    lockfile_version,
+                };
+                if let Ok(Some(hit)) = rnpm_install::try_pre_config_hot_noop_sync(&query) {
+                    let audit_val = if no_audit || audit == Some(false) {
+                        false
+                    } else {
+                        hit.default_audit
+                    };
+                    let fund_val = if no_fund || fund == Some(false) {
+                        false
+                    } else {
+                        hit.default_fund
+                    };
+                    let effective_silent = cli_silent || hit.default_silent;
+                    let install_offline = offline || hit.default_offline;
+                    if !audit_val || install_offline {
+                        let funding = if !fund_val {
+                            0
+                        } else if let Some(c) = hit.funding_count {
+                            c
+                        } else {
+                            audit::count_funding_packages_with_lockfile(&current_dir, None)
+                        };
+                        let report = rnpm_install::ReifyReport {
+                            changes: Vec::new(),
+                            inventory: hit.inventory,
+                            peer_warnings: Vec::new(),
+                        };
+                        let out_opts = reify_output::ReifyOutputOptions {
+                            json: false,
+                            silent: effective_silent,
+                            warnings: !effective_silent,
+                            dry_run: false,
+                            long: false,
+                            fund: fund_val,
+                            global: false,
+                            audit_command: false,
+                        };
+                        if let Err(err) = reify_output::print_with_lockfile(
+                            &current_dir,
+                            &report,
+                            None,
+                            funding,
+                            &out_opts,
+                            pre_install_start.elapsed(),
+                            None,
+                        ) {
+                            finish_cli_error(&err);
+                        }
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        let _ = std::io::Write::flush(&mut std::io::stderr());
+                        std::process::exit(0);
+                    }
+                    let cfg = rnpm_config::Config::load(Some(&current_dir)).unwrap_or_default();
+                    pre_config_hit = Some((cfg, hit));
+                }
+            }
         }
-        _ => rnpm_config::Config::load(Some(&current_dir)).unwrap_or_default(),
+    }
+
+    let pre_config_hit_summary = pre_config_hit.as_ref().map(|(_, hit)| hit.clone());
+    let effective_config = if let Some((cfg, _)) = pre_config_hit {
+        cfg
+    } else {
+        match ambient_config {
+            Some(cfg) if should_reuse_ambient_config(&current_dir, &inv_cwd, cli_overrides.as_ref()) => {
+                cfg
+            }
+            _ => rnpm_config::Config::load(Some(&current_dir)).unwrap_or_default(),
+        }
     };
 
     // npm warns whenever force is in effect, whatever the command.
@@ -10881,8 +11258,20 @@ fn main() {
         std::process::exit(0);
     }
 
+    enum PrebuiltInstall {
+        WithInstaller(
+            Box<PreparedInstallExecution>,
+            Option<(rnpm_install::InstallSummary, Option<audit::SpeculativeAuditHandle>)>,
+        ),
+        FastPathAsyncAudit {
+            prep_opts: Box<PreparedInstallOptions>,
+            summary: rnpm_install::InstallSummary,
+            speculative_audit: Option<audit::SpeculativeAuditHandle>,
+        },
+    }
+
     // Fast path: eligible clean no-op `install` executes synchronously on the main thread
-    // before paying node.exe user-agent discovery or Tokio runtime initialization cost.
+    // via sidecar stamp BEFORE constructing Installer/Cache/PackStore/RegistryClient or Tokio.
     let prebuilt_install = match &cli.command {
         Commands::Install {
             packages,
@@ -10893,6 +11282,10 @@ fn main() {
             workspace,
             workspaces,
             prefix,
+            timing,
+            json,
+            audit,
+            fund,
             ..
         } if packages.is_empty()
             && !*force
@@ -10902,18 +11295,19 @@ fn main() {
             && workspace.is_empty()
             && !*workspaces
             && prefix.is_none()
+            && !*timing
+            && !*json
+            && *audit != Some(true)
+            && *fund != Some(true)
             && !effective_config.get_bool("force").unwrap_or(false)
-            && current_dir.join("node_modules/.package-lock.json").is_file() =>
+            && (pre_config_hit_summary.is_some()
+                || current_dir.join("node_modules/.package-lock.json").is_file()) =>
         {
-            if let Err(err) = prepare_command_execution(&cli.command, &current_dir, &effective_config)
-            {
-                finish_cli_error(&err);
-            }
             let install_cmd = std::mem::replace(
                 &mut cli.command,
                 Commands::Prefix { global: false },
             );
-            let mut prep = match prepare_install_execution(
+            let prep_opts = match prepare_install_options(
                 install_cmd,
                 &current_dir,
                 &effective_config,
@@ -10921,65 +11315,168 @@ fn main() {
                 Ok(p) => p,
                 Err(err) => finish_cli_error(&err),
             };
-            match prep.installer.try_hot_noop_sync() {
-                Ok(Some(summary)) => {
-                    let sync_handle = prep
-                        .speculative_audit
-                        .take()
-                        .filter(|h| h.is_lockfile_unchanged());
-                    let audit_resolution = match sync_handle {
-                        Some(handle) => handle.try_finish_sync(),
-                        None => audit::SyncAuditOutcome::Done(None),
-                    };
-                    match audit_resolution {
-                        audit::SyncAuditOutcome::Done(spec_done)
-                            if spec_done.is_some() || !prep.audit_val =>
-                        {
-                            let (spec_lock, spec_report) = match spec_done {
-                                Some((lf, rep)) => (Some(lf), Some(rep)),
-                                None => (None, None),
-                            };
-                            let lock_ref = prep
-                                .installer
-                                .last_lockfile()
-                                .or(spec_lock.as_ref());
-                            let funding = resolve_funding_count_sync(
-                                &prep.report_dir,
-                                &summary,
-                                prep.fund_val,
-                                prep.dry_run,
-                                lock_ref,
-                            );
-                            if let Err(err) = render_install_or_ci_summary(
-                                &prep.report_dir,
-                                &summary,
-                                &prep.effective_config,
-                                prep.fund_val,
-                                prep.dry_run,
-                                prep.effective_silent,
-                                prep.json,
-                                prep.timing_val,
-                                prep.start_time.elapsed(),
-                                lock_ref,
-                                spec_report.as_ref(),
-                                funding,
-                            ) {
-                                finish_cli_error(&err);
-                            }
-                            let _ = std::io::Write::flush(&mut std::io::stdout());
-                            let _ = std::io::Write::flush(&mut std::io::stderr());
-                            std::process::exit(0);
+            let mut speculative_audit = prep_opts.spawn_speculative_audit();
+
+            let pre_installer_hit = if let Some(hit) = pre_config_hit_summary
+                .filter(|_| !prep_opts.timing_val && prep_opts.report_dir == current_dir)
+            {
+                Some(rnpm_install::InstallSummary {
+                    packages_installed: 0,
+                    reify: Some(rnpm_install::ReifyReport {
+                        changes: Vec::new(),
+                        inventory: hit.inventory,
+                        peer_warnings: Vec::new(),
+                    }),
+                    cache_hits: 0,
+                    cache_misses: 0,
+                    lockfile_path: hit.lockfile_path,
+                    timing: None,
+                    funding_count: hit.funding_count,
+                })
+            } else if !prep_opts.timing_val && prep_opts.report_dir == current_dir {
+                match rnpm_install::try_pre_installer_hot_noop_sync(&prep_opts.options) {
+                    Ok(hit) => hit,
+                    Err(err) => finish_cli_error(&err),
+                }
+            } else {
+                None
+            };
+
+            if let Some(summary) = pre_installer_hit {
+                let sync_handle = speculative_audit
+                    .take()
+                    .filter(|h| h.is_lockfile_unchanged());
+                let audit_resolution = match sync_handle {
+                    Some(handle) => handle.try_finish_sync(),
+                    None => audit::SyncAuditOutcome::Done(None),
+                };
+                match audit_resolution {
+                    audit::SyncAuditOutcome::Done(spec_done)
+                        if spec_done.is_some() || !prep_opts.audit_val =>
+                    {
+                        let (spec_lock, spec_report) = match spec_done {
+                            Some((lf, rep)) => (Some(lf), Some(rep)),
+                            None => (None, None),
+                        };
+                        let lock_ref = spec_lock.as_ref();
+                        let funding = resolve_funding_count_sync(
+                            &prep_opts.report_dir,
+                            &summary,
+                            prep_opts.fund_val,
+                            prep_opts.dry_run,
+                            lock_ref,
+                        );
+                        if let Err(err) = render_install_or_ci_summary(
+                            &prep_opts.report_dir,
+                            &summary,
+                            &prep_opts.effective_config,
+                            prep_opts.fund_val,
+                            prep_opts.dry_run,
+                            prep_opts.effective_silent,
+                            prep_opts.json,
+                            prep_opts.timing_val,
+                            prep_opts.start_time.elapsed(),
+                            lock_ref,
+                            spec_report.as_ref(),
+                            funding,
+                        ) {
+                            finish_cli_error(&err);
                         }
-                        audit::SyncAuditOutcome::Done(_) => {
-                            Some((prep, Some((summary, None))))
-                        }
-                        audit::SyncAuditOutcome::NeedsAsync(async_handle) => {
-                            Some((prep, Some((summary, Some(async_handle)))))
-                        }
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        let _ = std::io::Write::flush(&mut std::io::stderr());
+                        std::process::exit(0);
+                    }
+                    audit::SyncAuditOutcome::Done(_) => {
+                        Some(PrebuiltInstall::FastPathAsyncAudit {
+                            prep_opts: Box::new(prep_opts),
+                            summary,
+                            speculative_audit: None,
+                        })
+                    }
+                    audit::SyncAuditOutcome::NeedsAsync(async_handle) => {
+                        Some(PrebuiltInstall::FastPathAsyncAudit {
+                            prep_opts: Box::new(prep_opts),
+                            summary,
+                            speculative_audit: Some(async_handle),
+                        })
                     }
                 }
-                Ok(None) => Some((prep, None)),
-                Err(err) => finish_cli_error(&err),
+            } else {
+                if let Err(err) =
+                    enforce_dev_engines_with_config(&prep_opts.report_dir, &prep_opts.effective_config)
+                {
+                    finish_cli_error(&err);
+                }
+                let mut prep = match prep_opts.into_execution(speculative_audit) {
+                    Ok(p) => p,
+                    Err(err) => finish_cli_error(&err),
+                };
+                match prep.installer.try_hot_noop_sync() {
+                    Ok(Some(summary)) => {
+                        let sync_handle = prep
+                            .speculative_audit
+                            .take()
+                            .filter(|h| h.is_lockfile_unchanged());
+                        let audit_resolution = match sync_handle {
+                            Some(handle) => handle.try_finish_sync(),
+                            None => audit::SyncAuditOutcome::Done(None),
+                        };
+                        match audit_resolution {
+                            audit::SyncAuditOutcome::Done(spec_done)
+                                if spec_done.is_some() || !prep.audit_val =>
+                            {
+                                let (spec_lock, spec_report) = match spec_done {
+                                    Some((lf, rep)) => (Some(lf), Some(rep)),
+                                    None => (None, None),
+                                };
+                                let lock_ref = prep
+                                    .installer
+                                    .last_lockfile()
+                                    .or(spec_lock.as_ref());
+                                let funding = resolve_funding_count_sync(
+                                    &prep.report_dir,
+                                    &summary,
+                                    prep.fund_val,
+                                    prep.dry_run,
+                                    lock_ref,
+                                );
+                                if let Err(err) = render_install_or_ci_summary(
+                                    &prep.report_dir,
+                                    &summary,
+                                    &prep.effective_config,
+                                    prep.fund_val,
+                                    prep.dry_run,
+                                    prep.effective_silent,
+                                    prep.json,
+                                    prep.timing_val,
+                                    prep.start_time.elapsed(),
+                                    lock_ref,
+                                    spec_report.as_ref(),
+                                    funding,
+                                ) {
+                                    finish_cli_error(&err);
+                                }
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                                let _ = std::io::Write::flush(&mut std::io::stderr());
+                                std::process::exit(0);
+                            }
+                            audit::SyncAuditOutcome::Done(_) => {
+                                Some(PrebuiltInstall::WithInstaller(
+                                    Box::new(prep),
+                                    Some((summary, None)),
+                                ))
+                            }
+                            audit::SyncAuditOutcome::NeedsAsync(async_handle) => Some(
+                                PrebuiltInstall::WithInstaller(
+                                    Box::new(prep),
+                                    Some((summary, Some(async_handle))),
+                                ),
+                            ),
+                        }
+                    }
+                    Ok(None) => Some(PrebuiltInstall::WithInstaller(Box::new(prep), None)),
+                    Err(err) => finish_cli_error(&err),
+                }
             }
         }
         _ => None,
@@ -11049,14 +11546,35 @@ fn main() {
     };
 
     let run_res = match prebuilt_install {
-        Some((prep, Some((summary, spec_override)))) => {
+        Some(PrebuiltInstall::WithInstaller(prep, Some((summary, spec_override)))) => {
             rt.block_on(finish_prepared_install_with_summary(
-                prep,
+                *prep,
                 summary,
                 spec_override,
             ))
         }
-        Some((prep, None)) => rt.block_on(run_prepared_install(prep)),
+        Some(PrebuiltInstall::WithInstaller(prep, None)) => {
+            rt.block_on(run_prepared_install(*prep))
+        }
+        Some(PrebuiltInstall::FastPathAsyncAudit {
+            prep_opts,
+            summary,
+            speculative_audit,
+        }) => rt.block_on(finish_install_or_ci_output(
+            &prep_opts.report_dir,
+            &summary,
+            &prep_opts.effective_config,
+            prep_opts.registry,
+            prep_opts.audit_val,
+            prep_opts.fund_val,
+            prep_opts.dry_run,
+            prep_opts.effective_silent,
+            prep_opts.json,
+            prep_opts.timing_val,
+            prep_opts.start_time.elapsed(),
+            None,
+            speculative_audit,
+        )),
         None => rt.block_on(run_cli_with_config(cli, None, Some(effective_config))),
     };
 

@@ -4903,3 +4903,15 @@ async fn test_npx_explicit_version_spec_ignores_mismatched_local_and_rejects_mis
 
     let _ = tx.send(());
 }
+
+#[test]
+fn test_fast_parser_handles_userconfig_and_globalconfig() {
+    let (_cli, _) = crate::try_parse_fast_command_with_overrides(&[
+        "rnpm".into(),
+        "install".into(),
+        "--userconfig=custom.npmrc".into(),
+        "--globalconfig".into(),
+        "global.npmrc".into(),
+    ])
+    .expect("install with --userconfig/--globalconfig must fast parse");
+}
