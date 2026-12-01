@@ -110,6 +110,12 @@ pub mod process_guard {
         fn Thread32Next(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
         fn OpenThread(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwThreadId: DWORD) -> HANDLE;
         fn ResumeThread(hThread: HANDLE) -> DWORD;
+        fn GetConsoleWindow() -> HANDLE;
+    }
+
+    /// Returns `true` when the current process is attached to a Windows console.
+    pub fn has_console_window() -> bool {
+        unsafe { !GetConsoleWindow().is_null() }
     }
 
     pub struct ProcessTreeGuard {
@@ -212,8 +218,20 @@ pub mod process_guard {
             }
         }
 
+        const ERROR_NO_MORE_FILES: i32 = 18;
+        const ERROR_BAD_LENGTH: i32 = 24;
+
         unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            let mut snapshot = INVALID_HANDLE_VALUE;
+            for _ in 0..8 {
+                snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if !snapshot.is_null() && snapshot != INVALID_HANDLE_VALUE {
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_BAD_LENGTH) {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
             if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
                 return Err(std::io::Error::last_os_error());
             }
@@ -256,6 +274,10 @@ pub mod process_guard {
 
                 entry.dw_size = std::mem::size_of::<THREADENTRY32>() as DWORD;
                 if Thread32Next(snapshot, &mut entry) == 0 {
+                    let next_err = std::io::Error::last_os_error();
+                    if next_err.raw_os_error() != Some(ERROR_NO_MORE_FILES) && first_err.is_none() {
+                        first_err = Some(next_err);
+                    }
                     break;
                 }
             }
@@ -2658,6 +2680,7 @@ fn apply_context_overrides_to_precomputed_env(
     env: &mut HashMap<String, String>,
     ctx: &LifecycleContext,
 ) {
+    env.retain(|k, _| !is_sensitive_credential_key(k));
     let cmd = match ctx.event.as_str() {
         "preinstall" | "install" | "postinstall" => "install",
         "prepack" | "postpack" => "pack",
@@ -3191,19 +3214,27 @@ pub(crate) fn create_shell_command(ctx: &LifecycleContext) -> Command {
     cmd
 }
 
-/// Spawns `cmd` inside a pre-created Windows Job Object using `CREATE_SUSPENDED | CREATE_NO_WINDOW`.
+/// Spawns `cmd` inside a pre-created Windows Job Object using `CREATE_SUSPENDED` (plus
+/// `CREATE_NO_WINDOW` when output is captured or the parent process has no console window).
+/// Note: `CommandExt::creation_flags` replaces any previously set flags on `cmd`.
 /// Assigns the process to the Job Object before resuming its primary thread so fast scripts cannot
 /// spawn grandchildren outside the Job Object. Fails closed if assignment or thread resume fails.
 #[cfg(windows)]
 pub(crate) fn spawn_contained_command_with_guard(
     cmd: &mut Command,
     guard: &process_guard::ProcessTreeGuard,
+    inherit_console: bool,
     context_label: &str,
 ) -> Result<std::process::Child> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
 
-    cmd.creation_flags(process_guard::CREATE_SUSPENDED | process_guard::CREATE_NO_WINDOW);
+    let flags = if inherit_console && process_guard::has_console_window() {
+        process_guard::CREATE_SUSPENDED
+    } else {
+        process_guard::CREATE_SUSPENDED | process_guard::CREATE_NO_WINDOW
+    };
+    cmd.creation_flags(flags);
 
     let mut child = cmd
         .spawn()
@@ -3233,10 +3264,12 @@ pub(crate) fn spawn_contained_command_with_guard(
 }
 
 /// Spawns `cmd` under process-tree containment (Windows suspended Job Object attachment with
-/// `CREATE_NO_WINDOW`, or Unix process-group tracking via `cmd.process_group(0)`).
+/// `CREATE_NO_WINDOW` unless inheriting an existing parent console, or Unix process-group
+/// tracking via `cmd.process_group(0)`).
 fn spawn_contained_command(
     cmd: &mut Command,
     active_process_limit: Option<u32>,
+    inherit_console: bool,
     context_label: &str,
 ) -> Result<(std::process::Child, process_guard::ProcessTreeGuard)> {
     #[cfg(windows)]
@@ -3245,11 +3278,17 @@ fn spawn_contained_command(
             .ok_or_else(|| {
                 anyhow::anyhow!("Failed to create Windows Job Object for {context_label}")
             })?;
-        let child = spawn_contained_command_with_guard(cmd, &guard, context_label)?;
+        let child = spawn_contained_command_with_guard(
+            cmd,
+            &guard,
+            inherit_console,
+            context_label,
+        )?;
         Ok((child, guard))
     }
     #[cfg(not(windows))]
     {
+        let _ = inherit_console;
         let guard = process_guard::ProcessTreeGuard::new_with_limits(active_process_limit)
             .ok_or_else(|| {
                 anyhow::anyhow!("Failed to create process tree guard for {context_label}")
@@ -3319,7 +3358,8 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
     cmd.envs(env);
     cmd.stdin(std::process::Stdio::inherit());
 
-    if ctx.capture_output && !ctx.foreground_scripts {
+    let inherit_console = !(ctx.capture_output && !ctx.foreground_scripts);
+    if !inherit_console {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
     } else {
@@ -3330,6 +3370,7 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
     let (mut child, guard) = spawn_contained_command(
         &mut cmd,
         ctx.sandbox_policy.max_active_processes,
+        inherit_console,
         &format!("lifecycle script for {}", ctx.package_name),
     )?;
 
@@ -3521,7 +3562,8 @@ where
     cmd.envs(env);
     cmd.stdin(std::process::Stdio::inherit());
 
-    if ctx.capture_output && !ctx.foreground_scripts {
+    let inherit_console = !(ctx.capture_output && !ctx.foreground_scripts);
+    if !inherit_console {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
     } else {
@@ -3532,6 +3574,7 @@ where
     let (mut child, guard) = spawn_contained_command(
         &mut cmd,
         ctx.sandbox_policy.max_active_processes,
+        inherit_console,
         &format!("lifecycle script for {}", ctx.package_name),
     )?;
     let guard = Arc::new(guard);
@@ -4195,6 +4238,7 @@ pub fn execute_binary(
     let (mut child, guard) = spawn_contained_command(
         &mut cmd,
         None,
+        true,
         &format!("binary '{}'", binary_path.display()),
     )?;
 
@@ -4254,6 +4298,7 @@ where
     let (mut child, guard) = spawn_contained_command(
         &mut cmd,
         None,
+        true,
         &format!("binary '{}'", binary_path.display()),
     )?;
     let guard = Arc::new(guard);

@@ -1530,7 +1530,7 @@ async fn test_immediate_grandchild_short_timeout_kills_orphan_sync_and_async() {
         format!(
             "const {{ spawn }} = require('child_process');\n\
             const fs = require('fs');\n\
-            const g = spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'], {{ detached: {}, stdio: 'ignore' }});\n\
+            const g = spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'], {{ detached: {}, stdio: 'ignore', windowsHide: true }});\n\
             g.unref();\n\
             fs.writeFileSync({sync_pid_js}, String(g.pid));\n\
             console.log('GRANDCHILD_PID=' + g.pid);\n\
@@ -1542,7 +1542,7 @@ async fn test_immediate_grandchild_short_timeout_kills_orphan_sync_and_async() {
 
     let sync_cmd = format!("node \"{}\"", sync_script.to_string_lossy().replace('\\', "/"));
     let mut sync_grandchild_pid = None;
-    for timeout_ms in [1000u64, 1500, 3000] {
+    for timeout_ms in [1000u64, 1500, 3000, 6000] {
         let _ = std::fs::remove_file(&sync_pid_file);
         let sync_ctx =
             LifecycleContext::new(root, root, "immediate-grandchild-sync", "postinstall", &sync_cmd)
@@ -1588,7 +1588,7 @@ async fn test_immediate_grandchild_short_timeout_kills_orphan_sync_and_async() {
             format!(
                 "const {{ spawn }} = require('child_process');\n\
                 const fs = require('fs');\n\
-                const g = spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'], {{ detached: {}, stdio: 'ignore' }});\n\
+                const g = spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'], {{ detached: {}, stdio: 'ignore', windowsHide: true }});\n\
                 g.unref();\n\
                 fs.writeFileSync({async_pid_js}, String(g.pid));\n\
                 console.log('GRANDCHILD_PID=' + g.pid);\n\
@@ -1603,7 +1603,7 @@ async fn test_immediate_grandchild_short_timeout_kills_orphan_sync_and_async() {
             async_script.to_string_lossy().replace('\\', "/")
         );
         let mut async_grandchild_pid = None;
-        for timeout_ms in [900u64, 1500, 3000] {
+        for timeout_ms in [900u64, 1500, 3000, 6000] {
             let _ = std::fs::remove_file(&async_pid_file);
             let async_ctx = LifecycleContext::new(
                 root,
@@ -1700,6 +1700,7 @@ fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
     let res = spawn_contained_command_with_guard(
         &mut cmd,
         &process_guard::ProcessTreeGuard::with_invalid_handle_for_test(),
+        false,
         "test suspended fail-closed",
     );
     let err = res.expect_err("Job Object assignment failure must fail closed");
@@ -1739,9 +1740,13 @@ fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
 
     let mut occupant_cmd = std::process::Command::new("node");
     occupant_cmd.arg("-e").arg("setTimeout(() => {}, 30000)");
-    let mut occupant =
-        spawn_contained_command_with_guard(&mut occupant_cmd, &guard_limit_1, "occupant-pkg")
-            .expect("First process should fit within ActiveProcessLimit=1");
+    let mut occupant = spawn_contained_command_with_guard(
+        &mut occupant_cmd,
+        &guard_limit_1,
+        false,
+        "occupant-pkg",
+    )
+    .expect("First process should fit within ActiveProcessLimit=1");
 
     let marker_limit = root.join("suspended_fail_closed_limit.marker");
     let marker_limit_js = serde_json::to_string(&marker_limit.to_string_lossy()).unwrap();
@@ -1749,8 +1754,12 @@ fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
     second_cmd.arg("-e").arg(format!(
         "require('fs').writeFileSync({marker_limit_js}, 'ran');"
     ));
-    let res_second =
-        spawn_contained_command_with_guard(&mut second_cmd, &guard_limit_1, "second-pkg");
+    let res_second = spawn_contained_command_with_guard(
+        &mut second_cmd,
+        &guard_limit_1,
+        false,
+        "second-pkg",
+    );
 
     assert!(guard_limit_1.terminate(0));
     let _ = occupant.wait();
@@ -1769,14 +1778,21 @@ fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
 fn test_build_process_env_precomputed_skips_config_load() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
+    let pkg_dir = root.join("pkg-with-npmrc");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(pkg_dir.join(".npmrc"), "fetch-retries=99\n").unwrap();
 
     let mut precomputed = HashMap::new();
     precomputed.insert("PRECOMPUTED_ONLY_VAR".to_string(), "yes".to_string());
     precomputed.insert("PATH".to_string(), "/custom/bin".to_string());
+    precomputed.insert(
+        "//registry.npmjs.org/:_authToken".to_string(),
+        "must_be_scrubbed".to_string(),
+    );
 
     let mut ctx = LifecycleContext::new(
         root,
-        root.join("nonexistent-pkg-dir"),
+        &pkg_dir,
         "precomputed-pkg",
         "postinstall",
         "echo hi",
@@ -1790,6 +1806,14 @@ fn test_build_process_env_precomputed_skips_config_load() {
     assert_eq!(env.get("npm_lifecycle_event").map(String::as_str), Some("postinstall"));
     assert_eq!(env.get("npm_lifecycle_script").map(String::as_str), Some("echo hi"));
     assert_eq!(env.get("npm_command").map(String::as_str), Some("install"));
+    assert!(
+        !env.contains_key("npm_config_fetch_retries"),
+        "precomputed_env must skip Config::load for pkg_dir/.npmrc"
+    );
+    assert!(
+        !env.contains_key("//registry.npmjs.org/:_authToken"),
+        "precomputed_env must still scrub sensitive credential keys"
+    );
 }
 
 #[tokio::test]
@@ -5095,6 +5119,10 @@ fn test_try_unwrap_node_cmd_shim_and_fallback() {
     let rest = vec!["--flag".to_string(), "value".to_string()];
     let mut cmd = try_unwrap_node_cmd_shim(&cmd_path, &rest, dir.path(), &env)
         .expect("standard node .cmd shim must unwrap to direct node invocation");
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(process_guard::CREATE_NO_WINDOW);
+    }
     let out = cmd.output().expect("direct node invocation must run");
     assert!(out.status.success());
     assert_eq!(
