@@ -339,9 +339,13 @@ fn find_cached_standalone_node_gyp(cache_dir: &Path) -> Option<PathBuf> {
         }
     }
 
+    let current = cache_dir.join("node-gyp").join("current");
+    if let Err(error) = rnpm_fs::recover_dir_replacement(&current) {
+        tracing::warn!(%error, "Could not recover cached node-gyp replacement");
+    }
     let cached_candidates = [
-        cache_dir.join("node-gyp").join("current").join("bin").join("node-gyp.js"),
-        cache_dir.join("node-gyp").join("current").join("node-gyp.js"),
+        current.join("bin").join("node-gyp.js"),
+        current.join("node-gyp.js"),
         cache_dir.join("node-gyp").join("bin").join("node-gyp.js"),
     ];
     let found = cached_candidates.into_iter().find(|c| c.is_file());

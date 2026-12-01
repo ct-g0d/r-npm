@@ -5,7 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { gunzipSync } from 'node:zlib';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createHash, createSign, generateKeyPairSync } from 'node:crypto';
+import { createHash, createSign, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { execFileSync, execSync, spawn } from 'node:child_process';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = process.argv.slice(2);
@@ -170,9 +170,57 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 const registry=`http://127.0.0.1:${server.address().port}/`;
 const oracleEnv={...baseEnv,NPM_CONFIG_USERCONFIG:path.join(root,'empty.npmrc'),NPM_CONFIG_GLOBALCONFIG:path.join(root,'global.npmrc'),NPM_CONFIG_CACHE:path.join(root,'oracle-cache'),NPM_CONFIG_PREFIX:path.join(root,'oracle-prefix'),NPM_CONFIG_REGISTRY:registry,NPM_CONFIG_UPDATE_NOTIFIER:'false',NPM_CONFIG_AUDIT:'false',NPM_CONFIG_FUND:'false'};
 write(root,'empty.npmrc','');write(root,'global.npmrc','');
+const fixtureCache = path.join(repo, 'target', 'npm-parity-fixtures');
+const oracleVersion = JSON.parse(fs.readFileSync(path.join(path.dirname(npmCli), '../package.json'), 'utf8')).version;
+
+function fixtureDigest(dir, output) {
+  const digest = createHash('sha256').update(JSON.stringify(['pack-v1', process.platform, process.version, oracleVersion]));
+  function walk(relative) {
+    for (const name of fs.readdirSync(path.join(dir, relative)).sort()) {
+      const child = relative ? `${relative}/${name}` : name;
+      if (child === output) continue;
+      const full = path.join(dir, child);
+      const stat = fs.lstatSync(full);
+      digest.update(JSON.stringify([child, stat.mode, stat.size]));
+      if (stat.isDirectory()) walk(child);
+      else if (stat.isFile()) digest.update(fs.readFileSync(full));
+      else if (stat.isSymbolicLink()) digest.update(JSON.stringify(fs.readlinkSync(full)));
+    }
+  }
+  walk('');
+  return digest.digest('hex');
+}
+
+async function packOracleFixture(dir) {
+  const { name, version } = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+  const filename = `${name.replace(/^@/, '').replace('/', '-')}-${version}.tgz`;
+  const output = path.join(dir, filename);
+  const cached = path.join(fixtureCache, fixtureDigest(dir, filename) + '.tgz');
+  try {
+    fs.copyFileSync(cached, output);
+    return { exit: 0, stdout: filename + '\n', stderr: '' };
+  } catch {
+    // Build with the pinned npm oracle when a cache entry is missing or unreadable.
+  }
+
+  const result = await run(process.execPath, [npmCli, 'pack', '--ignore-scripts', '--silent'], dir, oracleEnv);
+  if (result.exit === 0 && fs.existsSync(output)) {
+    const temporary = cached + '.' + randomUUID() + '.tmp';
+    try {
+      fs.mkdirSync(fixtureCache, { recursive: true });
+      fs.copyFileSync(output, temporary);
+      fs.renameSync(temporary, cached);
+    } catch {
+      // The generated fixture remains usable if the cache cannot be written.
+    } finally {
+      try { fs.unlinkSync(temporary); } catch {}
+    }
+  }
+  return result;
+}
 for(const name of ['dep','parent','changing'])for(const version of ['1.0.0','1.1.0','2.0.0']){
   const dir=path.join(root,'tarballs',`${name}-${version}`);manifest(dir,{name,version,...(name==='parent'?{dependencies:{dep:'^1.0.0'}}:{})});write(dir,'index.js','module.exports = 1;\n');
-  const p=await run(process.execPath,[npmCli,'pack','--ignore-scripts','--silent'],dir,oracleEnv);if(p.exit!==0)throw new Error(`pack ${name}-${version} failed: exit=${p.exit} err=${p.error} stdout=${p.stdout} stderr=${p.stderr}`);
+  const p=await packOracleFixture(dir);if(p.exit!==0)throw new Error(`pack ${name}-${version} failed: exit=${p.exit} err=${p.error} stdout=${p.stdout} stderr=${p.stderr}`);
   tarballs.set(`/${name}-${version}.tgz`,fs.readFileSync(path.join(dir,`${name}-${version}.tgz`)));
 }
 const cases=[];
@@ -182,7 +230,7 @@ for(const [name,bin] of [['create-argv','create-argv'],['@argv/create','scoped-c
   const dir=path.join(root,'bin-tarballs',name.replaceAll('/','-'));
   manifest(dir,{name,version:'1.0.0',bin:{[bin]:'bin.cjs'}});
   write(dir,'bin.cjs',`#!/usr/bin/env node\nrequire('fs').writeFileSync('${bin}.json',JSON.stringify(process.argv.slice(2)));\n`);
-  const packed=await run(process.execPath,[npmCli,'pack','--ignore-scripts','--silent'],dir,oracleEnv);
+  const packed=await packOracleFixture(dir);
   if(packed.exit!==0)throw new Error(packed.stderr);
   const filename=packed.stdout.trim();tarballs.set('/'+filename,fs.readFileSync(path.join(dir,filename)));
   probePackages.set(name,{name,'dist-tags':{latest:'1.0.0'},versions:{'1.0.0':{name,version:'1.0.0',bin:{[bin]:'bin.cjs'},dist:{tarball:registry+filename}}}});
@@ -632,7 +680,7 @@ for(const [name,versions] of Object.entries({
       manifest(path.join(dir,'node_modules/bundled-leaf/node_modules/bundled-transitive'),{name:'bundled-transitive',license:'ISC',bin:'bin/transitive.js'});
       write(path.join(dir,'node_modules/bundled-leaf/node_modules/bundled-transitive'),'bin/transitive.js','#!/usr/bin/env node\nconsole.log("bundled transitive");\n');
     }
-    const p=await run(process.execPath,[npmCli,'pack','--ignore-scripts','--silent'],dir,oracleEnv);if(p.exit!==0)throw new Error(`pack ${name}-${version} failed: exit=${p.exit} err=${p.error} stdout=${p.stdout} stderr=${p.stderr}`);
+    const p=await packOracleFixture(dir);if(p.exit!==0)throw new Error(`pack ${name}-${version} failed: exit=${p.exit} err=${p.error} stdout=${p.stdout} stderr=${p.stderr}`);
     const bytes=fs.readFileSync(path.join(dir,`${name}-${version}.tgz`));tarballs.set(`/${name}-${version}.tgz`,bytes);
     packed[version]={name,version,...fields,dist:{tarball:`${registry}${name}-${version}.tgz`,integrity:'sha512-'+createHash('sha512').update(bytes).digest('base64')}};
   }
@@ -895,7 +943,7 @@ for(const [name,versions] of Object.entries({
   const file=name.replace(/^@/,'').replace('/','-');
   for(const [version,fields]of Object.entries(versions)){
     const dir=path.join(root,'tarballs',`${file}-${version}`);manifest(dir,{name,version,...fields});write(dir,'index.js','module.exports = 1;\n');
-    const p=await run(process.execPath,[npmCli,'pack','--ignore-scripts','--silent'],dir,oracleEnv);if(p.exit!==0)throw new Error(`pack ${name}-${version} failed: exit=${p.exit} err=${p.error} stdout=${p.stdout} stderr=${p.stderr}`);
+    const p=await packOracleFixture(dir);if(p.exit!==0)throw new Error(`pack ${name}-${version} failed: exit=${p.exit} err=${p.error} stdout=${p.stdout} stderr=${p.stderr}`);
     const bytes=fs.readFileSync(path.join(dir,`${file}-${version}.tgz`));tarballs.set(`/${file}-${version}.tgz`,bytes);
     packed[version]={name,version,...fields,dist:{tarball:`${registry}${file}-${version}.tgz`,integrity:'sha512-'+createHash('sha512').update(bytes).digest('base64')}};
   }

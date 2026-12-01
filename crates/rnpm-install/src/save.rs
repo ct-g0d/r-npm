@@ -292,6 +292,20 @@ pub fn sync_lockfile_package_entry(pkg_entry: &mut LockfilePackage, manifest: &M
     }
 }
 
+/// Check an existing destination without truncating it.
+pub(crate) fn check_file_writable(path: &Path) -> Result<()> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("Failed to read metadata for {}", path.display()))?;
+    if metadata.permissions().readonly() {
+        anyhow::bail!("Cannot write read-only file {}", path.display());
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("Cannot write {}", path.display()))?;
+    Ok(())
+}
+
 /// Saves the root manifest and targeted workspace manifests to disk.
 pub fn save_manifests(
     project_dir: &Path,

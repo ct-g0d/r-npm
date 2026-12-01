@@ -297,6 +297,8 @@ mod tests {
         let tmp2 = cache.tmp_dir().join("test_fresh.tmp");
         std::fs::write(&tmp1, b"old temp").unwrap();
         std::fs::write(&tmp2, b"fresh temp").unwrap();
+        let active = cache.tmp_dir().join(format!("blob_{}_1_1.tmp", std::process::id()));
+        std::fs::write(&active, b"pending temp").unwrap();
 
         // Clean files older than 0 seconds (all files)
         let cleaned = cache
@@ -305,6 +307,7 @@ mod tests {
         assert_eq!(cleaned, 2);
         assert!(!tmp1.exists());
         assert!(!tmp2.exists());
+        assert!(active.exists());
     }
 
     #[test]
@@ -1556,7 +1559,7 @@ mod tests {
     }
 
     #[test]
-    fn test_purge_key_cleans_coexisting_legacy_index_and_blob() {
+    fn test_purge_key_cleans_coexisting_indexes_but_preserves_shared_blobs() {
         let dir = tempdir().unwrap();
         let cache = Cache::new(dir.path()).unwrap();
         let key = "https://registry.npmjs.org/legacy-resurrect/-/legacy-resurrect-1.0.0.tgz";
@@ -1574,6 +1577,7 @@ mod tests {
         // Overwrite with V2 (writes npm_idx) and then purge_key: V1 must NOT resurrect.
         let v2_data = b"updated-v2-payload";
         let v2_entry = cache.put(key, v2_data, None).unwrap();
+        cache.put("other-key", v2_data, None).unwrap();
         assert!(npm_idx.exists());
         assert!(legacy_idx.exists());
 
@@ -1581,7 +1585,8 @@ mod tests {
         assert!(!npm_idx.exists());
         assert!(!legacy_idx.exists());
         assert!(cache.get(key).unwrap().is_none());
-        assert!(cache.get_by_sha512(&v2_entry.sha512_hex).unwrap().is_none());
+        assert!(cache.get_by_sha512(&v2_entry.sha512_hex).unwrap().is_some());
+        assert_eq!(cache.get("other-key").unwrap().unwrap().1, v2_data);
         assert!(cache.get_by_sha512(&v1_entry.sha512_hex).unwrap().is_some());
     }
 

@@ -41,6 +41,9 @@ pub(crate) async fn run_with_config(
 
     let nm_dir = current_dir.join("node_modules");
     let had_nm = nm_dir.exists();
+    if !args.dry_run {
+        rnpm_install::prune::check_lockfile_writable(&current_dir)?;
+    }
 
     let install_options = InstallOptions {
         project_dir: current_dir.clone(),

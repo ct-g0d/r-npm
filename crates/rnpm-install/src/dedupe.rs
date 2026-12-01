@@ -648,6 +648,13 @@ pub fn execute_dedupe(options: &DedupeOptions) -> Result<DedupeSummary> {
     // Never delete a nested package in `DeleteDuplicate` if it still hosts surviving
     // nested `node_modules` children that were not themselves deleted or hoisted away,
     // and drop any deeper `DeleteDuplicate` that becomes shadowed by a retained parent.
+    let hoisted: HashSet<String> = actions
+        .iter()
+        .filter(|action| action.action_type == DedupeActionType::HoistAndDedupe)
+        .map(|action| action.original_path.clone())
+        .collect();
+    let mut installed_paths: Vec<&str> = installed_map.keys().map(String::as_str).collect();
+    installed_paths.sort_unstable();
     loop {
         let mut to_drop: HashSet<String> = HashSet::new();
         for a in actions
@@ -655,15 +662,16 @@ pub fn execute_dedupe(options: &DedupeOptions) -> Result<DedupeSummary> {
             .filter(|a| a.action_type == DedupeActionType::DeleteDuplicate)
         {
             let child_prefix = format!("{}/node_modules/", a.original_path);
-            let has_surviving_child = installed_map.keys().any(|k| {
-                k.starts_with(&child_prefix)
-                    && !already_removed.contains(k)
-                    && !actions.iter().any(|h| {
-                        h.action_type == DedupeActionType::HoistAndDedupe
-                            && (k == &h.original_path
-                                || k.starts_with(&format!("{}/", h.original_path)))
-                    })
-            });
+            let start = installed_paths.partition_point(|path| *path < child_prefix.as_str());
+            let has_surviving_child = installed_paths[start..]
+                .iter()
+                .copied()
+                .take_while(|path| path.starts_with(&child_prefix))
+                .any(|path| {
+                    !already_removed.contains(path)
+                        && !hoisted.contains(path)
+                        && !path.match_indices('/').any(|(end, _)| hoisted.contains(&path[..end]))
+                });
             let parent_path = get_parent_location(&a.original_path);
             let shadowed_after_drop = is_shadowed_by_ancestor(
                 &parent_path,
@@ -741,12 +749,15 @@ pub fn execute_dedupe(options: &DedupeOptions) -> Result<DedupeSummary> {
             // Update lockfile: move the hoisted entry AND all nested sub-entries under its prefix
             if let Some(ref mut l) = lockfile {
                 let prefix = format!("{effective_src}/");
-                let keys_to_move: Vec<String> = l
+                let mut keys_to_move: Vec<String> = l
                     .packages
-                    .keys()
-                    .filter(|k| *k == &effective_src || k.starts_with(&prefix))
-                    .cloned()
+                    .range(prefix.clone()..)
+                    .take_while(|(key, _)| key.starts_with(&prefix))
+                    .map(|(key, _)| key.clone())
                     .collect();
+                if l.packages.contains_key(&effective_src) {
+                    keys_to_move.insert(0, effective_src.clone());
+                }
                 for old_key in keys_to_move {
                     if let Some(pkg_meta) = l.remove_package(&old_key) {
                         let new_key = if old_key == effective_src {

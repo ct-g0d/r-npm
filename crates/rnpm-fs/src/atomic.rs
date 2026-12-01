@@ -1,24 +1,13 @@
 use crate::error::FsError;
 use crate::tarball::{extract_tar_gz, ExtractionSummary, TarLimits};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::thread::sleep;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-static TRASH_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Generates a unique path for trash/staging in `parent` that does not exist on disk.
-fn generate_unique_path(parent: &Path, prefix: &str) -> PathBuf {
-    let pid = std::process::id();
-    let counter = TRASH_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    parent.join(format!("{prefix}-{pid}-{nanos}-{counter}"))
-}
+const BACKUP_DIR: &str = ".rnpm-replacement-backups";
 
 /// Extracts a tarball into a temporary staging directory on the same filesystem as `destination`,
 /// then atomically replaces `destination` with exponential backoff retries for Windows file locking.
@@ -51,7 +40,7 @@ pub fn extract_and_replace<R: Read>(
     summary.materialize_duration += t_rename.elapsed();
 
     // Extraction and atomic rename succeeded; disable tempdir auto-deletion
-    std::mem::forget(staging_temp);
+    let _ = staging_temp.keep();
 
     Ok(summary)
 }
@@ -80,6 +69,14 @@ pub fn replace_dir_with_retries(
     let staging_v = crate::path::to_verbatim_path(staging);
     let destination_v = crate::path::to_verbatim_path(destination);
     let parent = destination_v.parent().unwrap_or_else(|| Path::new("."));
+    let name = destination_v.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Missing replacement destination name",
+        )
+    })?;
+    let backup = parent.join(BACKUP_DIR).join(name);
+    let _lock = open_replacement_lock(parent, name)?;
 
     let mut attempt = 0;
     let mut delay = Duration::from_millis(10);
@@ -88,7 +85,8 @@ pub fn replace_dir_with_retries(
     loop {
         attempt += 1;
 
-        let result = try_replace_dir(&staging_v, &destination_v, parent);
+        let result = recover_replacement(&destination_v, &backup)
+            .and_then(|()| try_replace_dir(&staging_v, &destination_v, &backup));
         match result {
             Ok(()) => return Ok(()),
             Err(err) => {
@@ -107,7 +105,64 @@ pub fn replace_dir_with_retries(
     }
 }
 
-fn try_replace_dir(staging: &Path, destination: &Path, parent: &Path) -> std::io::Result<()> {
+fn is_missing(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_replacement_lock(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<fs::File> {
+    let destination = fs::canonicalize(parent)?.join(name);
+    #[cfg(windows)]
+    let digest = Sha256::digest(destination.as_os_str().to_string_lossy().to_lowercase().as_bytes());
+    #[cfg(not(windows))]
+    let digest = Sha256::digest(destination.as_os_str().as_encoded_bytes());
+    let lock_dir = std::env::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".rnpm")
+        .join("replacement-locks");
+    fs::create_dir_all(&lock_dir)?;
+    // A fixed number of advisory lock files also bounds state for short-lived projects.
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .read(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_dir.join(format!("{:02x}.lock", digest[0])))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Restore a previous directory if a process stopped before publishing its replacement.
+pub fn recover_dir_replacement(destination: &Path) -> Result<(), FsError> {
+    let destination = crate::path::to_verbatim_path(destination);
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let Some(name) = destination.file_name() else {
+        return Ok(());
+    };
+    let backup = parent.join(BACKUP_DIR).join(name);
+    if is_missing(&backup)? {
+        return Ok(());
+    }
+    let _lock = open_replacement_lock(parent, name)?;
+    recover_replacement(&destination, &backup)?;
+    Ok(())
+}
+
+fn recover_replacement(destination: &Path, backup: &Path) -> std::io::Result<()> {
+    if is_missing(backup)? {
+        return Ok(());
+    }
+    if is_missing(destination)? {
+        fs::rename(backup, destination)
+    } else {
+        crate::junction::remove_dir_all_safe(backup).map_err(std::io::Error::other)
+    }
+}
+
+fn try_replace_dir(staging: &Path, destination: &Path, backup: &Path) -> std::io::Result<()> {
     if let Err(err) = fs::symlink_metadata(destination) {
         if err.kind() == std::io::ErrorKind::NotFound {
             // Fast-path: Direct atomic rename when destination does not exist
@@ -127,8 +182,9 @@ fn try_replace_dir(staging: &Path, destination: &Path, parent: &Path) -> std::io
     }
 
     // If destination already exists:
-    // Move existing destination to a unique trash path (that does NOT yet exist) on the same filesystem
-    let trash_path = generate_unique_path(parent, ".rnpm-trash");
+    // Keep the old directory in a destination-specific backup outside disposable trash.
+    let backup_parent = backup.parent().expect("replacement backup has a parent");
+    fs::create_dir_all(backup_parent)?;
 
     #[cfg(windows)]
     if let Ok(meta) = fs::symlink_metadata(destination) {
@@ -139,8 +195,7 @@ fn try_replace_dir(staging: &Path, destination: &Path, parent: &Path) -> std::io
         }
     }
 
-    // Rename destination -> trash_path
-    match fs::rename(destination, &trash_path) {
+    match fs::rename(destination, backup) {
         Ok(()) => {
             // Rename staging -> destination
             if let Err(rename_err) = fs::rename(staging, destination) {
@@ -152,11 +207,11 @@ fn try_replace_dir(staging: &Path, destination: &Path, parent: &Path) -> std::io
                 for attempt in 0..6 {
                     match fs::symlink_metadata(destination) {
                         Ok(_) => {
-                            let _ = crate::junction::remove_dir_all_safe(&trash_path);
+                            let _ = crate::junction::remove_dir_all_safe(backup);
                             break;
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            match fs::rename(&trash_path, destination) {
+                            match fs::rename(backup, destination) {
                                 Ok(()) => break,
                                 Err(ref re) if attempt < 5 && is_retryable_error(re) => {
                                     std::thread::sleep(rollback_delay);
@@ -165,7 +220,7 @@ fn try_replace_dir(staging: &Path, destination: &Path, parent: &Path) -> std::io
                                 Err(ref re) => {
                                     tracing::warn!(
                                         "Failed to restore backup '{}' to '{}' after staging failure: {}; preserving backup on disk",
-                                        trash_path.display(),
+                                        backup.display(),
                                         destination.display(),
                                         re
                                     );
@@ -178,7 +233,7 @@ fn try_replace_dir(staging: &Path, destination: &Path, parent: &Path) -> std::io
                                 "Could not verify destination '{}' during rollback ({}); preserving backup '{}'",
                                 destination.display(),
                                 meta_err,
-                                trash_path.display()
+                                    backup.display()
                             );
                             break;
                         }
@@ -188,7 +243,7 @@ fn try_replace_dir(staging: &Path, destination: &Path, parent: &Path) -> std::io
             }
 
             // Successfully replaced; safely cleanup trash using non-recursive junction pruning
-            let _ = crate::junction::remove_dir_all_safe(&trash_path);
+            let _ = crate::junction::remove_dir_all_safe(backup);
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -202,6 +257,11 @@ fn try_replace_dir(staging: &Path, destination: &Path, parent: &Path) -> std::io
 
 /// Recovers and cleans any leftover staging or trash directories from aborted or crashed operations.
 pub fn recover_atomic_writes(parent: &Path) {
+    if let Ok(backups) = fs::read_dir(parent.join(BACKUP_DIR)) {
+        for backup in backups.flatten() {
+            let _ = recover_dir_replacement(&parent.join(backup.file_name()));
+        }
+    }
     if let Ok(entries) = fs::read_dir(parent) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
@@ -211,6 +271,41 @@ pub fn recover_atomic_writes(parent: &Path) {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn restores_interrupted_replacement_before_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("package");
+    let backup = root.path().join(BACKUP_DIR).join("package");
+    fs::create_dir_all(&backup).unwrap();
+    fs::write(backup.join("original"), b"existing data").unwrap();
+
+    let result = replace_dir_with_retries(&root.path().join("missing-staging"), &destination, 1);
+
+    assert!(result.is_err());
+    assert_eq!(fs::read(destination.join("original")).unwrap(), b"existing data");
+    assert!(!backup.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn direct_recovery_restores_backup_and_fresh_publish_leaves_no_sidecars() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("package");
+    let staging = root.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("original"), b"existing data").unwrap();
+    replace_dir_with_retries(&staging, &destination, 1).unwrap();
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+
+    let backup = root.path().join(BACKUP_DIR).join("package");
+    fs::create_dir(backup.parent().unwrap()).unwrap();
+    fs::rename(&destination, &backup).unwrap();
+    recover_dir_replacement(&destination).unwrap();
+    assert_eq!(fs::read(destination.join("original")).unwrap(), b"existing data");
+    assert!(!backup.exists());
 }
 
 pub(crate) fn is_retryable_error(err: &std::io::Error) -> bool {

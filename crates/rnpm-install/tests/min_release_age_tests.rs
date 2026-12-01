@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use rnpm_config::{date::parse_js_date, Config};
 use rnpm_install::{InstallOptions, Installer};
 
 fn create_test_tarball(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -128,7 +129,7 @@ async fn test_min_release_age_and_exclude_resolution() {
     std::fs::create_dir_all(&cache_dir).unwrap();
 
     // Package 1: pkg-normal (unscoped, not excluded)
-    // 1.0.0 is old (published 2026-11-01), 2.0.0 is new (published today 2026-11-22)
+    // 1.0.0 is old and 2.0.0 is published at the fixture's current time.
     let tgz_normal_100 = create_test_tarball(&[(
         "package.json",
         br#"{"name":"pkg-normal","version":"1.0.0"}"#,
@@ -167,7 +168,6 @@ async fn test_min_release_age_and_exclude_resolution() {
     )]);
     let int_exact_200 = compute_ssri(&tgz_exact_200);
 
-    // Now timestamp for test: today's date in RFC3339
     let old_publish_time = "2026-11-01T00:00:00.000Z";
     let new_publish_time = "2026-11-22T12:00:00.000Z";
 
@@ -313,16 +313,27 @@ async fn test_min_release_age_and_exclude_resolution() {
     });
     std::fs::write(project_dir.join("package.json"), manifest_json.to_string()).unwrap();
 
+    let config = Config::load(Some(&project_dir)).unwrap();
+    let fixture_now = parse_js_date(new_publish_time).unwrap();
+    let cutoff = config.before_cutoff_at(fixture_now).expect("min-release-age cutoff");
     let options = InstallOptions {
         project_dir: project_dir.clone(),
         registry_url: Some(format!("{registry_url}/")),
         cache_dir: Some(cache_dir.clone()),
+        config_override: Some(config),
+        before_cutoff: Some(cutoff),
         offline: false,
         ignore_scripts: false,
         ..Default::default()
     };
 
     let mut installer = Installer::new(options).unwrap();
+    let _different_policy = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir.clone()),
+        before_cutoff: Some(i64::MAX - 1),
+        ..Default::default()
+    }).unwrap();
     installer
         .install()
         .await

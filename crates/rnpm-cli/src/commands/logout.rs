@@ -2,6 +2,8 @@ use anyhow::Result;
 use reqwest::Url;
 use std::path::Path;
 
+use super::client_helper::{format_http_error, CommandClient, RegistryAuth};
+
 pub(crate) async fn run(
     current_dir: &Path,
     registry: Option<String>,
@@ -10,9 +12,7 @@ pub(crate) async fn run(
     let config = rnpm_config::Config::load(Some(current_dir)).unwrap_or_default();
     let registry_url = if let Some(ref reg_str) = registry {
         Url::parse(reg_str).map_err(|e| {
-            anyhow::anyhow!(
-                "npm error code EINVALIDURL\nnpm error Invalid registry URL '{reg_str}': {e}"
-            )
+            anyhow::anyhow!("npm error code EINVALIDURL\nnpm error Invalid registry URL: {e}")
         })?
     } else if let Some(ref sc) = scope {
         let sc_norm = if sc.starts_with('@') {
@@ -34,38 +34,36 @@ pub(crate) async fn run(
     let token = match token {
         Some(t) => t.to_string(),
         None => {
+            let registry_url = display_url(&registry_url);
             return Err(anyhow::anyhow!(
                 "npm error code ENEEDAUTH\nnpm error need auth not logged in to {registry_url}, so can't log out"
             ));
         }
     };
 
-    // Revoke token on registry via DELETE /-/user/token/{token}
-    let target = Url::parse(&format!(
-        "{}/-/user/token/{}",
-        registry_url.as_str().trim_end_matches('/'),
-        token
-    ))
-    .map_err(|e| anyhow::anyhow!("npm error code EINVALIDURL\nnpm error {e}"))?;
-
-    let client = reqwest::Client::builder().build()?;
+    let mut endpoint = registry_url.clone();
+    endpoint.set_fragment(None);
+    endpoint
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("npm error code EINVALIDURL\nnpm error Invalid logout endpoint"))?
+        .pop_if_empty()
+        .extend(["-", "user", "token"]);
+    let mut target = endpoint.clone();
+    target
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("npm error code EINVALIDURL\nnpm error Invalid logout endpoint"))?
+        .push(&token);
+    let mut client = CommandClient::with_config(config, Some(registry_url.as_str()))?;
+    client.auth = Some(RegistryAuth::Bearer(token));
     let resp = client
-        .delete(target.clone())
-        .header("authorization", format!("Bearer {token}"))
+        .request(reqwest::Method::DELETE, target, None)
         .send()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)?;
 
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!(
-            "npm error code E{}\nnpm error {} {} - DELETE {} - {}",
-            status.as_u16(),
-            status.as_u16(),
-            status.canonical_reason().unwrap_or("Error"),
-            target,
-            body
-        ));
+        // A registry can echo the request path in its response body.
+        return Err(format_http_error("DELETE", &display_url(&endpoint), resp.status(), ""));
     }
 
     let auth_key = auth_key_for_registry(&registry_url);
@@ -84,6 +82,15 @@ pub(crate) async fn run(
     Ok(())
 }
 
+fn display_url(url: &Url) -> Url {
+    let mut output = url.clone();
+    let _ = output.set_username("");
+    let _ = output.set_password(None);
+    output.set_query(None);
+    output.set_fragment(None);
+    output
+}
+
 pub(crate) fn auth_key_for_registry(registry: &Url) -> String {
     let host = registry.host_str().unwrap_or_default();
     let port = registry.port().map(|p| format!(":{p}")).unwrap_or_default();
@@ -93,4 +100,15 @@ pub(crate) fn auth_key_for_registry(registry: &Url) -> String {
         format!("{}/", registry.path().trim_end_matches('/'))
     };
     format!("//{host}{port}{path}:_authToken")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_diagnostic_omits_credentials() {
+        let url = Url::parse("https://dummy:dummy@example.test/npm/?token=dummy#dummy").unwrap();
+        assert_eq!(display_url(&url).as_str(), "https://example.test/npm/");
+    }
 }

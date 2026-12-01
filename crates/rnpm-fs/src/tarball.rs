@@ -509,6 +509,45 @@ impl PathCollisionTracker {
     }
 }
 
+/// Validate entry kind, entry count and mode before choosing an output sink.
+pub fn checked_archive_entry<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    entry_count: &mut usize,
+    limits: &TarLimits,
+) -> Result<Option<(tar::EntryType, u32)>, FsError> {
+    let entry_type = entry.header().entry_type();
+    if entry_type == tar::EntryType::XGlobalHeader || entry_type.as_byte() == b'g' {
+        return Ok(None);
+    }
+    *entry_count += 1;
+    if *entry_count > limits.max_entries {
+        return Err(FsError::TarBombLimitExceeded {
+            limit_type: "entry count".to_string(),
+            detail: format!("Tarball exceeded maximum allowed entries: {}", limits.max_entries),
+        });
+    }
+    let mode = entry.header().mode().unwrap_or(0);
+    if mode & 0o6000 != 0 {
+        return Err(FsError::ForbiddenModeBits {
+            mode,
+            path: entry.path().unwrap_or_default().to_path_buf(),
+        });
+    }
+    Ok(Some((entry_type, mode)))
+}
+
+/// Read the archive path as UTF-8 before path normalization.
+pub fn checked_archive_path(path_bytes: &[u8]) -> Result<&str, FsError> {
+    if path_bytes.contains(&0) {
+        return Err(FsError::PathTraversal {
+            path: PathBuf::from(String::from_utf8_lossy(path_bytes).into_owned()),
+        });
+    }
+    std::str::from_utf8(path_bytes).map_err(|_| FsError::InvalidUtf8Path {
+        path: PathBuf::from(String::from_utf8_lossy(path_bytes).into_owned()),
+    })
+}
+
 /// Extract a .tar.gz stream into destination, stripping the archive's first root component
 /// and enforcing all security and tar-bomb defenses.
 pub fn extract_tar_gz<R: Read>(
@@ -666,44 +705,14 @@ pub fn extract_tar_gz<R: Read>(
     for entry_res in entries {
         let mut entry = entry_res.map_err(FsError::Io)?;
 
-        let entry_type = entry.header().entry_type();
-
-        // Skip EntryType::XGlobalHeader without failing validation
-        if entry_type == tar::EntryType::XGlobalHeader || entry_type.as_byte() == b'g' {
+        let Some((entry_type, mode)) = checked_archive_entry(&entry, &mut entry_count, &limits)? else {
             continue;
-        }
-
-        entry_count += 1;
-        if entry_count > limits.max_entries {
-            return Err(FsError::TarBombLimitExceeded {
-                limit_type: "entry count".to_string(),
-                detail: format!(
-                    "Tarball exceeded maximum allowed entries: {}",
-                    limits.max_entries
-                ),
-            });
-        }
-
-        // Security check: SUID / SGID mode bits
-        let mode = entry.header().mode().unwrap_or(0);
-        if mode & 0o4000 != 0 || mode & 0o2000 != 0 {
-            return Err(FsError::ForbiddenModeBits {
-                mode,
-                path: entry.path().unwrap_or_default().to_path_buf(),
-            });
-        }
+        };
 
         // Check non-UTF-8 path bytes or embedded null bytes before sparse/root checks.
         let path_ascii_result: Result<Option<(String, usize)>, ()> = {
             let path_bytes = entry.path_bytes();
-            if path_bytes.contains(&0) {
-                return Err(FsError::PathTraversal {
-                    path: PathBuf::from(String::from_utf8_lossy(&path_bytes).into_owned()),
-                });
-            }
-            let s = std::str::from_utf8(&path_bytes).map_err(|_| FsError::InvalidUtf8Path {
-                path: PathBuf::from(String::from_utf8_lossy(&path_bytes).into_owned()),
-            })?;
+            let s = checked_archive_path(&path_bytes)?;
             match fast_validate_and_strip_ascii(s) {
                 Ok(None) => Ok(None),
                 Ok(Some((rel, depth))) => Ok(Some((rel.to_string(), depth))),

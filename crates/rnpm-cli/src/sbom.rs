@@ -530,13 +530,13 @@ fn new_node(project_dir: &Path, location: String, package: Value) -> Node {
 fn load_actual_nodes(project_dir: &Path, root_pkg: Value) -> Vec<Node> {
     let lock = read_json(&project_dir.join("node_modules/.package-lock.json"))
         .or_else(|| read_json(&project_dir.join("package-lock.json")));
-    let mut disk: Vec<_> = crate::inspect_tree::scan_disk_packages(project_dir)
+    let mut disk: Vec<_> = crate::inspect_tree::scan_raw_disk_packages(project_dir)
         .into_values()
         .collect();
     disk.sort_by(|a, b| a.location.cmp(&b.location));
     let mut nodes = vec![new_node(project_dir, String::new(), root_pkg)];
-    for pkg in disk {
-        let raw = pkg.raw_json_or_load();
+    for mut pkg in disk {
+        let raw = pkg.raw_json.take().unwrap_or_else(|| pkg.raw_json_or_load());
         let mut node = new_node(project_dir, pkg.location.clone(), raw);
         let entry = lock
             .as_ref()

@@ -255,13 +255,6 @@ use rnpm_solver::{
 
 /// Converts registry AbbreviatedPackageMetadata to Solver PackageMetadata.
 pub fn abbreviated_to_package_metadata(meta: &AbbreviatedPackageMetadata) -> PackageMetadata {
-    if let Some(cutoff) = before_cutoff().filter(|_| !meta.time.is_empty()) {
-        if !rnpm_config::is_release_age_excluded(&meta.name, &min_release_age_exclude()) {
-            let mut dated = meta.clone();
-            apply_before(&mut dated, cutoff);
-            return abbreviated_to_package_metadata(&dated);
-        }
-    }
     let mut dist_tags = BTreeMap::new();
     for (k, v) in &meta.dist_tags {
         dist_tags.insert(k.clone(), v.clone());
@@ -374,6 +367,27 @@ pub fn abbreviated_to_package_metadata(meta: &AbbreviatedPackageMetadata) -> Pac
     }
 }
 
+enum CachedTarball {
+    Hit(Vec<u8>),
+    Invalid,
+    Miss,
+}
+
+fn cached_tarball_by_url(
+    cache: &rnpm_cache::Cache,
+    url: &str,
+    expected: Option<&Integrity>,
+) -> CachedTarball {
+    let Ok(Some((_, data))) = cache.get(url) else {
+        return CachedTarball::Miss;
+    };
+    if expected.is_none_or(|integrity| integrity.verify(&data).is_ok()) {
+        CachedTarball::Hit(data)
+    } else {
+        CachedTarball::Invalid
+    }
+}
+
 /// `--prefer-online`: pacote skips its integrity cache shortcut and fetches
 /// every registry tarball again, verifying it against the locked integrity.
 async fn refetch_tarballs_online(
@@ -406,40 +420,6 @@ async fn refetch_tarballs_online(
         res.map_err(|e| anyhow!("{e}"))??;
     }
     Ok(())
-}
-
-/// npm's `before` cutoff (ms since the epoch); `i64::MAX` when unset.
-static BEFORE_CUTOFF: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MAX);
-
-/// Sets the `before` cutoff that registry metadata is filtered by.
-pub fn set_before_cutoff(cutoff: Option<i64>) {
-    BEFORE_CUTOFF.store(
-        cutoff.unwrap_or(i64::MAX),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-}
-
-fn before_cutoff() -> Option<i64> {
-    Some(BEFORE_CUTOFF.load(std::sync::atomic::Ordering::Relaxed)).filter(|&c| c != i64::MAX)
-}
-
-/// Package names / glob patterns exempt from the release-age filter.
-static MIN_RELEASE_AGE_EXCLUDE: std::sync::RwLock<Vec<String>> =
-    std::sync::RwLock::new(Vec::new());
-
-/// Sets the list of package names / glob patterns exempt from release-age filtering.
-pub fn set_min_release_age_exclude(excludes: Vec<String>) {
-    if let Ok(mut lock) = MIN_RELEASE_AGE_EXCLUDE.write() {
-        *lock = excludes;
-    }
-}
-
-/// Gets the list of package names / glob patterns exempt from release-age filtering.
-pub fn min_release_age_exclude() -> Vec<String> {
-    MIN_RELEASE_AGE_EXCLUDE
-        .read()
-        .map(|l| l.clone())
-        .unwrap_or_default()
 }
 
 /// npm-pick-manifest under `before`: versions published after the cutoff are
@@ -506,26 +486,18 @@ type PackumentWriteItem = (String, String, PackumentWriteData, Option<serde_json
 
 const MAX_SPECULATIVE_PREFETCHES: usize = 256;
 const MAX_SPECULATIVE_TARBALL_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SPECULATIVE_RETAINED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SPECULATIVE_DECODED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SPECULATIVE_PACK_BYTES: usize = 8 * 1024 * 1024;
+const SPECULATIVE_MEMORY_SLOTS: usize = (64 * 1024 * 1024)
+    / (MAX_SPECULATIVE_TARBALL_BYTES + MAX_SPECULATIVE_DECODED_BYTES + MAX_SPECULATIVE_PACK_BYTES);
 
 struct PrefetchedPackage {
     decoded: Arc<rnpm_cache::DecodedPackage>,
     stage_base_v: PathBuf,
     integrity: String,
-    blob_persisted: bool,
-    pack_persisted: bool,
-    retained_bytes: usize,
-    retained_counter: Arc<std::sync::atomic::AtomicUsize>,
+    _memory_slot: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
-impl Drop for PrefetchedPackage {
-    fn drop(&mut self) {
-        if self.retained_bytes > 0 {
-            self.retained_counter
-                .fetch_sub(self.retained_bytes, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-}
 
 type PrefetchedTarballOutcome = Result<PrefetchedPackage, anyhow::Error>;
 type PrefetchedTarballMap =
@@ -611,11 +583,13 @@ pub struct RegistryPackageProvider {
     cache_write_sem: Arc<tokio::sync::Semaphore>,
     had_cached_indices: bool,
     prefetched_tarballs: Option<PrefetchedTarballMap>,
-    prefetch_retained_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    prefetch_memory_slots: Arc<tokio::sync::Semaphore>,
     pack_store: Arc<PackStore>,
     full_packument_fetched: Arc<std::sync::Mutex<HashSet<String>>>,
     io_semaphore: Arc<tokio::sync::Semaphore>,
     target_platform: Platform,
+    before_cutoff: Option<i64>,
+    min_release_age_exclude: Vec<String>,
 }
 
 async fn flush_pending_packument_writes(
@@ -1104,6 +1078,21 @@ pub fn extract_stored_etag(metadata: Option<&serde_json::Value>) -> Option<Strin
 }
 
 impl RegistryPackageProvider {
+    fn cutoff_for(&self, name: &str) -> Option<i64> {
+        self.before_cutoff
+            .filter(|_| !rnpm_config::is_release_age_excluded(name, &self.min_release_age_exclude))
+    }
+
+    fn solver_metadata(&self, meta: &AbbreviatedPackageMetadata) -> PackageMetadata {
+        if let Some(cutoff) = self.cutoff_for(&meta.name).filter(|_| !meta.time.is_empty()) {
+            let mut dated = meta.clone();
+            apply_before(&mut dated, cutoff);
+            abbreviated_to_package_metadata(&dated)
+        } else {
+            abbreviated_to_package_metadata(meta)
+        }
+    }
+
     fn is_package_locked(&self, name: &str) -> bool {
         if self.unlocked_packages.contains(name) {
             return false;
@@ -1164,12 +1153,11 @@ impl RegistryPackageProvider {
 
         if let Some((entry, data)) = cached {
             if let Ok(abbrev) = serde_json::from_slice::<AbbreviatedPackageMetadata>(&data) {
-                let mut meta = abbreviated_to_package_metadata(&abbrev);
+                let mut meta = self.solver_metadata(&abbrev);
                 self.merge_lockfile_metadata(name, &mut meta);
                 let is_in_lockfile =
                     self.is_package_locked(name) && !self.named_packages.contains(name);
-                let age_filter_active = before_cutoff().is_some()
-                    && !rnpm_config::is_release_age_excluded(name, &min_release_age_exclude());
+                let age_filter_active = self.cutoff_for(name).is_some();
                 let lacks_publish_times = age_filter_active && abbrev.time.is_empty();
                 if !lacks_publish_times
                     && (is_in_lockfile
@@ -1210,7 +1198,7 @@ impl RegistryPackageProvider {
                     )]);
                     if let Ok(abbrev) = serde_json::from_slice::<AbbreviatedPackageMetadata>(&data)
                     {
-                        let mut meta = abbreviated_to_package_metadata(&abbrev);
+                        let mut meta = self.solver_metadata(&abbrev);
                         self.merge_lockfile_metadata(name, &mut meta);
                         return Ok(meta);
                     }
@@ -1220,7 +1208,7 @@ impl RegistryPackageProvider {
                     etag,
                     cache_metadata,
                 }) => {
-                    let mut meta = abbreviated_to_package_metadata(&abbrev);
+                    let mut meta = self.solver_metadata(&abbrev);
                     self.merge_lockfile_metadata(name, &mut meta);
                     self.full_packument_fetched
                         .lock()
@@ -1239,7 +1227,7 @@ impl RegistryPackageProvider {
                     debug!("Failed conditional fetch for {name}: {err}. Falling back to cached packument.");
                     if let Ok(abbrev) = serde_json::from_slice::<AbbreviatedPackageMetadata>(&data)
                     {
-                        let mut meta = abbreviated_to_package_metadata(&abbrev);
+                        let mut meta = self.solver_metadata(&abbrev);
                         self.merge_lockfile_metadata(name, &mut meta);
                         return Ok(meta);
                     }
@@ -1285,7 +1273,7 @@ impl RegistryPackageProvider {
                 etag,
                 cache_metadata,
             }) => {
-                let mut meta = abbreviated_to_package_metadata(&abbrev);
+                let mut meta = self.solver_metadata(&abbrev);
                 self.merge_lockfile_metadata(name, &mut meta);
                 self.full_packument_fetched
                     .lock()
@@ -1648,13 +1636,9 @@ impl PackageMetadataProvider for RegistryPackageProvider {
                                         if let Ok(abbrev) =
                                             serde_json::from_slice::<AbbreviatedPackageMetadata>(&data)
                                         {
-                                            let mut meta = abbreviated_to_package_metadata(&abbrev);
+                                            let mut meta = self.solver_metadata(&abbrev);
                                             self.merge_lockfile_metadata(name, &mut meta);
-                                            let age_filter_active = before_cutoff().is_some()
-                                                && !rnpm_config::is_release_age_excluded(
-                                                    name,
-                                                    &min_release_age_exclude(),
-                                                );
+                                            let age_filter_active = self.cutoff_for(name).is_some();
                                             let lacks_publish_times =
                                                 age_filter_active && abbrev.time.is_empty();
                                             // A package named on the command line is
@@ -1766,7 +1750,7 @@ impl PackageMetadataProvider for RegistryPackageProvider {
                                 if let Ok(abbrev) =
                                     serde_json::from_slice::<AbbreviatedPackageMetadata>(data)
                                 {
-                                    let mut meta = abbreviated_to_package_metadata(&abbrev);
+                                    let mut meta = self.solver_metadata(&abbrev);
                                     if let Some(ref lf) = lockfile_c {
                                         if let Some(lf_meta) =
                                             package_metadata_from_lockfile(&name, lf)
@@ -1787,7 +1771,7 @@ impl PackageMetadataProvider for RegistryPackageProvider {
                             etag,
                             cache_metadata,
                         }) => {
-                            let mut meta = abbreviated_to_package_metadata(&abbrev);
+                            let mut meta = self.solver_metadata(&abbrev);
                             if let Some(ref lf) = lockfile_c {
                                 if let Some(lf_meta) = package_metadata_from_lockfile(&name, lf) {
                                     for (v, vm) in lf_meta.versions {
@@ -1817,7 +1801,7 @@ impl PackageMetadataProvider for RegistryPackageProvider {
                                 if let Ok(abbrev) =
                                     serde_json::from_slice::<AbbreviatedPackageMetadata>(data)
                                 {
-                                    let mut meta = abbreviated_to_package_metadata(&abbrev);
+                                    let mut meta = self.solver_metadata(&abbrev);
                                     if let Some(ref lf) = lockfile_c {
                                         if let Some(lf_meta) =
                                             package_metadata_from_lockfile(&name, lf)
@@ -1870,13 +1854,10 @@ impl PackageMetadataProvider for RegistryPackageProvider {
         if guard.len() >= MAX_SPECULATIVE_PREFETCHES || guard.contains_key(url) {
             return;
         }
-        if self
-            .prefetch_retained_bytes
-            .load(std::sync::atomic::Ordering::Relaxed)
-            >= MAX_SPECULATIVE_RETAINED_BYTES
-        {
+        let Ok(memory_slot) = Arc::clone(&self.prefetch_memory_slots).try_acquire_owned() else {
             return;
-        }
+        };
+        let memory_slot = Arc::new(memory_slot);
         let url_owned = url.clone();
         let integ_owned = integ_str.clone();
         let pkg_name = version.name.clone();
@@ -1886,80 +1867,94 @@ impl PackageMetadataProvider for RegistryPackageProvider {
         let pack_store = Arc::clone(&self.pack_store);
         let write_sem = Arc::clone(&self.cache_write_sem);
         let pending_writes = Arc::clone(&self.pending_cache_writes);
-        let retained_counter = Arc::clone(&self.prefetch_retained_bytes);
         let sha512_hex = single_sha512_hex(&expected_integrity);
         let task_handle = self.handle.spawn(async move {
-            let _io_permit = io_sem.acquire_owned().await.map_err(|e| anyhow!("{e}"))?;
+            let io_permit = io_sem.try_acquire_owned().map_err(|e| anyhow!("{e}"))?;
             let bytes = client
-                .download_tarball_bytes(&url_owned)
+                .download_tarball_bytes_limited(&url_owned, MAX_SPECULATIVE_TARBALL_BYTES as u64)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            drop(_io_permit);
-            if bytes.len() > MAX_SPECULATIVE_TARBALL_BYTES {
-                return Err(anyhow!("Prefetched tarball exceeds speculative size cap"));
-            }
+            drop(io_permit);
             let bytes_arc = Arc::new(bytes);
             let bytes_for_decode = Arc::clone(&bytes_arc);
             let expected_for_decode = expected_integrity.clone();
             let stage_dir = cache.root().join("_stage");
             let stage_for_decode = stage_dir.clone();
-            let (decoded_arc, stage_base_v, decoded_bytes) = tokio::task::spawn_blocking(move || {
+            let decode_slot = Arc::clone(&memory_slot);
+            let (decoded_arc, stage_base_v) = tokio::task::spawn_blocking(move || {
+                let _decode_slot = decode_slot;
                 expected_for_decode
                     .verify(&bytes_for_decode)
                     .map_err(|e| anyhow!("{e}"))?;
-                let decoded = rnpm_cache::PackStore::decode_package_tarball(
+                let limits = rnpm_fs::TarLimits {
+                    max_uncompressed_size: MAX_SPECULATIVE_DECODED_BYTES as u64,
+                    max_entries: 1024,
+                    ..Default::default()
+                };
+                let decoded = rnpm_cache::PackStore::decode_package_tarball_with_limits(
                     &bytes_for_decode,
                     &stage_for_decode,
                     &pkg_name,
+                    limits,
                 )
                 .map_err(|e| anyhow!("{e}"))?;
-                let decoded_bytes: usize = decoded.files.iter().map(|f| f.data.len()).sum();
                 let stage_base_v = rnpm_fs::to_verbatim_path(&stage_for_decode);
-                Ok::<_, anyhow::Error>((Arc::new(decoded), stage_base_v, decoded_bytes))
+                Ok::<_, anyhow::Error>((Arc::new(decoded), stage_base_v))
             })
             .await
             .map_err(|e| anyhow!("prefetch decode panicked: {e}"))??;
-
-            let prev_retained = retained_counter
-                .fetch_add(decoded_bytes, std::sync::atomic::Ordering::Relaxed);
-            if prev_retained.saturating_add(decoded_bytes) > MAX_SPECULATIVE_RETAINED_BYTES {
-                retained_counter.fetch_sub(decoded_bytes, std::sync::atomic::Ordering::Relaxed);
-                return Err(anyhow!("Prefetch retained memory cap reached"));
-            }
 
             let integ_for_disk = integ_owned.clone();
             let url_for_disk = url_owned.clone();
             let decoded_for_disk = Arc::clone(&decoded_arc);
             let blob_for_disk = Arc::clone(&bytes_arc);
+            let write_slot = Arc::clone(&memory_slot);
             let w_handle = tokio::task::spawn(async move {
-                let Ok(_permit) = write_sem.acquire_owned().await else {
+                let Ok(permit) = write_sem.acquire_owned().await else {
                     return;
                 };
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _hold = _permit;
-                    if let Some(hex) = sha512_hex {
-                        let _ = cache.put_verified_blob_and_index(
+                let persisted = tokio::task::spawn_blocking(move || {
+                    let _hold = (permit, write_slot);
+                    let blob_result = if let Some(hex) = sha512_hex {
+                        cache.put_verified_blob_and_index(
                             &url_for_disk,
                             &blob_for_disk,
                             &integ_for_disk,
                             &hex,
-                        );
+                        ).map(|_| ())
                     } else {
-                        let _ = cache.put_with_integrity(
+                        cache.put_with_integrity(
                             &url_for_disk,
                             &blob_for_disk,
                             Some(&expected_integrity),
                             None,
-                        );
+                        ).map(|_| ())
+                    };
+                    if let Err(error) = blob_result {
+                        debug!(%error, "Could not persist speculative tarball");
                     }
-                    let _ = pack_store.put_decoded_package_uncached(
+                    // Match the writer's upper bound for its initial payload allocation.
+                    // A small decoded payload can still become a large aligned pack.
+                    let pack_bytes = decoded_for_disk.files.iter().fold(0usize, |size, file| {
+                        size.saturating_add(file.data.len())
+                            .saturating_add(rnpm_cache::pack_store::PACK_ALIGNMENT)
+                    });
+                    if pack_bytes > MAX_SPECULATIVE_PACK_BYTES {
+                        return;
+                    }
+                    if let Err(error) = pack_store.put_decoded_package_uncached(
                         &integ_for_disk,
                         &stage_dir,
                         &decoded_for_disk,
                         false,
-                    );
+                    ) {
+                        debug!(%error, "Could not persist speculative package pack");
+                    }
                 })
                 .await;
+                if let Err(error) = persisted {
+                    debug!(%error, "Speculative package persistence did not finish");
+                }
             });
             pending_writes
                 .lock()
@@ -1969,10 +1964,7 @@ impl PackageMetadataProvider for RegistryPackageProvider {
                 decoded: decoded_arc,
                 stage_base_v,
                 integrity: integ_owned,
-                blob_persisted: true,
-                pack_persisted: true,
-                retained_bytes: decoded_bytes,
-                retained_counter,
+                _memory_slot: memory_slot,
             })
         });
         guard.insert(url.clone(), task_handle);
@@ -3335,20 +3327,13 @@ impl Installer {
         // Peer handling is config, whichever command or source sets it.
         options.legacy_peer_deps |= config.get_bool("legacy-peer-deps").unwrap_or(false);
         options.strict_peer_deps |= config.get_bool("strict-peer-deps").unwrap_or(false);
-        if options.force_non_root_policy || options.before_cutoff.is_some() {
-            set_before_cutoff(options.before_cutoff);
-        } else {
-            let cutoff = config.before_cutoff();
-            set_before_cutoff(cutoff);
-            options.before_cutoff = cutoff;
-        }
-
-        if options.force_non_root_policy || !options.min_release_age_exclude.is_empty() {
-            set_min_release_age_exclude(options.min_release_age_exclude.clone());
-        } else {
-            let excludes = config.min_release_age_exclude();
-            set_min_release_age_exclude(excludes.clone());
-            options.min_release_age_exclude = excludes;
+        if !options.force_non_root_policy {
+            if options.before_cutoff.is_none() {
+                options.before_cutoff = config.before_cutoff();
+            }
+            if options.min_release_age_exclude.is_empty() {
+                options.min_release_age_exclude = config.min_release_age_exclude();
+            }
         }
         options.offline |= config.get_bool("offline").unwrap_or(false);
         options.prefer_offline |= config.get_bool("prefer-offline").unwrap_or(false);
@@ -4041,7 +4026,7 @@ impl Installer {
                 } else {
                     // Diagnostics only select a version. Arborist's ideal-tree
                     // fetch still needs the full manifest for lockfile parity.
-                    let fetch = if before_cutoff().is_some() {
+                    let fetch = if self.options.before_cutoff.is_some() {
                         PackumentFetchOptions::full()
                     } else {
                         PackumentFetchOptions::abbreviated()
@@ -5016,11 +5001,13 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             cache_write_sem: Arc::clone(&unified_cache_write_sem),
             had_cached_indices,
             prefetched_tarballs: prefetched_tarballs.clone(),
-            prefetch_retained_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            prefetch_memory_slots: Arc::new(tokio::sync::Semaphore::new(SPECULATIVE_MEMORY_SLOTS)),
             pack_store: self.pack_store_arc(),
             full_packument_fetched: Arc::clone(&full_packument_fetched),
             io_semaphore: Arc::clone(&self.io_semaphore),
             target_platform: self.options.platform(),
+            before_cutoff: self.options.before_cutoff,
+            min_release_age_exclude: self.options.min_release_age_exclude.clone(),
         };
 
         let resolver_options = ResolverOptions {
@@ -6694,10 +6681,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         .flatten();
                     if let Some(pf_handle) = prefetched_handle {
                         if let Ok(Ok(pf)) = pf_handle.await {
-                            if pf.blob_persisted
-                                && pf.pack_persisted
-                                && node.integrity.as_deref() == Some(pf.integrity.as_str())
-                            {
+                            if node.integrity.as_deref() == Some(pf.integrity.as_str()) {
                                 worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
                                 let loc_clean = if cfg!(windows) && loc.contains('/') {
                                     loc.replace('/', "\\")
@@ -6929,50 +6913,58 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     }
 
-                    let cached_blob = if had_cached_blobs {
-                        expected_integrity
-                            .as_ref()
-                            .and_then(|integrity| cache.get_by_integrity(integrity).ok().flatten())
+                    let cached_blob = had_cached_blobs
+                        .then(|| cache.get_by_integrity(expected_integrity.as_ref()?).ok().flatten())
+                        .flatten();
+                    let cached_url = if cached_blob.is_none() && had_cached_indices {
+                        let started = std::time::Instant::now();
+                        let result = cached_tarball_by_url(&cache, &resolved_url, expected_integrity.as_ref());
+                        if !matches!(result, CachedTarball::Miss) {
+                            worker_collector.record_phase(Phase::Verify, started.elapsed());
+                        }
+                        result
                     } else {
-                        None
+                        CachedTarball::Miss
                     };
-                    let (bytes_arc, was_hit, blob_already_persisted) = if let Some(data) = cached_blob {
-                        (Arc::new(data), true, true)
-                    } else if let Some((_entry, data)) = if had_cached_indices {
-                        cache.get(&resolved_url).ok().flatten()
-                    } else {
-                        None
-                    } {
-                        let t_v = std::time::Instant::now();
-                        let is_valid = expected_integrity
-                            .as_ref()
-                            .is_none_or(|exp| exp.verify(&data).is_ok());
-                        worker_collector.record_phase(Phase::Verify, t_v.elapsed());
-                        if is_valid {
+                    let (bytes_arc, was_hit) = match (cached_blob, cached_url) {
+                        (Some(data), _) => (Arc::new(data), true),
+                        (None, CachedTarball::Hit(data)) => {
                             debug!("Cache hit for {}", resolved_url);
-                            (Arc::new(data), true, true)
-                        } else {
-                            debug!(
-                                "Cached blob for {} failed integrity, purging and re-fetching",
-                                resolved_url
-                            );
-                            let _ = cache.purge_key(&resolved_url);
-                            if offline {
+                            (Arc::new(data), true)
+                        }
+                        (None, miss) => {
+                            if matches!(miss, CachedTarball::Invalid) {
+                                debug!("Cached blob for {} failed integrity, purging and re-fetching", resolved_url);
+                                let _ = cache.purge_key(&resolved_url);
+                                if offline {
+                                    if node.flags.optional {
+                                        return Ok(None);
+                                    }
+                                    return Err(anyhow!(
+                                        "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {loc}"
+                                    ));
+                                }
+                            } else if offline {
                                 if node.flags.optional {
+                                    warn!(
+                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {} not found in local cache (--offline)",
+                                        loc
+                                    );
                                     return Ok(None);
                                 }
                                 return Err(anyhow!(
-                                    "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {loc}"
+                                    "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
                                 ));
+                            } else {
+                                info!("Downloading {}", resolved_url);
                             }
-                            let _io_permit =
-                                sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
+                            let _io_permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
                             let dl_res =
                                 registry_client.download_tarball_bytes(&resolved_url).await;
                             drop(_io_permit);
                             match dl_res {
                                 Ok(dl_bytes) => {
-                                    let t_v2 = std::time::Instant::now();
+                                    let t_v = std::time::Instant::now();
                                     if let Some(ref exp) = expected_integrity {
                                         if let Err(e) = exp.verify(&dl_bytes) {
                                             if node.flags.optional {
@@ -6988,8 +6980,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                             }
                                         }
                                     }
-                                    worker_collector.record_phase(Phase::Verify, t_v2.elapsed());
-                                    (Arc::new(dl_bytes), false, false)
+                                    worker_collector.record_phase(Phase::Verify, t_v.elapsed());
+                                    (Arc::new(dl_bytes), false)
                                 }
                                 Err(e) => {
                                     if node.flags.optional {
@@ -7005,57 +6997,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 }
                             }
                         }
-                    } else if offline {
-                        if node.flags.optional {
-                            warn!(
-                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {} not found in local cache (--offline)",
-                                loc
-                            );
-                            return Ok(None);
-                        }
-                        return Err(anyhow!(
-                            "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
-                        ));
-                    } else {
-                        info!("Downloading {}", resolved_url);
-                        let _io_permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
-                        let dl_res =
-                            registry_client.download_tarball_bytes(&resolved_url).await;
-                        drop(_io_permit);
-                        match dl_res {
-                            Ok(dl_bytes) => {
-                                let t_v = std::time::Instant::now();
-                                if let Some(ref exp) = expected_integrity {
-                                    if let Err(e) = exp.verify(&dl_bytes) {
-                                        if node.flags.optional {
-                                            warn!(
-                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {}: {}",
-                                                loc, e
-                                            );
-                                            return Ok(None);
-                                        } else {
-                                            return Err(anyhow!(
-                                                "Integrity verification failed for {loc}: {e}"
-                                            ));
-                                        }
-                                    }
-                                }
-                                worker_collector.record_phase(Phase::Verify, t_v.elapsed());
-                                (Arc::new(dl_bytes), false, false)
-                            }
-                            Err(e) => {
-                                if node.flags.optional {
-                                    warn!(
-                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
-                                        resolved_url, e
-                                    );
-                                    return Ok(None);
-                                }
-                                return Err(anyhow!(
-                                    "Failed to download tarball from {resolved_url}: {e}"
-                                ));
-                            }
-                        }
                     };
                     worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
 
@@ -7068,7 +7009,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         ));
                     }
 
-                    let cache_persist = (!was_hit && !blob_already_persisted).then(|| {
+                    let cache_persist = (!was_hit).then(|| {
                         (
                             Arc::clone(&bytes_arc),
                             cache.clone(),
@@ -9547,24 +9488,35 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             .map_err(|e| anyhow!("Invalid integrity hash: {e}"))?;
 
                         let t_fetch = std::time::Instant::now();
-                        let (data, was_hit, sha_hex) = if let Some(data) =
-                            cache.get_by_integrity(&expected_integrity).ok().flatten()
-                        {
-                            (data, true, None)
-                        } else if let Some((_entry, data)) =
-                            cache.get(&resolved_url).ok().flatten()
-                        {
-                            if expected_integrity.verify(&data).is_ok() {
-                                (data, true, None)
-                            } else {
-                                debug!("Cached blob for {pkg_key} failed integrity, purging and re-fetching");
-                                let _ = cache.purge_key(&resolved_url);
-                                if offline {
+                        let cached = cache
+                            .get_by_integrity(&expected_integrity)
+                            .ok()
+                            .flatten()
+                            .map_or_else(
+                                || cached_tarball_by_url(&cache, &resolved_url, Some(&expected_integrity)),
+                                CachedTarball::Hit,
+                            );
+                        let (data, was_hit, sha_hex) = match cached {
+                            CachedTarball::Hit(data) => (data, true, None),
+                            miss => {
+                                if matches!(miss, CachedTarball::Invalid) {
+                                    debug!("Cached blob for {pkg_key} failed integrity, purging and re-fetching");
+                                    let _ = cache.purge_key(&resolved_url);
+                                    if offline {
+                                        if is_optional {
+                                            return Ok(None);
+                                        }
+                                        return Err(anyhow!(
+                                            "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {pkg_key}"
+                                        ));
+                                    }
+                                } else if offline {
                                     if is_optional {
+                                        warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {pkg_key} not found in local cache (--offline)");
                                         return Ok(None);
                                     }
                                     return Err(anyhow!(
-                                        "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {pkg_key}"
+                                        "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
                                     ));
                                 }
                                 let _io_permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
@@ -9594,43 +9546,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         }
                                         return Err(anyhow!("Failed to download tarball from {resolved_url}: {e}"));
                                     }
-                                }
-                            }
-                        } else if offline {
-                            if is_optional {
-                                warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {pkg_key} not found in local cache (--offline)");
-                                return Ok(None);
-                            }
-                            return Err(anyhow!(
-                                "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
-                            ));
-                        } else {
-                            let _io_permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
-                            let dl_res = registry_client.download_tarball_bytes(&resolved_url).await;
-                            drop(_io_permit);
-                            match dl_res {
-                                Ok(fresh_bytes) => {
-                                    if let Err(fresh_err) = expected_integrity.verify(&fresh_bytes) {
-                                        if is_optional {
-                                            warn!(
-                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {pkg_key}: {fresh_err}"
-                                            );
-                                            return Ok(None);
-                                        } else {
-                                            return Err(anyhow!("Integrity verification failed for {pkg_key}: {fresh_err}"));
-                                        }
-                                    }
-                                    let sha_hex = expected_integrity.entries.iter()
-                                        .find(|e| e.algorithm == rnpm_core::integrity::Algorithm::Sha512)
-                                        .map(|e| data_encoding::HEXLOWER.encode(&e.digest));
-                                    (fresh_bytes, false, sha_hex)
-                                }
-                                Err(e) => {
-                                    if is_optional {
-                                        warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {resolved_url}: {e}");
-                                        return Ok(None);
-                                    }
-                                    return Err(anyhow!("Failed to download tarball from {resolved_url}: {e}"));
                                 }
                             }
                         };
@@ -10689,18 +10604,27 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             .map_err(|e| anyhow!("Invalid integrity hash: {e}"))?;
 
                         let t_fetch = std::time::Instant::now();
-                        let fetch_res = if let Ok(Some((_entry, data))) = cache.get(&resolved_url) {
-                            if expected_integrity.verify(&data).is_ok() {
-                                Ok((data, true))
-                            } else {
-                                debug!("Cached blob for {pkg_key} failed integrity, purging and re-fetching");
-                                let _ = cache.purge_key(&resolved_url);
-                                if offline {
+                        let fetch_res = match cached_tarball_by_url(&cache, &resolved_url, Some(&expected_integrity)) {
+                            CachedTarball::Hit(data) => Ok((data, true)),
+                            miss => {
+                                if matches!(miss, CachedTarball::Invalid) {
+                                    debug!("Cached blob for {pkg_key} failed integrity, purging and re-fetching");
+                                    let _ = cache.purge_key(&resolved_url);
+                                    if offline {
+                                        if is_optional {
+                                            return Ok(None);
+                                        }
+                                        return Err(anyhow!(
+                                            "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {pkg_key}"
+                                        ));
+                                    }
+                                } else if offline {
                                     if is_optional {
+                                        warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {pkg_key} not found in local cache (--offline)");
                                         return Ok(None);
                                     }
                                     return Err(anyhow!(
-                                        "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {pkg_key}"
+                                        "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
                                     ));
                                 }
                                 match registry_client.download_tarball_bytes(&resolved_url).await {
@@ -10722,34 +10646,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                     }
                                     Err(e) => Err(anyhow!("Failed to download tarball from {resolved_url}: {e}")),
                                 }
-                            }
-                        } else if offline {
-                            if is_optional {
-                                warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {pkg_key} not found in local cache (--offline)");
-                                return Ok(None);
-                            }
-                            return Err(anyhow!(
-                                "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
-                            ));
-                        } else {
-                            match registry_client.download_tarball_bytes(&resolved_url).await {
-                                Ok(fresh_bytes) => {
-                                    if let Err(fresh_err) = expected_integrity.verify(&fresh_bytes) {
-                                        if is_optional {
-                                            warn!(
-                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {pkg_key}: {fresh_err}"
-                                            );
-                                            return Ok(None);
-                                        } else {
-                                            return Err(anyhow!("Integrity verification failed for {pkg_key}: {fresh_err}"));
-                                        }
-                                    }
-                                    let t_sw = std::time::Instant::now();
-                                    let _ = cache.put_with_integrity(&resolved_url, &fresh_bytes, Some(&expected_integrity), None);
-                                    worker_collector.record_phase(Phase::StoreWrite, t_sw.elapsed());
-                                    Ok((fresh_bytes, false))
-                                }
-                                Err(e) => Err(anyhow!("Failed to download tarball from {resolved_url}: {e}")),
                             }
                         };
                         worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
@@ -12052,7 +11948,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let metadata = if let Some(cached) = self.metadata_cache.get(lookup_name) {
             cached.clone()
         } else {
-            let meta = if before_cutoff().is_some() {
+            let meta = if self.options.before_cutoff.is_some() {
                 self.registry_client()
                     .get_package_metadata_full(lookup_name)
                     .await
@@ -12198,7 +12094,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             return Ok(());
         }
 
-        let results = if before_cutoff().is_some() {
+        let results = if self.options.before_cutoff.is_some() {
             let reqs: Vec<(String, Option<String>)> =
                 missing.iter().map(|s| (s.clone(), None)).collect();
             self.registry_client()
@@ -12753,7 +12649,19 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
         }
 
-        // Save updated package.json deterministically
+        let lockfile_path = project_lockfile_path(&self.options.project_dir);
+        let existing_lockfile = match std::fs::read_to_string(&lockfile_path) {
+            Ok(content) => {
+                let lockfile = LockfileV3::from_json_str(&content)
+                    .with_context(|| format!("Failed to parse {}", lockfile_path.display()))?;
+                save::check_file_writable(&lockfile_path)?;
+                Some(lockfile)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).with_context(|| format!("Failed to read {}", lockfile_path.display())),
+        };
+
+        // Validate the lockfile before saving any manifest changes.
         save::save_manifests(
             &self.options.project_dir,
             &manifest,
@@ -12762,17 +12670,11 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             &targeted_workspace_indices,
         )?;
 
-        let lockfile_path = project_lockfile_path(&self.options.project_dir);
         let mut pruned_nodes: HashSet<String> = HashSet::new();
-        let has_lockfile = lockfile_path.exists();
+        let has_lockfile = existing_lockfile.is_some();
         let mut remaining_lockfile_keys: HashSet<String> = HashSet::new();
 
-        if has_lockfile {
-            let lockfile_str = std::fs::read_to_string(&lockfile_path)
-                .with_context(|| format!("Failed to read {}", lockfile_path.display()))?;
-            let mut lockfile = LockfileV3::from_json_str(&lockfile_str)
-                .with_context(|| format!("Failed to parse {}", lockfile_path.display()))?;
-
+        if let Some(mut lockfile) = existing_lockfile {
             // Build and prune in-memory dependency graph
             let mut in_memory_graph = DependencyGraph::from_lockfile_v3(&lockfile);
             if target_root {

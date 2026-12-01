@@ -324,6 +324,18 @@ pub(crate) fn scan_disk_packages_with_raw(
     project_dir: &Path,
     include_raw_json: bool,
 ) -> HashMap<String, DiskPackage> {
+    scan_disk_inventory(project_dir, true, include_raw_json)
+}
+
+pub(crate) fn scan_raw_disk_packages(project_dir: &Path) -> HashMap<String, DiskPackage> {
+    scan_disk_inventory(project_dir, false, true)
+}
+
+fn scan_disk_inventory(
+    project_dir: &Path,
+    include_manifest: bool,
+    include_raw_json: bool,
+) -> HashMap<String, DiskPackage> {
     let root_nm = project_dir.join("node_modules");
     if !root_nm.is_dir() {
         return HashMap::new();
@@ -441,7 +453,7 @@ pub(crate) fn scan_disk_packages_with_raw(
 
     let parse_entry = |item: &RawDiskEntry| {
         let (manifest, raw_json, raw_text, version) =
-            load_package_manifest(&item.dir_path, include_raw_json);
+            load_package_manifest(&item.dir_path, include_manifest, include_raw_json);
         let name = manifest
             .as_ref()
             .and_then(|m| m.name.clone())
@@ -513,11 +525,14 @@ fn project_relative_realpath(project_dir: &Path, link: &Path) -> Option<String> 
 
 fn load_package_manifest(
     dir: &Path,
+    include_manifest: bool,
     include_raw_json: bool,
 ) -> (Option<Manifest>, Option<Value>, Option<String>, Option<String>) {
     let manifest_path = dir.join("package.json");
     if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-        let manifest = Manifest::from_str_readonly(&content).ok();
+        let manifest = include_manifest
+            .then(|| Manifest::from_str_readonly(&content).ok())
+            .flatten();
         let (raw_json, raw_text) = if include_raw_json {
             (serde_json::from_str::<Value>(&content).ok(), Some(content))
         } else {
