@@ -2355,6 +2355,17 @@ fn atomic_write_file_cleans_up_temp_files_on_success_and_error() {
     let dir_err = crate::atomic_write_file(&sub_dir, b"nope");
     assert!(dir_err.is_err(), "directory destination must fail");
 
+    #[cfg(windows)]
+    {
+        let abs_dir = std::path::absolute(dir.path()).unwrap();
+        let verbatim_dirty = std::path::PathBuf::from(format!(
+            r"\\?\{}\subdir\..\./data.json",
+            abs_dir.display().to_string().trim_start_matches(r"\\?\")
+        ));
+        crate::atomic_write_file(&verbatim_dirty, b"{\"v\":4}\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":4}\n");
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

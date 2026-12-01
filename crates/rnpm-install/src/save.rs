@@ -370,9 +370,17 @@ fn check_parent_dir_writable(parent: &Path) -> Result<()> {
 
 fn normalize_manifest_key(path: &Path) -> std::path::PathBuf {
     use path_clean::PathClean;
-    std::path::absolute(path)
+    let cleaned = std::path::absolute(path)
         .unwrap_or_else(|_| path.to_path_buf())
-        .clean()
+        .clean();
+    #[cfg(windows)]
+    {
+        std::path::PathBuf::from(cleaned.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        cleaned
+    }
 }
 
 fn rollback_manifest_writes(written: &[PreparedManifestWrite]) {

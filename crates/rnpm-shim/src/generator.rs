@@ -277,11 +277,24 @@ enum ShimBackup {
         bytes: Vec<u8>,
         permissions: std::fs::Permissions,
     },
+    Symlink {
+        target: PathBuf,
+        #[cfg(windows)]
+        was_dir: bool,
+    },
     NonFile,
 }
 
 fn snapshot_shim_target(path: &Path) -> ShimBackup {
     match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(path) {
+            Ok(target) => ShimBackup::Symlink {
+                target,
+                #[cfg(windows)]
+                was_dir: meta.is_dir(),
+            },
+            Err(_) => ShimBackup::NonFile,
+        },
         Ok(meta) if meta.file_type().is_file() => match std::fs::read(path) {
             Ok(bytes) => ShimBackup::File {
                 bytes,
@@ -303,6 +316,25 @@ fn restore_shim_target(path: &Path, backup: &ShimBackup) {
             prepare_shim_destination(path);
             let _ = rnpm_core::atomic_write_file(path, bytes);
             let _ = std::fs::set_permissions(path, permissions.clone());
+        }
+        ShimBackup::Symlink {
+            target,
+            #[cfg(windows)]
+            was_dir,
+        } => {
+            let _ = std::fs::remove_file(path);
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(target, path);
+            }
+            #[cfg(windows)]
+            {
+                if *was_dir {
+                    let _ = std::os::windows::fs::symlink_dir(target, path);
+                } else {
+                    let _ = std::os::windows::fs::symlink_file(target, path);
+                }
+            }
         }
         ShimBackup::NonFile => {}
     }

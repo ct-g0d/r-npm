@@ -90,7 +90,13 @@ pub fn atomic_write_file_with_options(
     content: &[u8],
     options: AtomicWriteOptions,
 ) -> io::Result<()> {
-    let dest = path.as_ref();
+    #[cfg(windows)]
+    let dest_owned = win32::to_verbatim_path(path.as_ref())?;
+    #[cfg(windows)]
+    let dest: &Path = &dest_owned;
+    #[cfg(not(windows))]
+    let dest: &Path = path.as_ref();
+
     let existing_meta = match fs::symlink_metadata(dest) {
         Ok(meta) => {
             if meta.is_dir() {
@@ -240,9 +246,35 @@ mod win32 {
         parts.join("\\")
     }
 
-    fn to_verbatim_path(path: &Path) -> io::Result<PathBuf> {
+    pub(super) fn to_verbatim_path(path: &Path) -> io::Result<PathBuf> {
         let raw = path.to_string_lossy();
         if raw.starts_with(r"\\?\") || raw.starts_with(r"\??\") {
+            let normalized = raw.replace('/', "\\");
+            if let Some(unc_tail) = normalized
+                .strip_prefix(r"\\?\UNC\")
+                .or_else(|| normalized.strip_prefix(r"\??\UNC\"))
+            {
+                let cleaned = clean_windows_tail(unc_tail, 2);
+                return Ok(PathBuf::from(format!(r"\\?\UNC\{cleaned}")));
+            }
+            let prefix = &normalized[..4];
+            let tail = &normalized[4..];
+            if tail.len() >= 2
+                && tail.as_bytes()[0].is_ascii_alphabetic()
+                && tail.as_bytes()[1] == b':'
+            {
+                let drive = (tail.as_bytes()[0] as char).to_ascii_uppercase();
+                let cleaned = clean_windows_tail(&tail[2..], 0);
+                return if cleaned.is_empty() {
+                    Ok(PathBuf::from(format!(r"{prefix}{drive}:\")))
+                } else {
+                    Ok(PathBuf::from(format!(r"{prefix}{drive}:\{cleaned}")))
+                };
+            }
+            let cleaned = clean_windows_tail(tail, 1);
+            return Ok(PathBuf::from(format!("{prefix}{cleaned}")));
+        }
+        if raw.starts_with(r"\\.\") {
             return Ok(PathBuf::from(raw.replace('/', "\\")));
         }
 
@@ -342,8 +374,7 @@ mod win32 {
         tmp_path: &Path,
         dest: &Path,
     ) -> io::Result<()> {
-        let dest_verbatim = to_verbatim_path(dest)?;
-        let dest_wide = encode_wide_nul(&dest_verbatim);
+        let dest_wide = encode_wide_nul(dest);
         let tmp_wide = encode_wide_nul(&to_verbatim_path(tmp_path)?);
 
         let mut use_move_file_fallback = false;
