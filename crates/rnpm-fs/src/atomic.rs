@@ -1,6 +1,5 @@
 use crate::error::FsError;
 use crate::tarball::{extract_tar_gz, ExtractionSummary, TarLimits};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -8,6 +7,13 @@ use std::thread::sleep;
 use std::time::Duration;
 
 const BACKUP_DIR: &str = ".rnpm-replacement-backups";
+
+fn replacement_parent(destination: &Path) -> &Path {
+    destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
 
 /// Extracts a tarball into a temporary staging directory on the same filesystem as `destination`,
 /// then atomically replaces `destination` with exponential backoff retries for Windows file locking.
@@ -17,7 +23,7 @@ pub fn extract_and_replace<R: Read>(
     limits: Option<TarLimits>,
 ) -> Result<ExtractionSummary, FsError> {
     let dest_v = crate::path::to_verbatim_path(destination);
-    let parent = dest_v.parent().unwrap_or_else(|| Path::new("."));
+    let parent = replacement_parent(&dest_v);
     fs::create_dir_all(parent)?;
 
     // Create staging directory in the same parent directory (guarantees same filesystem)
@@ -45,16 +51,6 @@ pub fn extract_and_replace<R: Read>(
     Ok(summary)
 }
 
-fn destination_replace_lock(destination: &Path) -> &'static std::sync::Mutex<()> {
-    use std::hash::{Hash, Hasher};
-    use std::sync::{Mutex, OnceLock};
-    static STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
-    let stripes = STRIPES.get_or_init(|| (0..64).map(|_| Mutex::new(())).collect());
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path_clean::clean(destination).hash(&mut hasher);
-    &stripes[(hasher.finish() as usize) % stripes.len()]
-}
-
 /// Replaces `destination` with `staging` using atomic directory rename with exponential backoff.
 /// Handles Windows EBUSY / EPERM / AccessDenied retries and serializes concurrent replacements
 /// at the same destination path so rollback cannot clobber a concurrent replacement.
@@ -63,12 +59,9 @@ pub fn replace_dir_with_retries(
     destination: &Path,
     max_retries: usize,
 ) -> Result<(), FsError> {
-    let _guard = destination_replace_lock(destination)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let staging_v = crate::path::to_verbatim_path(staging);
     let destination_v = crate::path::to_verbatim_path(destination);
-    let parent = destination_v.parent().unwrap_or_else(|| Path::new("."));
+    let parent = replacement_parent(&destination_v);
     let name = destination_v.file_name().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -76,7 +69,7 @@ pub fn replace_dir_with_retries(
         )
     })?;
     let backup = parent.join(BACKUP_DIR).join(name);
-    let _lock = open_replacement_lock(parent, name)?;
+    let _lock = lock_replacement_parent(parent)?;
 
     let mut attempt = 0;
     let mut delay = Duration::from_millis(10);
@@ -113,32 +106,116 @@ fn is_missing(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-fn open_replacement_lock(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<fs::File> {
-    let destination = fs::canonicalize(parent)?.join(name);
-    #[cfg(windows)]
-    let digest = Sha256::digest(destination.as_os_str().to_string_lossy().to_lowercase().as_bytes());
-    #[cfg(not(windows))]
-    let digest = Sha256::digest(destination.as_os_str().as_encoded_bytes());
-    let lock_dir = std::env::home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".rnpm")
-        .join("replacement-locks");
-    fs::create_dir_all(&lock_dir)?;
-    // A fixed number of advisory lock files also bounds state for short-lived projects.
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .read(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_dir.join(format!("{:02x}.lock", digest[0])))?;
-    lock.lock()?;
-    Ok(lock)
+use replacement_lock::lock_replacement_parent;
+
+#[cfg(unix)]
+mod replacement_lock {
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    pub(super) struct ReplacementLock {
+        file: File,
+        path: PathBuf,
+    }
+
+    fn is_current_lock(file: &File, path: &Path) -> io::Result<bool> {
+        let held = file.metadata()?;
+        match fs::symlink_metadata(path) {
+            Ok(current) if current.is_file() => {
+                Ok(held.dev() == current.dev() && held.ino() == current.ino())
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Replacement lock is not a regular file",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    impl Drop for ReplacementLock {
+        fn drop(&mut self) {
+            // Unlink before closing. Any waiter on this inode will reopen the current file.
+            if is_current_lock(&self.file, &self.path).unwrap_or(false) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    pub(super) fn lock_replacement_parent(parent: &Path) -> io::Result<ReplacementLock> {
+        let path = parent.join(".rnpm-replacement.lock");
+        loop {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            file.lock()?;
+            if is_current_lock(&file, &path)? {
+                return Ok(ReplacementLock { file, path });
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod replacement_lock {
+    use sha2::{Digest, Sha256};
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::path::Path;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            attributes: *const std::ffi::c_void,
+            owner: i32,
+            name: *const u16,
+        ) -> RawHandle;
+        fn WaitForSingleObject(handle: RawHandle, timeout_ms: u32) -> u32;
+        fn ReleaseMutex(handle: RawHandle) -> i32;
+    }
+
+    // Windows mutex ownership belongs to the thread that performed the wait.
+    pub(super) struct ReplacementMutex(OwnedHandle, std::marker::PhantomData<*mut ()>);
+
+    impl Drop for ReplacementMutex {
+        fn drop(&mut self) {
+            // This guard is constructed only after the calling thread acquires the mutex.
+            unsafe { ReleaseMutex(self.0.as_raw_handle()) };
+        }
+    }
+
+    pub(super) fn lock_replacement_parent(parent: &Path) -> io::Result<ReplacementMutex> {
+        let parent = parent.canonicalize()?;
+        let key = Sha256::digest(parent.as_os_str().to_string_lossy().to_lowercase().as_bytes());
+        let name: Vec<u16> = format!("Global\\rnpm-replacement-{:x}", key)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // The name is NUL-terminated and CreateMutexW does not retain its address.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // CreateMutexW returned an owned handle. The wait also grants ownership after abandonment.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_ABANDONED: u32 = 0x80;
+        match unsafe { WaitForSingleObject(handle.as_raw_handle(), u32::MAX) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(ReplacementMutex(handle, std::marker::PhantomData)),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 /// Restore a previous directory if a process stopped before publishing its replacement.
 pub fn recover_dir_replacement(destination: &Path) -> Result<(), FsError> {
     let destination = crate::path::to_verbatim_path(destination);
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let parent = replacement_parent(&destination);
     let Some(name) = destination.file_name() else {
         return Ok(());
     };
@@ -146,7 +223,7 @@ pub fn recover_dir_replacement(destination: &Path) -> Result<(), FsError> {
     if is_missing(&backup)? {
         return Ok(());
     }
-    let _lock = open_replacement_lock(parent, name)?;
+    let _lock = lock_replacement_parent(parent)?;
     recover_replacement(&destination, &backup)?;
     Ok(())
 }
