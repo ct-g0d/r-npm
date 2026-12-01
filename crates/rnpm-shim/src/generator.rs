@@ -396,19 +396,33 @@ fn create_shim_trio_with_precreated_dir(
     bin_name: &str,
     bin_dir_precreated: bool,
 ) -> Result<ShimTrio, ShimError> {
-    // 1. Compute relative path with forward slashes (e.g. "../my-pkg/bin/cli.js")
-    let target_rel_path = compute_relative_path(bin_dir, target_script)?;
-
-    // 2. Single-open normalize CRLF shebang + read shebang info
     let (is_file, shebang) = normalize_and_read_shebang_info(target_script)?;
     if is_file {
         let _ = set_executable_mode(target_script);
     }
+    write_precomputed_shim_trio(
+        target_script,
+        bin_dir,
+        bin_name,
+        bin_dir_precreated,
+        shebang.as_ref(),
+    )
+}
 
-    // 3. Generate content
-    let content = generate_shim_content(&target_rel_path, shebang.as_ref());
+fn write_precomputed_shim_trio(
+    target_script: &Path,
+    bin_dir: &Path,
+    bin_name: &str,
+    bin_dir_precreated: bool,
+    shebang: Option<&ShebangInfo>,
+) -> Result<ShimTrio, ShimError> {
+    // 1. Compute relative path with forward slashes (e.g. "../my-pkg/bin/cli.js")
+    let target_rel_path = compute_relative_path(bin_dir, target_script)?;
 
-    // 4. Ensure bin_dir exists
+    // 2. Generate content
+    let content = generate_shim_content(&target_rel_path, shebang);
+
+    // 3. Ensure bin_dir exists
     if !bin_dir_precreated {
         std::fs::create_dir_all(bin_dir).map_err(|e| ShimError::Io {
             path: bin_dir.to_path_buf(),
@@ -416,7 +430,7 @@ fn create_shim_trio_with_precreated_dir(
         })?;
     }
 
-    // 5. Write shims to disk atomically; roll back earlier files in the trio if any step fails.
+    // 4. Write shims to disk atomically; roll back earlier files in the trio if any step fails.
     let sh_path = bin_dir.join(bin_name);
     let cmd_path = bin_dir.join(format!("{bin_name}.cmd"));
     let ps1_path = bin_dir.join(format!("{bin_name}.ps1"));
@@ -440,15 +454,42 @@ fn create_shim_trio_with_precreated_dir(
 
 pub(crate) const PARALLEL_SHIM_THRESHOLD: usize = 4;
 
+#[inline]
+pub(crate) fn normalize_bin_collision_key(bin_name: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(any(windows, target_os = "macos")) {
+        if bin_name.is_ascii() {
+            if bin_name.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(bin_name.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(bin_name)
+            }
+        } else {
+            std::borrow::Cow::Owned(bin_name.to_lowercase())
+        }
+    } else {
+        std::borrow::Cow::Borrowed(bin_name)
+    }
+}
+
+/// Deduplicates bin entries while preserving sequential last-wins precedence
+/// (case-insensitive on Windows/macOS so parallel workers never race on the same path).
 pub(crate) fn deduplicate_bin_entries(entries: Vec<(String, String)>) -> Vec<(String, String)> {
     if entries.len() <= 1 {
         return entries;
     }
-    let mut seen = std::collections::HashSet::with_capacity(entries.len());
-    let mut unique = Vec::with_capacity(entries.len());
-    for (bin_name, script_rel) in entries {
-        if seen.insert(bin_name.clone()) {
-            unique.push((bin_name, script_rel));
+    let mut last_idx: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(entries.len());
+    for (idx, (bin_name, _)) in entries.iter().enumerate() {
+        last_idx.insert(normalize_bin_collision_key(bin_name).into_owned(), idx);
+    }
+    if last_idx.len() == entries.len() {
+        return entries;
+    }
+    let mut unique = Vec::with_capacity(last_idx.len());
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let key = normalize_bin_collision_key(&entry.0);
+        if last_idx.get(key.as_ref()).copied() == Some(idx) {
+            unique.push(entry);
         }
     }
     unique
@@ -458,7 +499,7 @@ pub(crate) fn run_parallel_shim_ops<T, R, E, F, P>(
     items: &[T],
     op: F,
     on_panic: P,
-) -> std::result::Result<Vec<R>, E>
+) -> std::result::Result<Vec<Option<R>>, E>
 where
     T: Sync,
     R: Send,
@@ -469,7 +510,7 @@ where
     if items.len() < PARALLEL_SHIM_THRESHOLD {
         let mut results = Vec::with_capacity(items.len());
         for item in items {
-            results.push(op(item)?);
+            results.push(Some(op(item)?));
         }
         return Ok(results);
     }
@@ -479,17 +520,28 @@ where
         .clamp(2, 8)
         .min(items.len().div_ceil(4));
     let chunk_size = items.len().div_ceil(num_threads);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
 
     let op = &op;
+    let cancelled_ref = &cancelled;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(num_threads);
         for chunk in items.chunks(chunk_size) {
             handles.push(scope.spawn(move || {
                 let mut out = Vec::with_capacity(chunk.len());
                 for item in chunk {
-                    out.push(op(item)?);
+                    if cancelled_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    match op(item) {
+                        Ok(val) => out.push(Some(val)),
+                        Err(err) => {
+                            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                            return Err(err);
+                        }
+                    }
                 }
-                Ok::<Vec<R>, E>(out)
+                Ok::<Vec<Option<R>>, E>(out)
             }));
         }
         let mut results = Vec::with_capacity(items.len());
@@ -515,17 +567,52 @@ fn create_shims_batch(
         source: e,
     })?;
 
-    run_parallel_shim_ops(
+    if entries.len() < PARALLEL_SHIM_THRESHOLD {
+        let mut shims = Vec::with_capacity(entries.len());
+        for (bin_name, script_rel) in &entries {
+            let target_script = pkg_dir.join(script_rel);
+            shims.push(create_shim_trio_with_precreated_dir(
+                &target_script,
+                bin_dir,
+                bin_name,
+                true,
+            )?);
+        }
+        return Ok(shims);
+    }
+
+    // Pre-normalize CRLF shebangs, chmod, and parse shebang info once per unique script
+    // before spawning workers so shared target scripts are never mutated concurrently.
+    let mut script_info: std::collections::HashMap<&str, Option<ShebangInfo>> =
+        std::collections::HashMap::with_capacity(entries.len());
+    for (_, script_rel) in &entries {
+        if !script_info.contains_key(script_rel.as_str()) {
+            let target_script = pkg_dir.join(script_rel);
+            let (is_file, shebang) = normalize_and_read_shebang_info(&target_script)?;
+            if is_file {
+                let _ = set_executable_mode(&target_script);
+            }
+            script_info.insert(script_rel.as_str(), shebang);
+        }
+    }
+
+    let script_info_ref = &script_info;
+    let results = run_parallel_shim_ops(
         &entries,
         |(bin_name, script_rel)| {
             let target_script = pkg_dir.join(script_rel);
-            create_shim_trio_with_precreated_dir(&target_script, bin_dir, bin_name, true)
+            let shebang = script_info_ref
+                .get(script_rel.as_str())
+                .and_then(|opt| opt.as_ref());
+            write_precomputed_shim_trio(&target_script, bin_dir, bin_name, true, shebang)
         },
         || ShimError::Io {
             path: bin_dir.to_path_buf(),
             source: std::io::Error::other("Shim generator worker thread panicked"),
         },
-    )
+    )?;
+
+    Ok(results.into_iter().flatten().collect())
 }
 
 /// Generates executable shims for all binaries declared in a package `Manifest`.

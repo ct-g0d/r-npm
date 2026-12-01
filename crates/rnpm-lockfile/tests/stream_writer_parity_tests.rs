@@ -1038,5 +1038,25 @@ fn test_save_hidden_streaming_byte_for_byte_parity_and_mtime() {
             "{\r\n    \"name\": \"compact\",\r\n    \"version\": \"1.0.0\",\r\n    \"lockfileVersion\": 3,\r\n    \"requires\": true,\r\n    \"packages\": {}\r\n}\r\n"
         );
     }
+
+    // Leading whitespace > 512 bytes (within 4096-byte sniff window) must still detect tab + CRLF
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        let leading_ws = " ".repeat(600);
+        std::fs::write(
+            dir.join("package.json"),
+            format!("{leading_ws}{{\r\n\t\"name\": \"padded\"\r\n}}\r\n"),
+        )
+        .unwrap();
+        let only_root = LockfileV3::new("padded", Some("1.0.0".to_string()));
+        only_root.save_hidden_with_root_metadata(dir, true).unwrap();
+        let hidden = std::fs::read_to_string(dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH)).unwrap();
+        assert_eq!(
+            hidden,
+            "{\r\n\t\"name\": \"padded\",\r\n\t\"version\": \"1.0.0\",\r\n\t\"lockfileVersion\": 3,\r\n\t\"requires\": true,\r\n\t\"packages\": {}\r\n}\r\n"
+        );
+    }
 }
 

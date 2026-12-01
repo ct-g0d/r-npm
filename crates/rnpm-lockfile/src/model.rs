@@ -1803,7 +1803,7 @@ fn sniff_file_format(
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 4096];
     let mut n = 0usize;
     while n < buf.len() {
         match std::io::Read::read(&mut file, &mut buf[n..]) {

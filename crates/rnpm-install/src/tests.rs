@@ -7726,6 +7726,7 @@ async fn test_ci_unstaged_packed_dir_cleaned_up_when_later_package_fails() {
 
 
 #[tokio::test]
+#[ignore = "perf benchmark: run explicitly with --ignored --nocapture"]
 async fn bench_stage11_step5_drift_and_link_tree_bins() {
     use std::time::{Duration, Instant};
 
@@ -8101,5 +8102,93 @@ fn test_stage11_parallel_link_tree_bins_conflict_precedence_and_trio_parity() {
         assert!(sh.contains("pkg-00/bin/cli.js"), "sh mismatch: {sh}");
         assert!(cmd.contains("pkg-00\\bin\\cli.js"), "cmd mismatch: {cmd}");
         assert!(ps1.contains("pkg-00/bin/cli.js"), "ps1 mismatch: {ps1}");
+    }
+}
+
+#[test]
+fn test_stage11_link_tree_bins_shared_crlf_script_and_case_collision_precedence() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let nm = root.join("node_modules");
+    let bin_dir = nm.join(".bin");
+
+    // Top-level package with 6 bins sharing ONE CRLF script + "SharedTool"
+    let top_loc = "node_modules/top-multi".to_string();
+    let top_dir = nm.join("top-multi");
+    fs::create_dir_all(top_dir.join("bin")).unwrap();
+    fs::write(
+        top_dir.join("bin/shared.js"),
+        b"#!/usr/bin/env node\r\nconsole.log('top');\r\n",
+    )
+    .unwrap();
+    let mut top_bins = Vec::new();
+    for i in 0..6 {
+        top_bins.push((format!("top-cli-{i}"), "bin/shared.js".to_string()));
+    }
+    top_bins.push(("SharedTool".to_string(), "bin/shared.js".to_string()));
+
+    // Nested package trying to claim lowercase "sharedtool"
+    let nested_loc = "node_modules/top-multi/node_modules/nested-case".to_string();
+    let nested_dir = top_dir.join("node_modules/nested-case");
+    fs::create_dir_all(nested_dir.join("bin")).unwrap();
+    fs::write(
+        nested_dir.join("bin/nested.js"),
+        b"#!/usr/bin/env node\r\nconsole.log('nested');\r\n",
+    )
+    .unwrap();
+
+    let known_bins = std::collections::HashMap::from([
+        (top_loc.clone(), top_bins),
+        (
+            nested_loc.clone(),
+            vec![("sharedtool".to_string(), "bin/nested.js".to_string())],
+        ),
+    ]);
+
+    // Pre-seed lowercase stale file to ensure cleanup_stale_shims doesn't delete "SharedTool" on Windows/macOS
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::write(bin_dir.join("sharedtool"), b"stale").unwrap();
+
+    crate::link_tree_bins(
+        vec![nested_loc, top_loc],
+        Some(&known_bins),
+        root,
+        &bin_dir,
+        &nm,
+        false,
+        None,
+        false,
+    )
+    .unwrap();
+
+    assert!(
+        fs::read(top_dir.join("bin/shared.js"))
+            .unwrap()
+            .starts_with(b"#!/usr/bin/env node\n"),
+        "shared CRLF shebang must be normalized cleanly without worker race"
+    );
+
+    #[cfg(not(unix))]
+    {
+        let cmd = fs::read_to_string(bin_dir.join("SharedTool.cmd")).unwrap();
+        assert!(
+            cmd.contains("top-multi\\bin\\shared.js"),
+            "shallower SharedTool must win on case-insensitive Windows/macOS without racing nested sharedtool: {cmd}"
+        );
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        assert!(
+            bin_dir.join("SharedTool").exists()
+                || fs::symlink_metadata(bin_dir.join("SharedTool")).is_ok(),
+            "SharedTool must survive cleanup_stale_shims even when prior lowercase file existed"
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let top_target = fs::read_link(bin_dir.join("SharedTool")).unwrap();
+        let nested_target = fs::read_link(bin_dir.join("sharedtool")).unwrap();
+        assert!(top_target.to_string_lossy().contains("top-multi"));
+        assert!(nested_target.to_string_lossy().contains("nested-case"));
     }
 }

@@ -2113,6 +2113,7 @@ fn test_create_package_shims_and_from_bin_parallel_dedup() {
 }
 
 #[test]
+#[ignore = "perf benchmark: run explicitly with --ignored --nocapture"]
 fn bench_rnpm_shim_50_bins_seq_vs_parallel() {
     let bin_count = if cfg!(debug_assertions) { 8 } else { 50 };
     let rounds = if cfg!(debug_assertions) { 2 } else { 7 };
@@ -2160,5 +2161,89 @@ fn bench_rnpm_shim_50_bins_seq_vs_parallel() {
         "create_package_shims (bins={bin_count}, median): seq={:.3} ms, par={:.3} ms",
         seq_samples[seq_samples.len() / 2].as_secs_f64() * 1000.0,
         par_samples[par_samples.len() / 2].as_secs_f64() * 1000.0,
+    );
+}
+
+#[test]
+fn test_parallel_bins_shared_crlf_script_and_case_collision_safety() {
+    let dir = tempdir().unwrap();
+    let pkg_dir = dir.path().join("node_modules").join("shared-crlf");
+    let bin_dir = dir.path().join("node_modules").join(".bin");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+
+    let shared_script = pkg_dir.join("bin/shared.js");
+    let winner_script = pkg_dir.join("bin/winner.js");
+    fs::write(
+        &shared_script,
+        b"#!/usr/bin/env node\r\nconsole.log('shared');\r\n",
+    )
+    .unwrap();
+    fs::write(
+        &winner_script,
+        b"#!/usr/bin/env node\r\nconsole.log('winner');\r\n",
+    )
+    .unwrap();
+
+    // Multiple distinct bin names sharing the SAME CRLF script + duplicate/case-colliding names.
+    // Manifest::bin_entries() sorts lexicographically, so "foo" comes after "Foo" (last-wins).
+    let mut bin_map = std::collections::BTreeMap::new();
+    for i in 0..8 {
+        bin_map.insert(format!("cmd-{i:02}"), "bin/shared.js".to_string());
+    }
+    bin_map.insert("Foo".to_string(), "bin/shared.js".to_string());
+    bin_map.insert("foo".to_string(), "bin/winner.js".to_string());
+    bin_map.insert("@scope/bar".to_string(), "bin/shared.js".to_string());
+    bin_map.insert("bar".to_string(), "bin/winner.js".to_string());
+
+    let manifest = Manifest {
+        name: Some("shared-crlf".to_string()),
+        version: Some("1.0.0".to_string()),
+        bin: Some(rnpm_core::manifest::PackageBin::Map(bin_map)),
+        ..Default::default()
+    };
+
+    let trios = generator::create_package_shims(&pkg_dir, &bin_dir, &manifest).unwrap();
+    let expected_count = if cfg!(any(windows, target_os = "macos")) {
+        10 // 8 cmd-* + foo + bar
+    } else {
+        11 // 8 cmd-* + Foo + foo + bar
+    };
+    assert_eq!(trios.len(), expected_count);
+    assert!(
+        fs::read(&shared_script)
+            .unwrap()
+            .starts_with(b"#!/usr/bin/env node\n"),
+        "shared CRLF shebang must be normalized safely"
+    );
+    let bar_cmd = fs::read_to_string(bin_dir.join("bar.cmd")).unwrap();
+    assert!(
+        bar_cmd.contains("winner.js"),
+        "last-wins deduplication must preserve later sanitized bin entry: {bar_cmd}"
+    );
+
+    // Also test create_package_shims_with_force with shared CRLF target script
+    let shared_script_2 = pkg_dir.join("bin/shared2.js");
+    fs::write(
+        &shared_script_2,
+        b"#!/usr/bin/env node\r\nconsole.log('shared2');\r\n",
+    )
+    .unwrap();
+    let mut bin_map_2 = std::collections::BTreeMap::new();
+    for i in 0..8 {
+        bin_map_2.insert(format!("force-{i:02}"), "bin/shared2.js".to_string());
+    }
+    let manifest_2 = Manifest {
+        name: Some("shared-crlf".to_string()),
+        version: Some("1.0.0".to_string()),
+        bin: Some(rnpm_core::manifest::PackageBin::Map(bin_map_2)),
+        ..Default::default()
+    };
+    let bin_dir_2 = dir.path().join("node_modules").join(".bin-force");
+    create_package_shims_with_force(&pkg_dir, &bin_dir_2, &manifest_2, true).unwrap();
+    assert!(
+        fs::read(&shared_script_2)
+            .unwrap()
+            .starts_with(b"#!/usr/bin/env node\n"),
+        "shared CRLF shebang must normalize safely in create_package_shims_with_force"
     );
 }
