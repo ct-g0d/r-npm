@@ -5571,3 +5571,91 @@ async fn test_topological_dep_and_root_hooks_share_env_and_scrub_credentials() {
     assert_eq!(root_json["pkg"], "root-env-pkg");
     assert!(root_json["leaked"].as_array().unwrap().is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn test_windows_resume_process_threads_by_handle_and_pid() {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+
+    let guard = process_guard::ProcessTreeGuard::new().unwrap();
+
+    // 1. Resume via child process handle (NtGetNextThread fast path)
+    let mut cmd1 = std::process::Command::new("node");
+    cmd1.arg("-e")
+        .arg("process.stdout.write('handle-resumed')")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let child1 = spawn_contained_command_with_guard(&mut cmd1, &guard, "handle-resume-test")
+        .expect("spawn_contained_command_with_guard should resume via handle");
+    let out1 = child1.wait_with_output().unwrap();
+    assert!(out1.status.success());
+    assert_eq!(String::from_utf8_lossy(&out1.stdout), "handle-resumed");
+
+    // 2. Resume via PID directly (OpenProcess + NtGetNextThread)
+    let mut cmd2 = std::process::Command::new("node");
+    cmd2.arg("-e")
+        .arg("process.stdout.write('pid-resumed')")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(process_guard::CREATE_SUSPENDED | process_guard::CREATE_NO_WINDOW);
+    let child2 = cmd2.spawn().unwrap();
+    assert!(guard.assign_process(child2.as_raw_handle()));
+    process_guard::resume_process_threads(child2.id())
+        .expect("resume_process_threads(pid) should resume suspended thread");
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(out2.status.success());
+    assert_eq!(String::from_utf8_lossy(&out2.stdout), "pid-resumed");
+}
+
+#[cfg(windows)]
+#[test]
+fn test_resolve_executable_in_env_node_respects_pathext_and_skips_non_exec() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let fake_bin = root.join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+
+    // A non-executable file matching .VBS must NOT shadow real node.exe
+    std::fs::write(fake_bin.join("node.VBS"), "WScript.Echo 'bad'").unwrap();
+    let real_node = node_executable().expect("node must exist on PATH");
+    let real_dir = real_node.parent().unwrap();
+
+    let mut env = HashMap::new();
+    env.insert(
+        "PATHEXT".to_string(),
+        ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.MSC".to_string(),
+    );
+    env.insert(
+        "PATH".to_string(),
+        format!("{};{}", fake_bin.display(), real_dir.display()),
+    );
+
+    let resolved_node = resolve_executable_in_env("node", root, &env).expect("must resolve node");
+    assert!(
+        resolved_node
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("node.exe")),
+        "expected node.exe, got {}",
+        resolved_node.display()
+    );
+
+    let resolved_node_exe =
+        resolve_executable_in_env("node.exe", root, &env).expect("must resolve node.exe");
+    assert!(resolved_node_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("node.exe")));
+
+    // A valid .CMD shim in an earlier PATH directory MUST still win over later node.exe
+    std::fs::write(fake_bin.join("node.cmd"), "@echo off\r\n").unwrap();
+    let resolved_cmd = resolve_executable_in_env("node", root, &env).unwrap();
+    assert!(
+        resolved_cmd
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&fake_bin.join("node.cmd").to_string_lossy()),
+        "expected node.cmd, got {}",
+        resolved_cmd.display()
+    );
+}

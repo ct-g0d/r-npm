@@ -238,19 +238,31 @@ fn find_standalone_node_gyp_on_path() -> Option<PathBuf> {
             continue;
         }
         if cfg!(windows) {
+            let mut dir_missing = false;
             for ext in ["cmd", "exe", "bat"] {
                 let candidate = p.join(format!("node-gyp.{ext}"));
-                if candidate.is_file() {
-                    debug!(
-                        "Resolved standalone node-gyp on PATH: {}",
-                        candidate.display()
-                    );
-                    found = Some(candidate);
-                    break;
+                match std::fs::metadata(&candidate) {
+                    Ok(m) if m.is_file() => {
+                        debug!(
+                            "Resolved standalone node-gyp on PATH: {}",
+                            candidate.display()
+                        );
+                        found = Some(candidate);
+                        break;
+                    }
+                    // ERROR_PATH_NOT_FOUND (3): parent directory doesn't exist, skip remaining probes.
+                    Err(e) if e.raw_os_error() == Some(3) => {
+                        dir_missing = true;
+                        break;
+                    }
+                    _ => {}
                 }
             }
             if found.is_some() {
                 break;
+            }
+            if dir_missing {
+                continue;
             }
         }
         let candidate = p.join("node-gyp");
