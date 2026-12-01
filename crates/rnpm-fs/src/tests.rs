@@ -3245,29 +3245,30 @@ fn test_volume_filesystem_detection_and_refs_check() {
 
     #[cfg(windows)]
     {
-        // On the benchmark dev machine, C: and D: are NTFS
+        // C: and D: may be NTFS or ReFS (e.g., Windows Dev Drive on CI runners).
+        // Verify filesystem detection succeeds and `is_refs_volume` agrees with it.
         if let Some(c_fs) = get_volume_filesystem_name(Path::new("C:\\")) {
-            assert_eq!(c_fs.to_ascii_uppercase(), "NTFS");
-            assert!(!is_refs_volume(Path::new("C:\\")));
+            let upper = c_fs.to_ascii_uppercase();
+            assert!(!upper.is_empty());
+            assert_eq!(is_refs_volume(Path::new("C:\\")), upper == "REFS");
+            if let Some(c_bare) = get_volume_filesystem_name(Path::new("C:")) {
+                assert_eq!(c_bare.to_ascii_uppercase(), upper);
+            }
         }
         if let Some(d_fs) = get_volume_filesystem_name(Path::new("D:\\")) {
-            assert_eq!(d_fs.to_ascii_uppercase(), "NTFS");
-            assert!(!is_refs_volume(Path::new("D:\\")));
-        }
-
-        // Test bare drive letters and forward slash variants
-        if let Some(c_fs) = get_volume_filesystem_name(Path::new("C:")) {
-            assert_eq!(c_fs.to_ascii_uppercase(), "NTFS");
-        }
-        if let Some(d_fs) = get_volume_filesystem_name(Path::new("D:/")) {
-            assert_eq!(d_fs.to_ascii_uppercase(), "NTFS");
+            let upper = d_fs.to_ascii_uppercase();
+            assert!(!upper.is_empty());
+            assert_eq!(is_refs_volume(Path::new("D:\\")), upper == "REFS");
+            if let Some(d_slash) = get_volume_filesystem_name(Path::new("D:/")) {
+                assert_eq!(d_slash.to_ascii_uppercase(), upper);
+            }
         }
 
         // Current working directory volume check
         let cur = std::env::current_dir().unwrap();
-        let cur_fs = get_volume_filesystem_name(&cur);
-        assert!(cur_fs.is_some());
-        assert!(!is_refs_volume(&cur));
+        let cur_fs = get_volume_filesystem_name(&cur).expect("current_dir volume filesystem");
+        assert!(!cur_fs.is_empty());
+        assert_eq!(is_refs_volume(&cur), cur_fs.eq_ignore_ascii_case("REFS"));
     }
 
     #[cfg(not(windows))]
