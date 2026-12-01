@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use rnpm_core::manifest::Manifest;
+use rnpm_core::manifest::{Manifest, PeerDependencyMeta};
 use rnpm_core::semver::{Range, Version};
 use rnpm_fs::junction::{is_dir_entry_reparse_or_symlink, is_junction, read_junction_target};
 use rnpm_lockfile::LockfileV3;
@@ -281,6 +281,41 @@ pub struct TreeOptions {
     pub is_global: bool,
 }
 
+fn deserialize_null_default_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: serde::Deserialize<'de>,
+{
+    Ok(Option::<BTreeMap<String, V>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Lightweight manifest subset needed by `ls` / `inspect_tree` without building `Manifest.extra` DOM.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SlimManifest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default_map")]
+    pub dependencies: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default_map")]
+    pub optional_dependencies: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default_map")]
+    pub peer_dependencies: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_null_default_map")]
+    pub peer_dependencies_meta: BTreeMap<String, PeerDependencyMeta>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LongManifestMeta {
+    pub description: Option<String>,
+    pub license: Option<String>,
+    pub homepage: Option<String>,
+    pub repository: Option<Value>,
+    pub engines: Option<BTreeMap<String, String>>,
+}
+
 /// Discovered package on disk.
 #[derive(Debug, Clone)]
 pub(crate) struct DiskPackage {
@@ -288,7 +323,8 @@ pub(crate) struct DiskPackage {
     pub dir_path: PathBuf,
     pub name: String,
     pub version: Option<String>,
-    pub manifest: Option<Manifest>,
+    pub slim_manifest: Option<SlimManifest>,
+    pub long_meta: Option<LongManifestMeta>,
     pub raw_json: Option<Value>,
     pub raw_text: Option<String>,
     pub is_link: bool,
@@ -307,7 +343,6 @@ impl DiskPackage {
     }
 }
 
-#[derive(Clone)]
 struct RawDiskEntry {
     location: String,
     dir_path: PathBuf,
@@ -341,10 +376,11 @@ fn scan_disk_inventory(
         return HashMap::new();
     }
 
-    let mut raw_entries = Vec::new();
     let mut nm_queue = VecDeque::new();
     nm_queue.push_back("node_modules".to_string());
     let mut scanned = HashSet::new();
+    let mut result: HashMap<String, DiskPackage> = HashMap::new();
+
     // A link into the project (a workspace) keeps its own node_modules at its
     // real location, where arborist loads it as an fsChild.
     let scan_link_target = |nm_queue: &mut VecDeque<String>, link: &Path| {
@@ -361,154 +397,182 @@ fn scan_disk_inventory(
         }
     };
 
-    while let Some(nm_rel) = nm_queue.pop_front() {
-        if !scanned.insert(nm_rel.clone()) {
-            continue;
-        }
-        let full_path = project_dir.join(&nm_rel);
-        let entries = match std::fs::read_dir(&full_path) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let name_str = file_name.to_string_lossy();
-            if name_str.starts_with('.') {
-                continue;
-            }
-
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            let entry_path = entry.path();
-            let is_link = if is_dir_entry_reparse_or_symlink(&entry, &file_type) {
-                file_type.is_symlink() || read_junction_target(&entry_path).is_ok()
-            } else {
-                false
-            };
-            if !file_type.is_dir() && !is_link {
-                continue;
-            }
-
-            if name_str.starts_with('@') {
-                // Scoped packages
-                if let Ok(scoped_entries) = std::fs::read_dir(&entry_path) {
-                    for scoped_entry in scoped_entries.flatten() {
-                        let sub_name = scoped_entry.file_name();
-                        let sub_name_str = sub_name.to_string_lossy();
-                        if sub_name_str.starts_with('.') {
-                            continue;
-                        }
-                        let Ok(sub_ft) = scoped_entry.file_type() else {
-                            continue;
-                        };
-                        let sub_path = scoped_entry.path();
-                        let sub_is_link = if is_dir_entry_reparse_or_symlink(&scoped_entry, &sub_ft)
-                        {
-                            sub_ft.is_symlink() || read_junction_target(&sub_path).is_ok()
-                        } else {
-                            false
-                        };
-                        if !sub_ft.is_dir() && !sub_is_link {
-                            continue;
-                        }
-
-                        let loc = format!("{nm_rel}/{name_str}/{sub_name_str}");
-                        let pkg_name = format!("{name_str}/{sub_name_str}");
-                        if sub_is_link {
-                            scan_link_target(&mut nm_queue, &sub_path);
-                        } else if sub_path.join("node_modules").is_dir() {
-                            nm_queue.push_back(format!("{loc}/node_modules"));
-                        }
-                        raw_entries.push(RawDiskEntry {
-                            location: loc,
-                            dir_path: sub_path,
-                            fallback_name: pkg_name,
-                            is_link: sub_is_link,
-                        });
-                    }
-                }
-            } else {
-                let loc = format!("{nm_rel}/{name_str}");
-                let pkg_name = name_str.to_string();
-                if is_link {
-                    scan_link_target(&mut nm_queue, &entry_path);
-                } else if entry_path.join("node_modules").is_dir() {
-                    nm_queue.push_back(format!("{loc}/node_modules"));
-                }
-                raw_entries.push(RawDiskEntry {
-                    location: loc,
-                    dir_path: entry_path,
-                    fallback_name: pkg_name,
-                    is_link,
-                });
-            }
-        }
-    }
-
-    if raw_entries.is_empty() {
-        return HashMap::new();
-    }
-
-    let parse_entry = |item: &RawDiskEntry| {
-        let (manifest, raw_json, raw_text, version) =
-            load_package_manifest(&item.dir_path, include_manifest, include_raw_json);
-        let name = manifest
+    let process_entry = |item: RawDiskEntry| -> (String, DiskPackage, Option<String>) {
+        let nested_nm = (!item.is_link && item.dir_path.join("node_modules").is_dir())
+            .then(|| format!("{}/node_modules", item.location));
+        let loaded = load_package_manifest(&item.dir_path, include_manifest, include_raw_json);
+        let name = loaded
+            .slim_manifest
             .as_ref()
             .and_then(|m| m.name.clone())
-            .unwrap_or_else(|| item.fallback_name.clone());
+            .or_else(|| {
+                loaded
+                    .raw_json
+                    .as_ref()
+                    .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_string))
+            })
+            .unwrap_or(item.fallback_name);
 
-        (
-            item.location.clone(),
-            DiskPackage {
-                location: item.location.clone(),
-                dir_path: item.dir_path.clone(),
-                name,
-                version,
-                manifest,
-                raw_json,
-                raw_text,
-                is_link: item.is_link,
-            },
-        )
+        let pkg = DiskPackage {
+            location: item.location.clone(),
+            dir_path: item.dir_path,
+            name,
+            version: loaded.version,
+            slim_manifest: loaded.slim_manifest,
+            long_meta: loaded.long_meta,
+            raw_json: loaded.raw_json,
+            raw_text: loaded.raw_text,
+            is_link: item.is_link,
+        };
+        (item.location, pkg, nested_nm)
     };
 
-    let parsed_entries: Vec<(String, DiskPackage)> = if raw_entries.len() <= 32 {
-        raw_entries.iter().map(parse_entry).collect()
-    } else {
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(4, 16))
-            .unwrap_or(8)
-            .min(raw_entries.len());
-
-        let chunk_size = raw_entries.len().div_ceil(num_threads);
-
-        let parsed_chunks: Vec<Vec<(String, DiskPackage)>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(num_threads);
-            for chunk in raw_entries.chunks(chunk_size) {
-                handles.push(scope.spawn(move || {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for item in chunk {
-                        out.push(parse_entry(item));
-                    }
-                    out
-                }));
+    while !nm_queue.is_empty() {
+        let mut level_entries = Vec::new();
+        while let Some(nm_rel) = nm_queue.pop_front() {
+            if !scanned.insert(nm_rel.clone()) {
+                continue;
             }
+            let full_path = project_dir.join(&nm_rel);
+            let entries = match std::fs::read_dir(&full_path) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
 
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let name_str = file_name.to_string_lossy();
+                if name_str.starts_with('.') {
+                    continue;
+                }
 
-        parsed_chunks.into_iter().flatten().collect()
-    };
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let entry_path = entry.path();
+                let is_link = if is_dir_entry_reparse_or_symlink(&entry, &file_type) {
+                    file_type.is_symlink() || read_junction_target(&entry_path).is_ok()
+                } else {
+                    false
+                };
+                if !file_type.is_dir() && !is_link {
+                    continue;
+                }
 
-    let mut result = HashMap::with_capacity(parsed_entries.len());
-    for (loc, pkg) in parsed_entries {
-        result.insert(loc, pkg);
+                if name_str.starts_with('@') {
+                    // Scoped packages
+                    if let Ok(scoped_entries) = std::fs::read_dir(&entry_path) {
+                        for scoped_entry in scoped_entries.flatten() {
+                            let sub_name = scoped_entry.file_name();
+                            let sub_name_str = sub_name.to_string_lossy();
+                            if sub_name_str.starts_with('.') {
+                                continue;
+                            }
+                            let Ok(sub_ft) = scoped_entry.file_type() else {
+                                continue;
+                            };
+                            let sub_path = scoped_entry.path();
+                            let sub_is_link =
+                                if is_dir_entry_reparse_or_symlink(&scoped_entry, &sub_ft) {
+                                    sub_ft.is_symlink() || read_junction_target(&sub_path).is_ok()
+                                } else {
+                                    false
+                                };
+                            if !sub_ft.is_dir() && !sub_is_link {
+                                continue;
+                            }
+
+                            let loc = format!("{nm_rel}/{name_str}/{sub_name_str}");
+                            let pkg_name = format!("{name_str}/{sub_name_str}");
+                            if sub_is_link {
+                                scan_link_target(&mut nm_queue, &sub_path);
+                            }
+                            level_entries.push(RawDiskEntry {
+                                location: loc,
+                                dir_path: sub_path,
+                                fallback_name: pkg_name,
+                                is_link: sub_is_link,
+                            });
+                        }
+                    }
+                } else {
+                    let loc = format!("{nm_rel}/{name_str}");
+                    let pkg_name = name_str.to_string();
+                    if is_link {
+                        scan_link_target(&mut nm_queue, &entry_path);
+                    }
+                    level_entries.push(RawDiskEntry {
+                        location: loc,
+                        dir_path: entry_path,
+                        fallback_name: pkg_name,
+                        is_link,
+                    });
+                }
+            }
+        }
+
+        if level_entries.is_empty() {
+            continue;
+        }
+
+        let parsed_entries: Vec<(String, DiskPackage, Option<String>)> =
+            if level_entries.len() <= 48 {
+                level_entries.into_iter().map(process_entry).collect()
+            } else {
+                let num_threads = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(4, 16))
+                    .unwrap_or(8)
+                    .min(level_entries.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let entries_ref = &level_entries;
+                let mut slots: Vec<Option<(String, DiskPackage, Option<String>)>> =
+                    (0..entries_ref.len()).map(|_| None).collect();
+
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(num_threads);
+                    for _ in 0..num_threads {
+                        let next_ref = &next_idx;
+                        handles.push(scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let idx =
+                                    next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= entries_ref.len() {
+                                    break;
+                                }
+                                let item = &entries_ref[idx];
+                                let cloned = RawDiskEntry {
+                                    location: item.location.clone(),
+                                    dir_path: item.dir_path.clone(),
+                                    fallback_name: item.fallback_name.clone(),
+                                    is_link: item.is_link,
+                                };
+                                local.push((idx, process_entry(cloned)));
+                            }
+                            local
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok(chunk) = h.join() {
+                            for (idx, val) in chunk {
+                                slots[idx] = Some(val);
+                            }
+                        }
+                    }
+                });
+
+                slots.into_iter().flatten().collect()
+            };
+
+        result.reserve(parsed_entries.len());
+        for (loc, pkg, nested_nm) in parsed_entries {
+            if let Some(nested) = nested_nm {
+                nm_queue.push_back(nested);
+            }
+            result.insert(loc, pkg);
+        }
     }
+
     result
 }
 
@@ -523,25 +587,151 @@ fn project_relative_realpath(project_dir: &Path, link: &Path) -> Option<String> 
     (!rel.is_empty()).then_some(rel)
 }
 
+fn extract_slim_and_long_from_value(raw: &Value) -> (Option<SlimManifest>, Option<LongManifestMeta>) {
+    let Some(obj) = raw.as_object() else {
+        return (None, None);
+    };
+    let extract_str_map = |key: &str| -> BTreeMap<String, String> {
+        obj.get(key)
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let peer_dependencies_meta = obj
+        .get("peerDependenciesMeta")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| {
+                    let optional = v.get("optional").and_then(Value::as_bool).unwrap_or(false);
+                    (k.clone(), PeerDependencyMeta { optional })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let slim = SlimManifest {
+        name: obj.get("name").and_then(Value::as_str).map(str::to_string),
+        version: obj
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        dependencies: extract_str_map("dependencies"),
+        optional_dependencies: extract_str_map("optionalDependencies"),
+        peer_dependencies: extract_str_map("peerDependencies"),
+        peer_dependencies_meta,
+    };
+
+    let engines = obj.get("engines").and_then(|eng| {
+        if eng.is_object() {
+            let map: BTreeMap<String, String> = eng
+                .as_object()?
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    Value::String(s) => Some((k.clone(), s.clone())),
+                    Value::Bool(b) => Some((k.clone(), b.to_string())),
+                    Value::Number(n) => Some((k.clone(), n.to_string())),
+                    _ => None,
+                })
+                .collect();
+            (!map.is_empty()).then_some(map)
+        } else {
+            serde_json::from_value::<Manifest>(serde_json::json!({ "engines": eng }))
+                .ok()
+                .and_then(|m| (!m.engines.is_empty()).then_some(m.engines))
+        }
+    });
+
+    let long_meta = LongManifestMeta {
+        description: obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        license: obj
+            .get("license")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        homepage: obj
+            .get("homepage")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        repository: obj.get("repository").cloned(),
+        engines,
+    };
+
+    (Some(slim), Some(long_meta))
+}
+
+#[derive(Default)]
+struct LoadedPackageManifest {
+    slim_manifest: Option<SlimManifest>,
+    long_meta: Option<LongManifestMeta>,
+    raw_json: Option<Value>,
+    raw_text: Option<String>,
+    version: Option<String>,
+}
+
 fn load_package_manifest(
     dir: &Path,
     include_manifest: bool,
     include_raw_json: bool,
-) -> (Option<Manifest>, Option<Value>, Option<String>, Option<String>) {
+) -> LoadedPackageManifest {
     let manifest_path = dir.join("package.json");
-    if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-        let manifest = include_manifest
-            .then(|| Manifest::from_str_readonly(&content).ok())
-            .flatten();
-        let (raw_json, raw_text) = if include_raw_json {
-            (serde_json::from_str::<Value>(&content).ok(), Some(content))
-        } else {
-            (None, None)
-        };
-        let version = manifest.as_ref().and_then(|m| m.version.clone());
-        return (manifest, raw_json, raw_text, version);
+    if include_raw_json {
+        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
+            let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
+            let raw_json = serde_json::from_str::<Value>(clean).ok();
+            let (slim_manifest, long_meta) = if include_manifest {
+                raw_json
+                    .as_ref()
+                    .map(extract_slim_and_long_from_value)
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
+            let version = slim_manifest
+                .as_ref()
+                .and_then(|m| m.version.clone())
+                .or_else(|| {
+                    raw_json
+                        .as_ref()
+                        .and_then(|v| v.get("version").and_then(Value::as_str).map(str::to_string))
+                });
+            let raw_text = if content.len() == clean.len() {
+                Some(content)
+            } else {
+                Some(clean.to_string())
+            };
+            return LoadedPackageManifest {
+                slim_manifest,
+                long_meta,
+                raw_json,
+                raw_text,
+                version,
+            };
+        }
+    } else if include_manifest {
+        if let Ok(bytes) = std::fs::read(&manifest_path) {
+            let clean = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+            let slim_manifest = match serde_json::from_slice::<SlimManifest>(clean) {
+                Ok(slim) => Some(slim),
+                Err(_) => serde_json::from_slice::<Value>(clean)
+                    .ok()
+                    .and_then(|v| extract_slim_and_long_from_value(&v).0),
+            };
+            let version = slim_manifest.as_ref().and_then(|m| m.version.clone());
+            return LoadedPackageManifest {
+                slim_manifest,
+                version,
+                ..Default::default()
+            };
+        }
     }
-    (None, None, None, None)
+    LoadedPackageManifest::default()
 }
 
 /// Candidate locations in resolution order: from most nested to root node_modules.
@@ -766,13 +956,12 @@ pub fn build_dependency_tree_with_raw(
 
     // 2. Transitive BFS traversal
     while let Some(current_loc) = queue.pop_front() {
-        let current_disk = match disk_packages.get(&current_loc) {
-            Some(d) => d.clone(),
-            None => continue,
+        let Some(current_disk) = disk_packages.get(&current_loc) else {
+            continue;
         };
 
         let mut child_deps: BTreeMap<String, (String, &'static str, bool)> = BTreeMap::new();
-        if let Some(m) = &current_disk.manifest {
+        if let Some(m) = &current_disk.slim_manifest {
             for (name, req) in &m.dependencies {
                 child_deps.insert(name.clone(), (req.clone(), "prod", false));
             }
@@ -798,7 +987,7 @@ pub fn build_dependency_tree_with_raw(
         }
 
         // A link's dependencies resolve from its target's folder.
-        let lookup_loc = if is_junction(&current_disk.dir_path).unwrap_or(false) {
+        let lookup_loc = if current_disk.is_link && is_junction(&current_disk.dir_path).unwrap_or(false) {
             project_relative_realpath(project_dir, &current_disk.dir_path)
                 .filter(|rel| {
                     !rel.starts_with("node_modules/") || rel.starts_with("node_modules/.store/")
@@ -808,12 +997,15 @@ pub fn build_dependency_tree_with_raw(
             current_loc.clone()
         };
         for (child_name, (child_req, child_type, is_optional)) in &child_deps {
-            let candidates = candidate_locations(&lookup_loc, child_name);
             let mut resolved_loc = None;
-
-            for cand in &candidates {
-                if disk_packages.contains_key(cand) {
-                    resolved_loc = Some(cand.clone());
+            for scope in rnpm_solver::hoisting::iter_ancestor_scopes(&lookup_loc) {
+                let cand = if scope.is_empty() {
+                    format!("node_modules/{child_name}")
+                } else {
+                    format!("{scope}/node_modules/{child_name}")
+                };
+                if disk_packages.contains_key(&cand) {
+                    resolved_loc = Some(cand);
                     break;
                 }
             }
@@ -928,8 +1120,18 @@ pub fn build_dependency_tree_with_raw(
     }
 
     // 4. Assemble hierarchical tree under root
-    // Keep a complete map of all resolved nodes for deduped references
-    let all_resolved_nodes = resolved_nodes_by_loc.clone();
+    // Prebuild deduped leaf templates ONLY for shared/cyclic nodes (`from.len() > 1`),
+    // avoiding cloning every non-shared node in the tree.
+    let mut deduped_templates: HashMap<String, InspectedNode> = HashMap::new();
+    for (loc, node) in &resolved_nodes_by_loc {
+        if node.from.len() > 1 {
+            let mut template = node.clone();
+            template.deduped = true;
+            template.to.clear();
+            template.dependencies.clear();
+            deduped_templates.insert(loc.clone(), template);
+        }
+    }
 
     // For direct dependencies of root:
     for dep_name in direct_deps.keys() {
@@ -944,7 +1146,7 @@ pub fn build_dependency_tree_with_raw(
     attach_nested_dependencies(
         &mut root.dependencies,
         &mut resolved_nodes_by_loc,
-        &all_resolved_nodes,
+        &deduped_templates,
         &mut ancestors,
     );
 
@@ -956,7 +1158,7 @@ pub fn build_dependency_tree_with_raw(
 fn attach_nested_dependencies(
     current_map: &mut BTreeMap<String, InspectedNode>,
     resolved_by_loc: &mut HashMap<String, InspectedNode>,
-    all_resolved_nodes: &HashMap<String, InspectedNode>,
+    deduped_templates: &HashMap<String, InspectedNode>,
     ancestors: &mut Vec<String>,
 ) {
     for node in current_map.values_mut() {
@@ -970,51 +1172,39 @@ fn attach_nested_dependencies(
         for to_loc in &node.to {
             if ancestors.contains(to_loc) {
                 // Circular reference: attach as deduped leaf
-                if let Some(existing) = all_resolved_nodes.get(to_loc) {
-                    let mut deduped_node = existing.clone();
-                    deduped_node.deduped = true;
-                    deduped_node.to.clear();
-                    deduped_node.dependencies.clear();
+                if let Some(template) = deduped_templates.get(to_loc) {
                     node.dependencies
-                        .insert(deduped_node.name.clone(), deduped_node);
+                        .insert(template.name.clone(), template.clone());
                 }
                 continue;
             }
 
-            // Check if this node is the primary parent (first in BFS order, i.e. shallowest)
-            let is_primary_parent = all_resolved_nodes
+            // Check if this node is the primary parent (first in BFS order, i.e. shallowest).
+            // Non-shared nodes (`!deduped_templates.contains_key`) have only one parent.
+            let is_primary_parent = deduped_templates
                 .get(to_loc)
-                .and_then(|target| target.from.first())
-                .map(|first_from| first_from == &node_loc)
-                .unwrap_or(false);
+                .map(|target| target.from.first() == Some(&node_loc))
+                .unwrap_or(true);
 
             if is_primary_parent {
                 if let Some(child_node) = resolved_by_loc.remove(to_loc) {
                     node.dependencies
                         .insert(child_node.name.clone(), child_node);
-                } else if let Some(existing) = all_resolved_nodes.get(to_loc) {
-                    let mut deduped_node = existing.clone();
-                    deduped_node.deduped = true;
-                    deduped_node.to.clear();
-                    deduped_node.dependencies.clear();
+                } else if let Some(template) = deduped_templates.get(to_loc) {
                     node.dependencies
-                        .insert(deduped_node.name.clone(), deduped_node);
+                        .insert(template.name.clone(), template.clone());
                 }
-            } else if let Some(existing) = all_resolved_nodes.get(to_loc) {
+            } else if let Some(template) = deduped_templates.get(to_loc) {
                 // Deduped / hoisted to another (shallower) parent
-                let mut deduped_node = existing.clone();
-                deduped_node.deduped = true;
-                deduped_node.to.clear();
-                deduped_node.dependencies.clear();
                 node.dependencies
-                    .insert(deduped_node.name.clone(), deduped_node);
+                    .insert(template.name.clone(), template.clone());
             }
         }
         if !node.dependencies.is_empty() {
             attach_nested_dependencies(
                 &mut node.dependencies,
                 resolved_by_loc,
-                all_resolved_nodes,
+                deduped_templates,
                 ancestors,
             );
         }
@@ -1043,38 +1233,17 @@ fn create_node_from_disk(
         .and_then(|p| p.extra.get("overridden").and_then(|v| v.as_bool()))
         .unwrap_or(false);
 
-    let desc = disk_pkg
-        .manifest
-        .as_ref()
-        .and_then(|m| m.description.clone());
-    let license = disk_pkg.manifest.as_ref().and_then(|m| {
-        m.extra
-            .get("license")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-    });
-    let homepage = disk_pkg.manifest.as_ref().and_then(|m| {
-        m.extra
-            .get("homepage")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-    });
-    let repo = disk_pkg
-        .manifest
-        .as_ref()
-        .and_then(|m| m.extra.get("repository").cloned());
-    let engines = disk_pkg.manifest.as_ref().and_then(|m| {
-        if m.engines.is_empty() {
-            None
-        } else {
-            Some(
-                m.engines
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            )
-        }
-    });
+    let (desc, license, homepage, repo, engines) = if let Some(meta) = &disk_pkg.long_meta {
+        (
+            meta.description.clone(),
+            meta.license.clone(),
+            meta.homepage.clone(),
+            meta.repository.clone(),
+            meta.engines.clone(),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
 
     let (realpath, is_link) = if disk_pkg.is_link {
         let rp = std::fs::canonicalize(&disk_pkg.dir_path)
