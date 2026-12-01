@@ -3537,6 +3537,70 @@ fn test_symlink_creation_after_writer_target_exists() {
     assert_eq!(content, b"sample target content");
 }
 
+#[test]
+fn test_create_link_or_copy_handles_file_dir_and_missing_targets_without_1314() {
+    let dir = tempdir().unwrap();
+
+    // 1. Existing file target -> hardlink or copy fallback (never fails with 1314)
+    let target_file = dir.path().join("target.txt");
+    let link_file = dir.path().join("link_to_file.txt");
+    fs::write(&target_file, b"file payload").unwrap();
+    crate::create_link_or_copy(&link_file, &target_file).unwrap();
+    assert_eq!(fs::read(&link_file).unwrap(), b"file payload");
+
+    // 2. Existing directory target -> junction (or symlink_dir on Unix/DevMode)
+    let target_dir = dir.path().join("target_dir");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("inner.txt"), b"dir payload").unwrap();
+    let link_dir = dir.path().join("link_to_dir");
+    crate::create_link_or_copy(&link_dir, &target_dir).unwrap();
+    assert_eq!(fs::read(link_dir.join("inner.txt")).unwrap(), b"dir payload");
+
+    // 3. Non-existent target -> either succeeds (Unix / Dev Mode) or returns clean NotFound (never raw 1314)
+    let missing_target = dir.path().join("does_not_exist.txt");
+    let link_missing = dir.path().join("link_to_missing.txt");
+    match crate::create_link_or_copy(&link_missing, &missing_target) {
+        Ok(()) => {
+            assert!(fs::symlink_metadata(&link_missing).is_ok());
+        }
+        Err(FsError::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert_ne!(err.raw_os_error(), Some(1314));
+        }
+        Err(other) => panic!("unexpected error for missing target: {other:?}"),
+    }
+}
+
+#[test]
+fn test_materialize_package_links_handles_chained_and_dangling_targets() {
+    let dir = tempdir().unwrap();
+    let real_dir = dir.path().join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(real_dir.join("mod.js"), b"module").unwrap();
+
+    let real_file = dir.path().join("real.js");
+    fs::write(&real_file, b"code").unwrap();
+
+    let link1_dir = dir.path().join("link1_dir");
+    let link2_dir = dir.path().join("link2_dir");
+    let link1_file = dir.path().join("link1.js");
+    let link2_file = dir.path().join("link2.js");
+    let dangling = dir.path().join("dangling.js");
+    let missing = dir.path().join("missing.js");
+
+    // Chained links appear BEFORE their intermediate link targets, plus a dangling link.
+    let links = vec![
+        (link2_dir.clone(), link1_dir.clone()),
+        (link1_dir, real_dir),
+        (link2_file.clone(), link1_file.clone()),
+        (link1_file, real_file),
+        (dangling, missing),
+    ];
+    crate::materialize_package_links(&links).unwrap();
+    assert_eq!(fs::read(link2_dir.join("mod.js")).unwrap(), b"module");
+    assert_eq!(fs::read(&link2_file).unwrap(), b"code");
+}
+
 static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct EnvVarGuard {

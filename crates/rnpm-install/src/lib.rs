@@ -619,6 +619,243 @@ fn remove_node_modules_if_empty(dir: &Path) {
     }
 }
 
+/// Restores snapshotted manifest/lockfile bytes (or removes newly created files)
+/// if dropped before `disarm()` is called.
+struct FileRollbackGuard {
+    entries: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+fn resolve_dangling_symlink_referent(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        let target = std::fs::read_link(&current).ok()?;
+        let next = if target.is_absolute() {
+            target
+        } else {
+            current.parent().unwrap_or_else(|| Path::new(".")).join(target)
+        };
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => current = next,
+            Ok(_) => return Some(next),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(next),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+impl FileRollbackGuard {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn snapshot(&mut self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        if self.entries.iter().any(|(p, _)| p == &path) {
+            return;
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                match std::fs::read(&path) {
+                    Ok(bytes) => self.entries.push((path, Some(bytes))),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && meta.file_type().is_symlink() =>
+                    {
+                        // Dangling symlink: preserve the symlink itself on rollback and remove
+                        // the referent file if a write creates it through the symlink.
+                        if let Some(referent) = resolve_dangling_symlink_referent(&path) {
+                            if !self.entries.iter().any(|(p, _)| p == &referent) {
+                                self.entries.push((referent, None));
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.entries.push((path, None));
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl Drop for FileRollbackGuard {
+    fn drop(&mut self) {
+        for (path, orig) in self.entries.drain(..) {
+            match orig {
+                Some(bytes) => {
+                    if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                        let _ = std::fs::write(&path, bytes);
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+fn path_exists_or_reparse(path: &Path) -> bool {
+    let path_v = rnpm_fs::to_verbatim_path(path);
+    std::fs::symlink_metadata(&path_v).is_ok()
+}
+
+/// Shared cleanup state owned by both `ExtractionCleanupGuard` and any spawned
+/// blocking extraction workers so cleanup never runs until all workers exit
+/// (even when an outer async install/CI future is cancelled).
+struct ExtractionCleanupState {
+    armed: std::sync::atomic::AtomicBool,
+    created_targets: std::sync::Mutex<Vec<PathBuf>>,
+    created_ancestors: std::sync::Mutex<Vec<PathBuf>>,
+    created_nm_dir: std::sync::Mutex<Option<PathBuf>>,
+}
+
+impl Drop for ExtractionCleanupState {
+    fn drop(&mut self) {
+        if !self.armed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut targets = {
+            let mut guard = self
+                .created_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut ancestors = {
+            let mut guard = self
+                .created_ancestors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let nm_dir = self
+            .created_nm_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+
+        if targets.is_empty() && ancestors.is_empty() && nm_dir.is_none() {
+            return;
+        }
+        targets.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+        targets.dedup();
+        for target in targets {
+            let _ = rnpm_fs::remove_dir_all_safe(&target);
+            if let Some(parent) = target.parent() {
+                if parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('@'))
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+        }
+        ancestors.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+        ancestors.dedup();
+        for dir in ancestors {
+            let _ = std::fs::remove_dir(&dir);
+        }
+        if let Some(ref nm_dir) = nm_dir {
+            let _ = std::fs::remove_dir(nm_dir.join(".bin"));
+            let _ = std::fs::remove_dir(nm_dir);
+        }
+    }
+}
+
+/// Tracks newly created package target directories and newly precreated ancestor
+/// directories during extraction and removes them on error/cancellation without
+/// touching pre-existing untouched packages.
+struct ExtractionCleanupGuard {
+    state: Arc<ExtractionCleanupState>,
+}
+
+impl ExtractionCleanupGuard {
+    fn with_nm_existed(node_modules_dir: &Path, nm_existed_before: bool) -> Self {
+        let created_nm_dir = (!nm_existed_before).then(|| node_modules_dir.to_path_buf());
+        Self {
+            state: Arc::new(ExtractionCleanupState {
+                armed: std::sync::atomic::AtomicBool::new(true),
+                created_targets: std::sync::Mutex::new(Vec::new()),
+                created_ancestors: std::sync::Mutex::new(Vec::new()),
+                created_nm_dir: std::sync::Mutex::new(created_nm_dir),
+            }),
+        }
+    }
+
+    fn worker_token(&self) -> Arc<ExtractionCleanupState> {
+        Arc::clone(&self.state)
+    }
+
+    fn track_if_new(&self, target_dir: &Path) {
+        if !path_exists_or_reparse(target_dir) {
+            let mut guard = self
+                .state
+                .created_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push(target_dir.to_path_buf());
+        }
+    }
+
+    /// Record any currently non-existent directories along `dir` up to (not including) `stop_at`
+    /// before precreation runs so empty newly created nested `node_modules` / `@scope` ancestors
+    /// are cleaned up if extraction fails.
+    fn track_ancestors_if_new(&self, dir: &Path, stop_at: &Path) {
+        let mut curr = dir;
+        let mut missing = Vec::new();
+        while curr != stop_at && !curr.as_os_str().is_empty() {
+            if path_exists_or_reparse(curr) {
+                break;
+            }
+            missing.push(curr.to_path_buf());
+            match curr.parent() {
+                Some(parent) => curr = parent,
+                None => break,
+            }
+        }
+        if !missing.is_empty() {
+            let mut guard = self
+                .state
+                .created_ancestors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.extend(missing);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.state
+            .armed
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.state
+            .created_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.state
+            .created_ancestors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self
+            .state
+            .created_nm_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 fn package_metadata_from_lockfile(name: &str, lf: &LockfileV3) -> Option<PackageMetadata> {
     let mut versions = BTreeMap::new();
     let mut top_ver = None;
@@ -4115,7 +4352,9 @@ impl Installer {
         let rollback = std::mem::take(&mut self.manifest_rollback);
         if res.is_err() {
             for (path, bytes) in rollback {
-                let _ = rnpm_core::atomic_write_file(path, &bytes);
+                if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                    let _ = rnpm_core::atomic_write_file(&path, &bytes);
+                }
             }
         }
         if self.options.wait_for_trash || !self.options.detached_trash {
@@ -5304,6 +5543,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 && !self.options.is_global
             {
                 let _lock_guard = collector.enter_phase(Phase::Lockfile);
+                let mut lockfile_guard = FileRollbackGuard::new();
+                lockfile_guard.snapshot(&lockfile_path);
                 lockfile
                     .save_to_file_version_formatted_option(
                         &lockfile_path,
@@ -5311,6 +5552,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         self.options.effective_format_package_lock(),
                     )
                     .with_context(|| format!("Failed to save {}", lockfile_path.display()))?;
+                lockfile_guard.disarm();
+                self.manifest_rollback.clear();
             }
 
             let peer_warnings = self
@@ -5475,6 +5718,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 unlink_symlinked_dir(&root_bin_dir)?;
             }
         }
+        let nm_existed_before = path_exists_or_reparse(&node_modules_dir);
         std::fs::create_dir_all(&node_modules_dir).context("Failed to create node_modules")?;
         if self.options.bin_links {
             std::fs::create_dir_all(&root_bin_dir).context("Failed to create bin dir")?;
@@ -5584,15 +5828,26 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         }
 
         if self.options.install_strategy == InstallStrategy::Linked {
+            let lockfile_path = project_lockfile_path(&self.options.project_dir);
+            let write_public_lock =
+                self.options.package_lock_enabled() && !self.options.no_save && !self.options.is_global;
+            let mut lockfile_guard = FileRollbackGuard::new();
+            lockfile_guard.snapshot(
+                self.options
+                    .project_dir
+                    .join("node_modules")
+                    .join(".package-lock.json"),
+            );
+            if write_public_lock {
+                lockfile_guard.snapshot(&lockfile_path);
+            }
             let trusted_cfg = self.get_trusted_lifecycle_config();
             let added = rnpm_lifecycle::with_trusted_config(
                 trusted_cfg,
                 self.reify_isolated(&lockfile, existing_lockfile_for_merge.as_deref()),
             )
             .await?;
-            self.manifest_rollback.clear();
-            let lockfile_path = project_lockfile_path(&self.options.project_dir);
-            if self.options.package_lock_enabled() && !self.options.no_save && !self.options.is_global {
+            if write_public_lock {
                 lockfile
                     .save_to_file_version_formatted_option(
                         &lockfile_path,
@@ -5601,6 +5856,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     )
                     .with_context(|| format!("Failed to save {}", lockfile_path.display()))?;
             }
+            lockfile_guard.disarm();
+            self.manifest_rollback.clear();
             self.run_lifecycle_hooks(self.run_linked_root_hooks(&manifest))
                 .await?;
             flush_pending_packument_writes(&pending_packument_writes).await;
@@ -5635,6 +5892,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 clean_stale_package_dir(&target_path, rel_path, Some(diff));
             }
         }
+
+        let mut extraction_guard =
+            ExtractionCleanupGuard::with_nm_existed(&node_modules_dir, nm_existed_before);
 
         // Pre-create parent directories upfront only for local git:/file:/link packages;
         // registry packages handle their own directory precreation in `all_dirs` / `dirs_to_precreate`.
@@ -5691,14 +5951,16 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 }
             }
             if !dirs_to_precreate.is_empty() {
+                for dir in &dirs_to_precreate {
+                    extraction_guard.track_ancestors_if_new(dir, &loc_base_dir);
+                }
                 let dir_refs: Vec<&Path> = dirs_to_precreate.iter().map(|p| p.as_path()).collect();
                 let _ = precreate_directories(dir_refs);
             }
         }
 
         let nm_clean_slate = tree_diff_opt.is_none()
-            && !node_modules_dir.exists()
-            && !rnpm_fs::is_junction(&node_modules_dir).unwrap_or(false);
+            && !nm_existed_before;
         let mut lifecycle_nodes: Vec<LifecyclePackageNode> = Vec::new();
         let mut packages_to_download = Vec::new();
 
@@ -5839,6 +6101,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     };
 
+                    extraction_guard.track_if_new(&dest_dir);
                     let mat_opts = self.options.git_materialize_options();
                     if let Err(e) = crate::git::materialize_git_dependency_with_options(
                         &checkout_dir,
@@ -5921,6 +6184,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
                             let _ = rnpm_fs::remove_junction(&dest_dir);
                         }
+                        extraction_guard.track_if_new(&dest_dir);
 
                         let writer_cfg = self.writer_cfg_arc_ref();
                         let extracted = if !computed_integrity.is_empty()
@@ -6002,6 +6266,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         if dest_dir.exists() {
                             let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
                         }
+                        extraction_guard.track_if_new(&dest_dir);
                         copy_packed_directory(&abs_file, &dest_dir)?;
                         packages_installed += 1;
                         let clean_rel = link_target_rel(rel_file);
@@ -6199,6 +6464,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let mut in_memory_manifests: HashMap<String, Manifest> = HashMap::new();
         let mut checked_funding_pkgs: HashMap<String, bool> = HashMap::new();
         let mut no_script_locations: HashSet<String> = HashSet::new();
+        for (loc, _) in &packages_to_download {
+            extraction_guard.track_if_new(&loc_base_dir.join(loc));
+        }
         if all_have_integrity {
             let t_mat = std::time::Instant::now();
             let block_cloning = self.pack_store().is_block_cloning_eligible(&loc_base_dir);
@@ -6334,9 +6602,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     if precreate_directories(dir_refs).is_ok()
                         && materialize_warm_files(all_file_refs, &writer_cfg).is_ok()
                     {
-                        for (link_path, target_path) in all_symlinks {
-                            let _ = rnpm_fs::create_link_or_copy(&link_path, &target_path);
-                        }
+                        rnpm_fs::materialize_package_links(&all_symlinks)
+                            .context("Failed to materialize cached package links")?;
 
                         // Collect lifecycle scripts and cache in-memory manifests
                         for (idx, (loc, pkg_target, pack)) in loaded_packs.iter().enumerate() {
@@ -6498,6 +6765,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     .resolved
                     .as_deref()
                     .is_none_or(policy::is_registry_tarball);
+                let cleanup_token = extraction_guard.worker_token();
 
                 join_set.spawn(async move {
                     let _active_permit = Arc::clone(&active_sem)
@@ -6525,7 +6793,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             let cfg_clone = Arc::clone(&pkg_writer_cfg);
                             let loc_clone = loc.clone();
                             let warm_sender = warm_file_sender.clone();
+                            let mat_cleanup_token = Arc::clone(&cleanup_token);
                             let mat_res: std::result::Result<_, CacheError> = tokio::task::spawn_blocking(move || {
+                                let _hold_cleanup = mat_cleanup_token;
                                 let _mat_span =
                                     tracing::info_span!("materialize-pack", package = %loc_clone)
                                         .entered();
@@ -6706,7 +6976,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         .acquire_owned()
                                         .await
                                         .map_err(|e| anyhow!("{e}"))?;
+                                    let pf_cleanup_token = Arc::clone(&cleanup_token);
                                     tokio::task::spawn_blocking(move || {
+                                        let _hold_cleanup = pf_cleanup_token;
                                         let _hold_cpu = _cpu_permit;
                                         let t_mat = std::time::Instant::now();
                                         let mut dir_buf: Vec<u16> = Vec::with_capacity(260);
@@ -7041,8 +7313,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let seen_for_decode = Arc::clone(&seen_dirs);
                         let decode_collector = worker_collector.clone();
                         let root_v = project_dir_v.clone();
+                        let decode_cleanup_token = Arc::clone(&cleanup_token);
 
                         tokio::task::spawn_blocking(move || {
+                            let _hold_cleanup = decode_cleanup_token;
                             let _hold_cpu = _cpu_permit;
                             let t_inf = std::time::Instant::now();
                             let decoded = rnpm_cache::PackStore::decode_package_tarball(
@@ -7283,12 +7557,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         None
                     };
 
-                    let pending_links: Vec<(PathBuf, PathBuf)> = symlinks
-                        .into_iter()
-                        .map(|(link_rel, target_rel)| {
-                            (dest_dir.join(link_rel), dest_dir.join(target_rel))
-                        })
-                        .collect();
+                    let pending_links = symlinks;
 
                     let funding_entry =
                         is_top_level_nm_pkg(&loc).then_some((loc.clone(), has_funding));
@@ -7379,10 +7648,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 return Err(e);
             }
 
-            for (link_path, target_path) in all_pending_symlinks {
-                let _ = rnpm_fs::create_link_or_copy(&link_path, &target_path);
-            }
+            rnpm_fs::materialize_package_links(&all_pending_symlinks)
+                .context("Failed to materialize package links")?;
         }
+        extraction_guard.disarm();
 
         // Link all package bins across the tree in shallowest-first order with first-writer-wins
         // per .bin directory in this run, overwriting shims and cleaning up stale ones.
@@ -7502,8 +7771,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         } else {
             None
         };
-        // Reify succeeded: the saved package.json stays, as npm's does.
-        self.manifest_rollback.clear();
 
         // Removing empty bin folders changes package directory mtimes. Finish
         // that before saving the hidden lock so our own cleanup cannot stale it.
@@ -7534,8 +7801,17 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
         {
             let _lock_guard = collector.enter_phase(Phase::Lockfile);
+            let mut lockfile_guard = FileRollbackGuard::new();
+            let write_public_lock =
+                package_lock_enabled && !self.options.is_global && !self.options.no_save;
+            if write_public_lock {
+                lockfile_guard.snapshot(&lockfile_path);
+            }
+            let hidden_path = loc_base_dir.join("node_modules").join(".package-lock.json");
+            lockfile_guard.snapshot(&hidden_path);
+
             // 4. Write deterministic lockfile (only for local projects, not global prefix)
-            if package_lock_enabled && !self.options.is_global && !self.options.no_save {
+            if write_public_lock {
                 lockfile
                     .save_to_file_version_formatted_option(
                         &lockfile_path,
@@ -7586,13 +7862,16 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     )
                     .context("Failed to save hidden package-lock.json")?;
             } else {
-                let hidden_path = loc_base_dir.join("node_modules").join(".package-lock.json");
                 if hidden_path.exists() {
                     let _ = std::fs::remove_file(&hidden_path);
                 }
                 let nm_dir = loc_base_dir.join("node_modules");
                 remove_node_modules_if_empty(&nm_dir);
             }
+
+            // Only disarm manifest + lockfile rollback once all metadata persistence succeeds.
+            lockfile_guard.disarm();
+            self.manifest_rollback.clear();
         }
 
         let ws_paths: HashSet<String> = workspace_members
@@ -8295,7 +8574,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             pending_incremental_removals.sort_by_key(|p| std::cmp::Reverse(p.len()));
             deferred_incremental_removals = pending_incremental_removals;
         }
+        let nm_existed_before = path_exists_or_reparse(&node_modules_dir);
         std::fs::create_dir_all(&node_modules_dir)?;
+        let mut extraction_guard =
+            ExtractionCleanupGuard::with_nm_existed(&node_modules_dir, nm_existed_before);
 
         // Pre-create parent and bin directories upfront only for local links/file:/git
         // packages when precreating on a clean slate; registry packages handle their
@@ -8676,6 +8958,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         if full_target.exists() {
                             let _ = rnpm_fs::remove_dir_all_safe(&full_target);
                         }
+                        extraction_guard.track_if_new(&full_target);
                         copy_packed_directory(&src, &full_target)?;
                         packages_installed += 1;
                     }
@@ -8731,6 +9014,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     continue;
                 }
 
+                extraction_guard.track_if_new(&full_target);
                 let t_mat = std::time::Instant::now();
                 let _mat_span = tracing::info_span!("materialize", package = %pkg_key).entered();
                 let mat_opts = self.options.git_materialize_options();
@@ -8991,6 +9275,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 )
                 .collect()
         } else if can_fused_warm {
+            for (pkg_key, ..) in &packages_to_process {
+                extraction_guard.track_if_new(&loc_base_dir.join(pkg_key));
+            }
             let t_fused = std::time::Instant::now();
             let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
             let node_modules_dir_v = rnpm_fs::to_verbatim_path(&node_modules_dir);
@@ -9168,6 +9455,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     }
                     if !write_ok {
+                        let _ = rnpm_fs::remove_dir_all_safe(&pkg_target_v);
                         out.missing.push((
                             i,
                             pkg_key.clone(),
@@ -9310,15 +9598,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 checked_funding_pkgs.extend(out.funding);
                 total_fused_hits += out.hits;
             }
-            for (link_path, target_path) in all_symlinks {
-                rnpm_fs::create_link_or_copy(&link_path, &target_path).with_context(|| {
-                    format!(
-                        "Failed to materialize cached package link '{}' to '{}'",
-                        link_path.display(),
-                        target_path.display()
-                    )
-                })?;
-            }
+            rnpm_fs::materialize_package_links(&all_symlinks)
+                .context("Failed to materialize cached package links")?;
             if total_fused_hits > 0 {
                 collector.record_phase(Phase::Materialize, t_fused.elapsed());
                 packages_installed += total_fused_hits;
@@ -9381,8 +9662,18 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let t_missing_start = std::time::Instant::now();
             let node_modules_dir_v = rnpm_fs::to_verbatim_path(&node_modules_dir);
             let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
+            let pkg_existed_before_map: HashMap<String, bool> = missing_packs
+                .iter()
+                .map(|(_, pkg_key, ..)| {
+                    let pkg_path = loc_base_dir.join(pkg_key);
+                    (pkg_key.clone(), path_exists_or_reparse(&pkg_path))
+                })
+                .collect();
             let mut dirs_to_precreate = Vec::new();
             if !stage_into_pack_store_only {
+                for (_, pkg_key, ..) in &missing_packs {
+                    extraction_guard.track_if_new(&loc_base_dir.join(pkg_key));
+                }
                 dirs_to_precreate.push(node_modules_dir_v.clone());
                 if use_node_writer {
                     dirs_to_precreate.reserve(missing_packs.len() * 2);
@@ -9423,6 +9714,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     }
                 }
+                for dir in &dirs_to_precreate {
+                    extraction_guard.track_ancestors_if_new(dir, &loc_base_dir_v);
+                }
                 let dir_refs: Vec<&Path> = dirs_to_precreate.iter().map(|p| p.as_path()).collect();
                 let _ = precreate_directories(dir_refs);
             }
@@ -9458,6 +9752,11 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             for (idx, pkg_key, resolved_url, integrity_str, is_optional, has_bins_or_scripts) in
                 &missing_packs
             {
+                let cleanup_token = extraction_guard.worker_token();
+                let pkg_existed_before = pkg_existed_before_map
+                    .get(pkg_key)
+                    .copied()
+                    .unwrap_or(false);
                 let sem = Arc::clone(&semaphore);
                 let active_sem = Arc::clone(&active_semaphore);
                 let cpu_sem = Arc::clone(&cpu_semaphore);
@@ -9633,6 +9932,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         (data, was_hit, to_cache)
                     };
 
+                    let pkg_target_cleanup = project_dir.join(&pkg_key);
                     let decoded_res = {
                         let _cpu_permit = Arc::clone(&cpu_sem).acquire_owned().await.map_err(|e| anyhow!("{e}"))?;
                         let pkg_key_clean = if cfg!(windows) && pkg_key.contains('/') {
@@ -9651,7 +9951,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let integrity_bg = integrity_str.clone();
                         let to_cache_bg = to_cache.clone();
                         let tokio_handle = tokio::runtime::Handle::current();
+                        let worker_cleanup_token = Arc::clone(&cleanup_token);
                         tokio::task::spawn_blocking(move || {
+                            let _hold_cleanup = worker_cleanup_token;
                             let decoded = rnpm_cache::PackStore::decode_package_tarball(&bytes, &pkg_target, &pkg_key_for_pack)
                                 .map_err(|e| anyhow!("{e}"))?;
                             drop(_cpu_permit);
@@ -9912,6 +10214,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             let is_write_err = e.to_string().starts_with("MATERIALIZE_WRITE_ERROR:");
                             if is_optional && !is_write_err {
                                 warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to decode {pkg_key}: {e}");
+                                if !stage_into_pack_store_only && !pkg_existed_before {
+                                    let _ = rnpm_fs::remove_dir_all_safe(&pkg_target_cleanup);
+                                }
                                 return Ok(None);
                             } else {
                                 return Err(anyhow!("Failed to decode {pkg_key}: {e}"));
@@ -10094,15 +10399,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
 
             if !stage_into_pack_store_only {
-                for (link_path, target_path) in all_pending_symlinks {
-                    rnpm_fs::create_link_or_copy(&link_path, &target_path).with_context(|| {
-                        format!(
-                            "Failed to materialize package link '{}' to '{}'",
-                            link_path.display(),
-                            target_path.display()
-                        )
-                    })?;
-                }
+                rnpm_fs::materialize_package_links(&all_pending_symlinks)
+                    .context("Failed to materialize package links")?;
             }
 
             if std::env::var_os("RNPM_TIMING_DEBUG").is_some() {
@@ -10284,12 +10582,14 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 if full_target.exists() {
                     let _ = rnpm_fs::remove_dir_all_safe(full_target);
                 }
+                extraction_guard.track_if_new(full_target);
                 copy_packed_directory(src, full_target)?;
                 packages_installed += 1;
             }
             for (checkout_dir, full_target, pkg_key, is_opt, lock_deps) in
                 &pending_git_materializations
             {
+                extraction_guard.track_if_new(full_target);
                 let t_mat = std::time::Instant::now();
                 let mat_opts = self.options.git_materialize_options();
                 if let Err(e) = crate::git::materialize_git_dependency_with_options(
@@ -10444,6 +10744,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     used_fast_path = true;
 
                     if !all_file_refs.is_empty() {
+                        for (_, pkg_target, _) in &loaded_packs {
+                            extraction_guard.track_if_new(pkg_target);
+                        }
                         // 1. Precreate all directories breadth-first in a single pass
                         let t_dirs = std::time::Instant::now();
                         let dir_refs: Vec<&Path> = all_dirs.iter().map(|p| p.as_path()).collect();
@@ -10497,17 +10800,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         collector.record_phase(Phase::Materialize, t_mat.elapsed());
 
                         // 3. Recreate symlinks (directories via junctions, files via symlink or copy)
-                        for (link_path, target_path) in all_symlinks {
-                            rnpm_fs::create_link_or_copy(&link_path, &target_path).with_context(
-                                || {
-                                    format!(
-                                        "Failed to materialize cached package link '{}' to '{}'",
-                                        link_path.display(),
-                                        target_path.display()
-                                    )
-                                },
-                            )?;
-                        }
+                        rnpm_fs::materialize_package_links(&all_symlinks)
+                            .context("Failed to materialize cached package links")?;
                         let pack_map: HashMap<&str, &rnpm_cache::PackagePack> = loaded_packs
                             .iter()
                             .map(|(k, _, p)| (k.as_str(), p.as_ref()))
@@ -10684,6 +10978,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         }
 
         if !used_fast_path && !all_direct_materialized {
+            for (pkg_key, ..) in &remaining_to_materialize {
+                extraction_guard.track_if_new(&loc_base_dir.join(pkg_key));
+            }
             let semaphore = Arc::clone(&self.io_semaphore);
             let mut join_set = tokio::task::JoinSet::new();
 
@@ -10710,6 +11007,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 let is_optional = *is_optional;
                 let declared_dependencies = declared_dependencies.clone();
                 let has_bins_or_scripts = *has_bins_or_scripts;
+                let cleanup_token = extraction_guard.worker_token();
 
                 join_set.spawn(async move {
                     let _permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
@@ -10727,8 +11025,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let integ_clone = integrity_str.clone();
                         let cfg_clone = Arc::clone(&pkg_writer_cfg);
                         let key_clone = pkg_key.clone();
+                        let mat_cleanup_token = Arc::clone(&cleanup_token);
 
                         let mat_res = tokio::task::spawn_blocking(move || {
+                            let _hold_cleanup = mat_cleanup_token;
                             let _mat_span =
                                 tracing::info_span!("materialize", package = %key_clone).entered();
                             let res = ps_clone.materialize_pack_opt(
@@ -10922,8 +11222,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     let ps_clone = Arc::clone(&pack_store);
                     let integ_clone = integrity_str.clone();
                     let key_clone = pkg_key.clone();
+                    let extract_cleanup_token = Arc::clone(&cleanup_token);
 
                     let extract_res = tokio::task::spawn_blocking(move || {
+                        let _hold_cleanup = extract_cleanup_token;
                         if !integ_clone.is_empty() && ps_clone.has_package_pack(&integ_clone) {
                             match ps_clone.materialize_pack(&integ_clone, &target_clone, Some(&cfg_clone)) {
                                 Ok(sum) => Ok(sum),
@@ -10964,40 +11266,37 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 });
             }
 
+            let mut first_err: Option<anyhow::Error> = None;
             while let Some(join_res) = join_set.join_next().await {
-                let item_opt =
-                    join_res.map_err(|e| anyhow!("CI reification worker panicked: {e}"))??;
-                if let Some((was_hit, lifecycle_node)) = item_opt {
-                    if was_hit {
-                        cache_hits += 1;
-                        collector.record_cache_hit();
-                    } else {
-                        cache_misses += 1;
-                        collector.record_cache_miss();
+                match join_res {
+                    Ok(Ok(Some((was_hit, lifecycle_node)))) => {
+                        if was_hit {
+                            cache_hits += 1;
+                            collector.record_cache_hit();
+                        } else {
+                            cache_misses += 1;
+                            collector.record_cache_miss();
+                        }
+                        packages_installed += 1;
+                        if let Some(l_node) = lifecycle_node {
+                            lifecycle_nodes.push(l_node);
+                        }
                     }
-                    packages_installed += 1;
-                    if let Some(l_node) = lifecycle_node {
-                        lifecycle_nodes.push(l_node);
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(anyhow!("CI reification worker panicked: {e}"));
+                        }
                     }
                 }
             }
-
-            // Fill CAS by copying from node_modules on 16 threads for cold installs (offloaded if eligible)
-            if missing_packs.is_empty()
-                && self.pack_store().is_block_cloning_eligible(&loc_base_dir)
-            {
-                let cas_pkgs: Vec<(String, String)> = packages_to_process
-                    .iter()
-                    .filter(|(_, _, integrity_str, _, _, _)| !integrity_str.is_empty())
-                    .map(|(pkg_key, _, integrity_str, _, _, _)| {
-                        (pkg_key.clone(), integrity_str.clone())
-                    })
-                    .collect();
-                spawn_populate_cas_from_installed(
-                    self.pack_store_arc(),
-                    loc_base_dir.clone(),
-                    cas_pkgs,
-                );
+            if let Some(e) = first_err {
+                return Err(e);
             }
 
             // S5 + S15: Fallback fetches have all succeeded; now safely remove remaining
@@ -11044,12 +11343,14 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     if full_target.exists() {
                         let _ = rnpm_fs::remove_dir_all_safe(full_target);
                     }
+                    extraction_guard.track_if_new(full_target);
                     copy_packed_directory(src, full_target)?;
                     packages_installed += 1;
                 }
                 for (checkout_dir, full_target, pkg_key, is_opt, lock_deps) in
                     &pending_git_materializations
                 {
+                    extraction_guard.track_if_new(full_target);
                     let t_mat = std::time::Instant::now();
                     let mat_opts = self.options.git_materialize_options();
                     if let Err(e) = crate::git::materialize_git_dependency_with_options(
@@ -11096,6 +11397,26 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     }
                 }
             }
+        }
+        extraction_guard.disarm();
+
+        if !used_fast_path
+            && !all_direct_materialized
+            && missing_packs.is_empty()
+            && self.pack_store().is_block_cloning_eligible(&loc_base_dir)
+        {
+            let cas_pkgs: Vec<(String, String)> = packages_to_process
+                .iter()
+                .filter(|(_, _, integrity_str, _, _, _)| !integrity_str.is_empty())
+                .map(|(pkg_key, _, integrity_str, _, _, _)| {
+                    (pkg_key.clone(), integrity_str.clone())
+                })
+                .collect();
+            spawn_populate_cas_from_installed(
+                self.pack_store_arc(),
+                loc_base_dir.clone(),
+                cas_pkgs,
+            );
         }
 
         if !used_fast_path {
@@ -12907,6 +13228,22 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             Err(error) => return Err(error).with_context(|| format!("Failed to read {}", lockfile_path.display())),
         };
 
+        let mut rollback_guard = FileRollbackGuard::new();
+        if target_root {
+            rollback_guard.snapshot(self.options.project_dir.join("package.json"));
+        }
+        for &idx in &targeted_workspace_indices {
+            let rel = &workspace_members[idx].relative_path;
+            rollback_guard.snapshot(self.options.project_dir.join(rel).join("package.json"));
+        }
+        rollback_guard.snapshot(&lockfile_path);
+        let hidden_lock_path = self
+            .options
+            .project_dir
+            .join("node_modules")
+            .join(".package-lock.json");
+        rollback_guard.snapshot(&hidden_lock_path);
+
         // Validate the lockfile before saving any manifest changes.
         save::save_manifests(
             &self.options.project_dir,
@@ -12962,8 +13299,16 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 )
                 .with_context(|| format!("Failed to save updated {}", lockfile_path.display()))?;
 
-            // Persist hidden lockfile to node_modules/.package-lock.json
-            let _ = lockfile.save_hidden(&self.options.project_dir);
+            // Persist hidden lockfile to node_modules/.package-lock.json when node_modules exists.
+            // Skip only if node_modules does not exist; propagate errors on invalid paths (e.g. a file).
+            match std::fs::symlink_metadata(self.options.project_dir.join("node_modules")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    lockfile
+                        .save_hidden(&self.options.project_dir)
+                        .context("Failed to save hidden package-lock.json")?;
+                }
+            }
         } else if self.options.package_lock_enabled()
             && !self.options.no_save
             && manifest.dependencies.is_empty()
@@ -12978,6 +13323,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 self.options.effective_format_package_lock(),
             )?;
         }
+
+        // All manifest and lockfile writes succeeded; commit metadata changes.
+        rollback_guard.disarm();
 
         // Remove deleted package directories from node_modules
         let (node_modules_dir, bin_dir, loc_base_dir) =

@@ -133,47 +133,179 @@ pub fn create_directory_link(link: &Path, target: &Path) -> Result<(), FsError> 
     create_junction(link, target)
 }
 
-/// Create a directory junction (if target is a directory) or a file symlink/copy (if target is a file).
-pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
-    if let Some(parent) = link.parent() {
-        let _ = fs::create_dir_all(parent);
+#[cfg(windows)]
+fn unlink_file_preserving_readonly(path_v: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_DISPOSITION_INFO_EX: u32 = 21;
+    const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
+    const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+    const FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0010;
+
+    #[repr(C)]
+    struct FileDispositionInfoEx {
+        flags: u32,
     }
+
+    extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *mut std::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn SetFileInformationByHandle(
+            hFile: *mut std::ffi::c_void,
+            FileInformationClass: u32,
+            lpFileInformation: *const std::ffi::c_void,
+            dwBufferSize: u32,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path_v.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let info = FileDispositionInfoEx {
+        flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            owned.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FileDispositionInfoEx>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let info_compat = FileDispositionInfoEx {
+        flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok2 = unsafe {
+        SetFileInformationByHandle(
+            owned.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX,
+            &info_compat as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FileDispositionInfoEx>() as u32,
+        )
+    };
+    if ok2 != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Create a directory junction (if target is a directory) or a file hardlink/copy (if target is a file).
+pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
     let link_v = crate::path::to_verbatim_path(link);
+    if let Some(parent) = link_v.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).map_err(FsError::Io)?;
+        }
+    }
     // If link already exists, safely remove it first without clobbering target contents
     if is_reparse_point_or_symlink(&link_v).unwrap_or(false) {
         let _ = remove_junction(&link_v);
     } else if let Ok(meta) = fs::symlink_metadata(&link_v) {
-        #[cfg(windows)]
-        {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(&link_v, perms);
-            }
-        }
         if meta.is_dir() {
+            #[cfg(windows)]
+            {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&link_v, perms);
+                }
+            }
             let _ = remove_dir_all_safe(&link_v);
         } else {
-            let _ = fs::remove_file(&link_v);
+            #[cfg(windows)]
+            {
+                // Preserve shared read-only attributes on hardlink targets by unlinking
+                // with FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE before falling back.
+                if meta.permissions().readonly() {
+                    if unlink_file_preserving_readonly(&link_v).is_err() {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(&link_v, perms);
+                        let _ = fs::remove_file(&link_v);
+                    }
+                } else {
+                    let _ = fs::remove_file(&link_v);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(&link_v);
+            }
         }
     }
 
     #[cfg(windows)]
     {
-        if target.is_dir() {
-            create_junction(link, target)
-        } else if target.is_file() {
-            // Target is a file: try symlink_file first, fall back to copy
-            if std::os::windows::fs::symlink_file(target, link).is_err() {
-                fs::copy(target, link).map_err(FsError::Io)?;
+        let target_v = crate::path::to_verbatim_path(target);
+        if target_v.is_dir() {
+            match create_junction(link, target) {
+                Ok(()) => Ok(()),
+                Err(junction_err) => {
+                    if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                        record_junction_created();
+                        Ok(())
+                    } else {
+                        Err(junction_err)
+                    }
+                }
+            }
+        } else if target_v.is_file() {
+            // Target is a file: try hardlink first, fall back to copy (never requires 1314 privilege)
+            if fs::hard_link(&target_v, &link_v).is_err() {
+                fs::copy(&target_v, &link_v).map_err(FsError::Io)?;
             }
             Ok(())
         } else {
-            // Target does not exist yet: try junction first, then symlink_file
-            if create_junction(link, target).is_err() {
-                std::os::windows::fs::symlink_file(target, link).map_err(FsError::Io)?;
+            // Target does not exist yet: try symlink_file (works under Dev Mode / Admin);
+            // map ERROR_PRIVILEGE_NOT_HELD (1314) to a structured NotFound error.
+            match std::os::windows::fs::symlink_file(target, link) {
+                Ok(()) => Ok(()),
+                Err(e) if e.raw_os_error() == Some(1314) => {
+                    Err(FsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "Cannot create link '{}' to non-existent target '{}' without Windows symlink privilege",
+                            link.display(),
+                            target.display()
+                        ),
+                    )))
+                }
+                Err(e) => Err(FsError::Io(e)),
             }
-            Ok(())
         }
     }
 
@@ -181,6 +313,62 @@ pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
     {
         std::os::unix::fs::symlink(target, link).map_err(FsError::Io)
     }
+}
+
+/// Materialize `(link, target)` package symlink entries across passes so chained
+/// links resolve regardless of entry order, skipping unresolvable dangling targets
+/// when unprivileged symlink creation is unavailable.
+pub fn materialize_package_links(
+    links: &[(std::path::PathBuf, std::path::PathBuf)],
+) -> Result<(), FsError> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let norm_key = |p: &Path| -> std::path::PathBuf {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let cleaned = path_clean::clean(abs);
+        #[cfg(windows)]
+        {
+            std::path::PathBuf::from(cleaned.to_string_lossy().to_ascii_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            cleaned
+        }
+    };
+    let mut pending: Vec<&(std::path::PathBuf, std::path::PathBuf)> = links.iter().collect();
+    while !pending.is_empty() {
+        let pending_dests: std::collections::HashSet<std::path::PathBuf> =
+            pending.iter().map(|pair| norm_key(&pair.0)).collect();
+        let mut deferred = Vec::new();
+        let mut made_progress = false;
+        for pair in pending {
+            let target_key = norm_key(&pair.1);
+            let target_is_pending_dest =
+                pending_dests.contains(&target_key) && target_key != norm_key(&pair.0);
+            if !target_is_pending_dest && crate::path::to_verbatim_path(&pair.1).exists() {
+                create_link_or_copy(&pair.0, &pair.1)?;
+                made_progress = true;
+            } else {
+                deferred.push(pair);
+            }
+        }
+        if !made_progress {
+            pending = deferred;
+            break;
+        }
+        pending = deferred;
+    }
+    for pair in pending {
+        match create_link_or_copy(&pair.0, &pair.1) {
+            Ok(()) => {}
+            Err(FsError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !crate::path::to_verbatim_path(&pair.1).exists() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn remove_junction_with_meta(
