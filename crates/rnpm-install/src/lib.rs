@@ -625,6 +625,25 @@ struct FileRollbackGuard {
     entries: Vec<(PathBuf, Option<Vec<u8>>)>,
 }
 
+fn resolve_dangling_symlink_referent(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..16 {
+        let target = std::fs::read_link(&current).ok()?;
+        let next = if target.is_absolute() {
+            target
+        } else {
+            current.parent().unwrap_or_else(|| Path::new(".")).join(target)
+        };
+        match std::fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => current = next,
+            Ok(_) => return Some(next),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(next),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 impl FileRollbackGuard {
     fn new() -> Self {
         Self {
@@ -638,9 +657,22 @@ impl FileRollbackGuard {
             return;
         }
         match std::fs::symlink_metadata(&path) {
-            Ok(_) => {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    self.entries.push((path, Some(bytes)));
+            Ok(meta) => {
+                match std::fs::read(&path) {
+                    Ok(bytes) => self.entries.push((path, Some(bytes))),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && meta.file_type().is_symlink() =>
+                    {
+                        // Dangling symlink: preserve the symlink itself on rollback and remove
+                        // the referent file if a write creates it through the symlink.
+                        if let Some(referent) = resolve_dangling_symlink_referent(&path) {
+                            if !self.entries.iter().any(|(p, _)| p == &referent) {
+                                self.entries.push((referent, None));
+                            }
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -677,43 +709,21 @@ fn path_exists_or_reparse(path: &Path) -> bool {
     std::fs::symlink_metadata(&path_v).is_ok()
 }
 
-/// Tracks newly created package target directories during extraction and removes
-/// partial directories on error without touching pre-existing untouched packages.
-struct ExtractionCleanupGuard {
+/// Shared cleanup state owned by both `ExtractionCleanupGuard` and any spawned
+/// blocking extraction workers so cleanup never runs until all workers exit
+/// (even when an outer async install/CI future is cancelled).
+struct ExtractionCleanupState {
+    armed: std::sync::atomic::AtomicBool,
     created_targets: std::sync::Mutex<Vec<PathBuf>>,
-    created_nm_dir: Option<PathBuf>,
+    created_ancestors: std::sync::Mutex<Vec<PathBuf>>,
+    created_nm_dir: std::sync::Mutex<Option<PathBuf>>,
 }
 
-impl ExtractionCleanupGuard {
-    fn with_nm_existed(node_modules_dir: &Path, nm_existed_before: bool) -> Self {
-        let created_nm_dir = (!nm_existed_before).then(|| node_modules_dir.to_path_buf());
-        Self {
-            created_targets: std::sync::Mutex::new(Vec::new()),
-            created_nm_dir,
-        }
-    }
-
-    fn track_if_new(&self, target_dir: &Path) {
-        if !path_exists_or_reparse(target_dir) {
-            let mut guard = self
-                .created_targets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.push(target_dir.to_path_buf());
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.created_targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.created_nm_dir = None;
-    }
-}
-
-impl Drop for ExtractionCleanupGuard {
+impl Drop for ExtractionCleanupState {
     fn drop(&mut self) {
+        if !self.armed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let mut targets = {
             let mut guard = self
                 .created_targets
@@ -721,7 +731,20 @@ impl Drop for ExtractionCleanupGuard {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
-        if targets.is_empty() && self.created_nm_dir.is_none() {
+        let mut ancestors = {
+            let mut guard = self
+                .created_ancestors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let nm_dir = self
+            .created_nm_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+
+        if targets.is_empty() && ancestors.is_empty() && nm_dir.is_none() {
             return;
         }
         targets.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
@@ -738,10 +761,98 @@ impl Drop for ExtractionCleanupGuard {
                 }
             }
         }
-        if let Some(ref nm_dir) = self.created_nm_dir {
+        ancestors.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+        ancestors.dedup();
+        for dir in ancestors {
+            let _ = std::fs::remove_dir(&dir);
+        }
+        if let Some(ref nm_dir) = nm_dir {
             let _ = std::fs::remove_dir(nm_dir.join(".bin"));
             let _ = std::fs::remove_dir(nm_dir);
         }
+    }
+}
+
+/// Tracks newly created package target directories and newly precreated ancestor
+/// directories during extraction and removes them on error/cancellation without
+/// touching pre-existing untouched packages.
+struct ExtractionCleanupGuard {
+    state: Arc<ExtractionCleanupState>,
+}
+
+impl ExtractionCleanupGuard {
+    fn with_nm_existed(node_modules_dir: &Path, nm_existed_before: bool) -> Self {
+        let created_nm_dir = (!nm_existed_before).then(|| node_modules_dir.to_path_buf());
+        Self {
+            state: Arc::new(ExtractionCleanupState {
+                armed: std::sync::atomic::AtomicBool::new(true),
+                created_targets: std::sync::Mutex::new(Vec::new()),
+                created_ancestors: std::sync::Mutex::new(Vec::new()),
+                created_nm_dir: std::sync::Mutex::new(created_nm_dir),
+            }),
+        }
+    }
+
+    fn worker_token(&self) -> Arc<ExtractionCleanupState> {
+        Arc::clone(&self.state)
+    }
+
+    fn track_if_new(&self, target_dir: &Path) {
+        if !path_exists_or_reparse(target_dir) {
+            let mut guard = self
+                .state
+                .created_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.push(target_dir.to_path_buf());
+        }
+    }
+
+    /// Record any currently non-existent directories along `dir` up to (not including) `stop_at`
+    /// before precreation runs so empty newly created nested `node_modules` / `@scope` ancestors
+    /// are cleaned up if extraction fails.
+    fn track_ancestors_if_new(&self, dir: &Path, stop_at: &Path) {
+        let mut curr = dir;
+        let mut missing = Vec::new();
+        while curr != stop_at && !curr.as_os_str().is_empty() {
+            if path_exists_or_reparse(curr) {
+                break;
+            }
+            missing.push(curr.to_path_buf());
+            match curr.parent() {
+                Some(parent) => curr = parent,
+                None => break,
+            }
+        }
+        if !missing.is_empty() {
+            let mut guard = self
+                .state
+                .created_ancestors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.extend(missing);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.state
+            .armed
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.state
+            .created_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.state
+            .created_ancestors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self
+            .state
+            .created_nm_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -5782,6 +5893,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
         }
 
+        let mut extraction_guard =
+            ExtractionCleanupGuard::with_nm_existed(&node_modules_dir, nm_existed_before);
+
         // Pre-create parent directories upfront only for local git:/file:/link packages;
         // registry packages handle their own directory precreation in `all_dirs` / `dirs_to_precreate`.
         {
@@ -5837,6 +5951,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 }
             }
             if !dirs_to_precreate.is_empty() {
+                for dir in &dirs_to_precreate {
+                    extraction_guard.track_ancestors_if_new(dir, &loc_base_dir);
+                }
                 let dir_refs: Vec<&Path> = dirs_to_precreate.iter().map(|p| p.as_path()).collect();
                 let _ = precreate_directories(dir_refs);
             }
@@ -5844,8 +5961,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
         let nm_clean_slate = tree_diff_opt.is_none()
             && !nm_existed_before;
-        let mut extraction_guard =
-            ExtractionCleanupGuard::with_nm_existed(&node_modules_dir, nm_existed_before);
         let mut lifecycle_nodes: Vec<LifecyclePackageNode> = Vec::new();
         let mut packages_to_download = Vec::new();
 
@@ -9540,6 +9655,13 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let t_missing_start = std::time::Instant::now();
             let node_modules_dir_v = rnpm_fs::to_verbatim_path(&node_modules_dir);
             let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
+            let pkg_existed_before_map: HashMap<String, bool> = missing_packs
+                .iter()
+                .map(|(_, pkg_key, ..)| {
+                    let pkg_path = loc_base_dir.join(pkg_key);
+                    (pkg_key.clone(), path_exists_or_reparse(&pkg_path))
+                })
+                .collect();
             let mut dirs_to_precreate = Vec::new();
             if !stage_into_pack_store_only {
                 for (_, pkg_key, ..) in &missing_packs {
@@ -9585,6 +9707,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     }
                 }
+                for dir in &dirs_to_precreate {
+                    extraction_guard.track_ancestors_if_new(dir, &loc_base_dir_v);
+                }
                 let dir_refs: Vec<&Path> = dirs_to_precreate.iter().map(|p| p.as_path()).collect();
                 let _ = precreate_directories(dir_refs);
             }
@@ -9620,6 +9745,11 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             for (idx, pkg_key, resolved_url, integrity_str, is_optional, has_bins_or_scripts) in
                 &missing_packs
             {
+                let cleanup_token = extraction_guard.worker_token();
+                let pkg_existed_before = pkg_existed_before_map
+                    .get(pkg_key)
+                    .copied()
+                    .unwrap_or(false);
                 let sem = Arc::clone(&semaphore);
                 let active_sem = Arc::clone(&active_semaphore);
                 let cpu_sem = Arc::clone(&cpu_semaphore);
@@ -9814,7 +9944,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let integrity_bg = integrity_str.clone();
                         let to_cache_bg = to_cache.clone();
                         let tokio_handle = tokio::runtime::Handle::current();
+                        let worker_cleanup_token = Arc::clone(&cleanup_token);
                         tokio::task::spawn_blocking(move || {
+                            let _hold_cleanup = worker_cleanup_token;
                             let decoded = rnpm_cache::PackStore::decode_package_tarball(&bytes, &pkg_target, &pkg_key_for_pack)
                                 .map_err(|e| anyhow!("{e}"))?;
                             drop(_cpu_permit);
@@ -10074,7 +10206,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             let is_write_err = e.to_string().starts_with("MATERIALIZE_WRITE_ERROR:");
                             if is_optional && !is_write_err {
                                 warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to decode {pkg_key}: {e}");
-                                if !stage_into_pack_store_only {
+                                if !stage_into_pack_store_only && !pkg_existed_before {
                                     let _ = rnpm_fs::remove_dir_all_safe(&pkg_target_cleanup);
                                 }
                                 return Ok(None);
@@ -13154,13 +13286,15 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 )
                 .with_context(|| format!("Failed to save updated {}", lockfile_path.display()))?;
 
-            // Persist hidden lockfile to node_modules/.package-lock.json
-            if self.options.project_dir.join("node_modules").is_dir() {
-                lockfile
-                    .save_hidden(&self.options.project_dir)
-                    .context("Failed to save hidden package-lock.json")?;
-            } else {
-                let _ = lockfile.save_hidden(&self.options.project_dir);
+            // Persist hidden lockfile to node_modules/.package-lock.json when node_modules exists.
+            // Skip only if node_modules does not exist; propagate errors on invalid paths (e.g. a file).
+            match std::fs::symlink_metadata(self.options.project_dir.join("node_modules")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    lockfile
+                        .save_hidden(&self.options.project_dir)
+                        .context("Failed to save hidden package-lock.json")?;
+                }
             }
         } else if self.options.package_lock_enabled()
             && !self.options.no_save

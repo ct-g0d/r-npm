@@ -1216,12 +1216,14 @@ impl PackagePack {
         }
 
         if !self.index.symlinks.is_empty() {
+            let abs_target =
+                std::path::absolute(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
             let links: Vec<(PathBuf, PathBuf)> = self
                 .index
                 .symlinks
                 .iter()
                 .map(|(link_rel, target_rel)| {
-                    (target_dir.join(link_rel), target_dir.join(target_rel))
+                    (abs_target.join(link_rel), abs_target.join(target_rel))
                 })
                 .collect();
             rnpm_fs::materialize_package_links(&links).map_err(std::io::Error::other)?;
@@ -1596,12 +1598,14 @@ impl PackagePack {
 
         // 3. Recreate symlinks if any
         if !self.index.symlinks.is_empty() {
+            let abs_target =
+                std::path::absolute(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
             let links: Vec<(PathBuf, PathBuf)> = self
                 .index
                 .symlinks
                 .iter()
                 .map(|(link_rel, target_rel)| {
-                    (target_dir.join(link_rel), target_dir.join(target_rel))
+                    (abs_target.join(link_rel), abs_target.join(target_rel))
                 })
                 .collect();
             rnpm_fs::materialize_package_links(&links).map_err(CacheError::Fs)?;

@@ -133,6 +133,96 @@ pub fn create_directory_link(link: &Path, target: &Path) -> Result<(), FsError> 
     create_junction(link, target)
 }
 
+#[cfg(windows)]
+fn unlink_file_preserving_readonly(path_v: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_DISPOSITION_INFO_EX: u32 = 21;
+    const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
+    const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+    const FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0010;
+
+    #[repr(C)]
+    struct FileDispositionInfoEx {
+        flags: u32,
+    }
+
+    extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *mut std::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn SetFileInformationByHandle(
+            hFile: *mut std::ffi::c_void,
+            FileInformationClass: u32,
+            lpFileInformation: *const std::ffi::c_void,
+            dwBufferSize: u32,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path_v.as_os_str().encode_wide().chain(Some(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let info = FileDispositionInfoEx {
+        flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            owned.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FileDispositionInfoEx>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let info_compat = FileDispositionInfoEx {
+        flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    let ok2 = unsafe {
+        SetFileInformationByHandle(
+            owned.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX,
+            &info_compat as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FileDispositionInfoEx>() as u32,
+        )
+    };
+    if ok2 != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Create a directory junction (if target is a directory) or a file hardlink/copy (if target is a file).
 pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
     let link_v = crate::path::to_verbatim_path(link);
@@ -145,18 +235,36 @@ pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
     if is_reparse_point_or_symlink(&link_v).unwrap_or(false) {
         let _ = remove_junction(&link_v);
     } else if let Ok(meta) = fs::symlink_metadata(&link_v) {
-        #[cfg(windows)]
-        {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(&link_v, perms);
-            }
-        }
         if meta.is_dir() {
+            #[cfg(windows)]
+            {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&link_v, perms);
+                }
+            }
             let _ = remove_dir_all_safe(&link_v);
         } else {
-            let _ = fs::remove_file(&link_v);
+            #[cfg(windows)]
+            {
+                // Preserve shared read-only attributes on hardlink targets by unlinking
+                // with FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE before falling back.
+                if meta.permissions().readonly() {
+                    if unlink_file_preserving_readonly(&link_v).is_err() {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(&link_v, perms);
+                        let _ = fs::remove_file(&link_v);
+                    }
+                } else {
+                    let _ = fs::remove_file(&link_v);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(&link_v);
+            }
         }
     }
 
@@ -216,12 +324,29 @@ pub fn materialize_package_links(
     if links.is_empty() {
         return Ok(());
     }
+    let norm_key = |p: &Path| -> std::path::PathBuf {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let cleaned = path_clean::clean(abs);
+        #[cfg(windows)]
+        {
+            std::path::PathBuf::from(cleaned.to_string_lossy().to_ascii_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            cleaned
+        }
+    };
     let mut pending: Vec<&(std::path::PathBuf, std::path::PathBuf)> = links.iter().collect();
     while !pending.is_empty() {
+        let pending_dests: std::collections::HashSet<std::path::PathBuf> =
+            pending.iter().map(|pair| norm_key(&pair.0)).collect();
         let mut deferred = Vec::new();
         let mut made_progress = false;
         for pair in pending {
-            if crate::path::to_verbatim_path(&pair.1).exists() {
+            let target_key = norm_key(&pair.1);
+            let target_is_pending_dest =
+                pending_dests.contains(&target_key) && target_key != norm_key(&pair.0);
+            if !target_is_pending_dest && crate::path::to_verbatim_path(&pair.1).exists() {
                 create_link_or_copy(&pair.0, &pair.1)?;
                 made_progress = true;
             } else {

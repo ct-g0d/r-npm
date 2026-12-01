@@ -2506,6 +2506,8 @@ impl crate::Installer {
         let writer_cfg = std::sync::Arc::new(rnpm_fs::determine_writer_config(&project, None));
         let mut added = 0usize;
         let mut lifecycle_nodes = Vec::new();
+        let store_cleanup_targets =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
         {
             let sem = std::sync::Arc::clone(&self.io_semaphore);
             let cache = self.cache().clone();
@@ -2526,12 +2528,20 @@ impl crate::Installer {
                 let registry_client = registry_client.clone();
                 let writer_cfg = std::sync::Arc::clone(&writer_cfg);
                 let proj = project.clone();
+                let cleanup_targets = std::sync::Arc::clone(&store_cleanup_targets);
 
                 join_set.spawn(async move {
                     let _permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
                     let mut was_added = false;
                     let dest_v = rnpm_fs::to_verbatim_path(&dest);
                     if !dest_v.join("package.json").is_file() {
+                        let existed_before = std::fs::symlink_metadata(&dest_v).is_ok();
+                        if !existed_before {
+                            cleanup_targets
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(dest.clone());
+                        }
                         let bytes = match preloaded_bytes {
                             Some(b) => b,
                             None => match fetch_tarball_parts(
@@ -2565,6 +2575,9 @@ impl crate::Installer {
                                     "Failed to extract optional store package {}: {e}; skipping",
                                     entry_hoisted
                                 );
+                                if !existed_before {
+                                    let _ = rnpm_fs::remove_dir_all_safe(&dest);
+                                }
                                 return Ok(None);
                             }
                             Err(e) => return Err(anyhow!("Failed to extract {}: {e}", entry_hoisted)),
@@ -2597,17 +2610,45 @@ impl crate::Installer {
                 });
             }
 
+            // Drain all spawned unpack workers before returning or cleaning up so no
+            // background worker keeps writing into `.store` after an error.
+            let mut first_err: Option<anyhow::Error> = None;
             while let Some(res) = join_set.join_next().await {
-                if let Some((was_added, node_opt)) =
-                    res.map_err(|e| anyhow!("Isolated store unpack task panicked: {e}"))??
-                {
-                    if was_added {
-                        added += 1;
+                match res {
+                    Ok(Ok(Some((was_added, node_opt)))) => {
+                        if was_added {
+                            added += 1;
+                        }
+                        if let Some(node) = node_opt {
+                            lifecycle_nodes.push(node);
+                        }
                     }
-                    if let Some(node) = node_opt {
-                        lifecycle_nodes.push(node);
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(anyhow!("Isolated store unpack task panicked: {e}"));
+                        }
                     }
                 }
+            }
+            if let Some(err) = first_err {
+                let mut targets = store_cleanup_targets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                targets.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+                targets.dedup();
+                for target in targets.drain(..) {
+                    let _ = rnpm_fs::remove_dir_all_safe(&target);
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                }
+                return Err(err);
             }
         }
 
