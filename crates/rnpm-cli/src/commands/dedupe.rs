@@ -18,6 +18,9 @@ pub(crate) async fn run_dedupe(
     let mut install_report: Option<rnpm_install::ReifyReport> = None;
     let mut install_lockfile: Option<rnpm_lockfile::LockfileV3> = None;
     if needs_reify {
+        if !dry_run {
+            rnpm_install::dedupe::preflight_lockfile_writable(&current_dir)?;
+        }
         let mut installer = Installer::new(InstallOptions {
             project_dir: current_dir.clone(),
             dry_run,

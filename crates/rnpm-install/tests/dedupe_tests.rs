@@ -1524,3 +1524,253 @@ fn test_dedupe_updates_and_validates_hidden_lockfile_without_root_lockfile() {
         .is_none());
     assert!(updated_hidden.get_package("node_modules/d").is_some());
 }
+
+#[test]
+fn test_stale_hidden_lockfile_does_not_override_live_disk_requirement() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    let a_dir = root.join("node_modules/a");
+    let root_foo = root.join("node_modules/foo");
+    let nested_foo = a_dir.join("node_modules/foo");
+    fs::create_dir_all(&root_foo).unwrap();
+    fs::create_dir_all(&nested_foo).unwrap();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"stale-hidden","version":"1.0.0","dependencies":{"a":"^1.0.0","foo":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    // On disk, `a` requires foo@^2.0.0 and has nested foo@2.0.0
+    fs::write(
+        a_dir.join("package.json"),
+        r#"{"name":"a","version":"1.0.0","dependencies":{"foo":"^2.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root_foo.join("package.json"),
+        r#"{"name":"foo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        nested_foo.join("package.json"),
+        r#"{"name":"foo","version":"2.0.0"}"#,
+    )
+    .unwrap();
+
+    // Stale hidden lockfile still claims `a` wants foo@^1.0.0
+    let mut hidden = LockfileV3::new("stale-hidden", Some("1.0.0".to_string()));
+    hidden.insert_package(
+        "node_modules/a",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            dependencies: Some(BTreeMap::from([("foo".into(), "^1.0.0".into())])),
+            ..Default::default()
+        },
+    );
+    hidden.insert_package(
+        "node_modules/foo",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        },
+    );
+    hidden.insert_package(
+        "node_modules/a/node_modules/foo",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        },
+    );
+    hidden.save_hidden(root).unwrap();
+
+    let summary = execute_dedupe(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+
+    assert!(
+        summary.removed_packages.is_empty(),
+        "stale hidden lockfile must not cause deletion of nested foo@2.0.0 required by live disk range ^2.0.0"
+    );
+    assert!(nested_foo.join("package.json").exists());
+}
+
+#[test]
+fn test_hoist_with_surviving_descendant_under_nested_duplicate_matches_dry_run_and_real() {
+    let build_tree = |root: &std::path::Path| {
+        let p1 = root.join("node_modules/p1");
+        let p2 = root.join("node_modules/p2");
+        let outer1 = p1.join("node_modules/outer");
+        let outer2 = p2.join("node_modules/outer");
+        let root_bar = root.join("node_modules/bar");
+        let nested_bar = outer1.join("node_modules/bar");
+        let nested_baz = nested_bar.join("node_modules/baz");
+        for d in [&outer2, &root_bar, &nested_baz] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"hoist-desc","version":"1.0.0","dependencies":{"p1":"^1.0.0","p2":"^1.0.0","bar":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            p1.join("package.json"),
+            r#"{"name":"p1","version":"1.0.0","dependencies":{"outer":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            p2.join("package.json"),
+            r#"{"name":"p2","version":"1.0.0","dependencies":{"outer":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            outer1.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0","dependencies":{"bar":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            outer2.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root_bar.join("package.json"),
+            r#"{"name":"bar","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            nested_bar.join("package.json"),
+            r#"{"name":"bar","version":"1.0.0","dependencies":{"baz":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            nested_baz.join("package.json"),
+            r#"{"name":"baz","version":"1.0.0"}"#,
+        )
+        .unwrap();
+    };
+
+    let tmp_dry = tempdir().unwrap();
+    build_tree(tmp_dry.path());
+    let dry_exec = rnpm_install::dedupe::execute_dedupe_with_report(&DedupeOptions {
+        project_dir: tmp_dry.path().to_path_buf(),
+        dry_run: true,
+        packages: vec![],
+    })
+    .unwrap();
+
+    let tmp_real = tempdir().unwrap();
+    build_tree(tmp_real.path());
+    let real_exec = rnpm_install::dedupe::execute_dedupe_with_report(&DedupeOptions {
+        project_dir: tmp_real.path().to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+
+    // `outer1` hoists to `node_modules/outer`, carrying `bar` + surviving child `baz`!
+    assert!(tmp_real.path().join("node_modules/outer/node_modules/bar/node_modules/baz/package.json").exists());
+    assert_eq!(dry_exec.summary.actions.len(), real_exec.summary.actions.len());
+    assert_eq!(dry_exec.report.inventory, real_exec.report.inventory);
+    assert_eq!(dry_exec.report.changes.len(), real_exec.report.changes.len());
+}
+
+#[test]
+fn test_dedupe_bin_shim_preserves_sibling_owner_and_existing_root_shim() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Case 1: Deleting nested duplicate `dup` must NOT remove shared shim owned by surviving sibling `owner`.
+    let p = root.join("node_modules/p");
+    let p_owner = p.join("node_modules/owner");
+    let p_dup = p.join("node_modules/dup");
+    let root_dup = root.join("node_modules/dup");
+    let p_bin = p.join("node_modules/.bin");
+    for d in [&p_owner, &p_dup, &root_dup, &p_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"shim-own","version":"1.0.0","dependencies":{"p":"^1.0.0","dup":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        p.join("package.json"),
+        r#"{"name":"p","version":"1.0.0","dependencies":{"owner":"^1.0.0","dup":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        p_owner.join("package.json"),
+        r#"{"name":"owner","version":"1.0.0","bin":{"shared-cli":"./cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(p_owner.join("cli.js"), "#!/usr/bin/env node\nconsole.log('owner');\n").unwrap();
+    fs::write(
+        p_dup.join("package.json"),
+        r#"{"name":"dup","version":"1.0.0","bin":{"shared-cli":"./dup.js"}}"#,
+    )
+    .unwrap();
+    fs::write(p_dup.join("dup.js"), "#!/usr/bin/env node\nconsole.log('dup');\n").unwrap();
+    fs::write(
+        root_dup.join("package.json"),
+        r#"{"name":"dup","version":"1.0.0","bin":{"shared-cli":"./dup.js"}}"#,
+    )
+    .unwrap();
+    fs::write(root_dup.join("dup.js"), "#!/usr/bin/env node\nconsole.log('root-dup');\n").unwrap();
+
+    // Install `shared-cli` shim pointing to `owner` (not `dup`)
+    rnpm_shim::create_shims_with_force(&p_bin, "shared-cli", "../owner/cli.js", true).unwrap();
+
+    // Case 2: Hoisting `hoistme` must NOT overwrite an already-existing root shim `root-cli`
+    let h1 = root.join("node_modules/h1/node_modules/hoistme");
+    let h2 = root.join("node_modules/h2/node_modules/hoistme");
+    let root_bin = root.join("node_modules/.bin");
+    for d in [&h1, &h2, &root_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        root.join("node_modules/h1/package.json"),
+        r#"{"name":"h1","version":"1.0.0","dependencies":{"hoistme":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("node_modules/h2/package.json"),
+        r#"{"name":"h2","version":"1.0.0","dependencies":{"hoistme":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    for h in [&h1, &h2] {
+        fs::write(
+            h.join("package.json"),
+            r#"{"name":"hoistme","version":"1.0.0","bin":{"root-cli":"./h.js"}}"#,
+        )
+        .unwrap();
+        fs::write(h.join("h.js"), "#!/usr/bin/env node\nconsole.log('hoistme');\n").unwrap();
+    }
+    rnpm_shim::create_shims_with_force(&root_bin, "root-cli", "../existing-owner/bin.js", true)
+        .unwrap();
+    let orig_root_shim = fs::read_to_string(root_bin.join("root-cli")).unwrap();
+
+    let summary = execute_dedupe(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+    assert!(!summary.removed_packages.is_empty());
+    assert!(!summary.hoisted_packages.is_empty());
+
+    // Surviving sibling's `shared-cli` shim must still exist
+    assert!(
+        p_bin.join("shared-cli").exists(),
+        "deleting duplicate must preserve shared shim owned by surviving sibling"
+    );
+    // Existing root `root-cli` shim must NOT be overwritten
+    assert_eq!(
+        fs::read_to_string(root_bin.join("root-cli")).unwrap(),
+        orig_root_shim,
+        "hoisting must not overwrite an existing root shim when force=false"
+    );
+}

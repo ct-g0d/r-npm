@@ -13024,15 +13024,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         dedupe::execute_dedupe(&opts)
     }
 
-    /// Single-scan deduplication returning summary, derived `ReifyReport`, and lockfile.
-    pub fn dedupe_with_report(&self, options: &DedupeOptions) -> Result<DedupeExecution> {
-        let mut opts = options.clone();
-        if opts.project_dir.as_os_str().is_empty() || opts.project_dir == Path::new(".") {
-            opts.project_dir = self.options.project_dir.clone();
-        }
-        dedupe::execute_dedupe_with_report(&opts)
-    }
-
     /// Inspects and reports duplicate packages without modifying the filesystem or lockfile.
     pub fn find_dupes(&self, options: &DedupeOptions) -> Result<DedupeSummary> {
         let mut opts = options.clone();

@@ -316,8 +316,54 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn shim_belongs_to_target(bin_dir: &Path, bin_name: &str, expected_rel: &str) -> bool {
+    let expected_posix = expected_rel.replace('\\', "/");
+    let expected_win = expected_posix.replace('/', "\\");
+    let check_file = |path: &Path| -> Option<bool> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() {
+            let link_target = std::fs::read_link(path).ok()?;
+            let link_str = link_target.to_string_lossy().replace('\\', "/");
+            let norm_link = link_str.trim_start_matches("./");
+            let norm_exp = expected_posix.trim_start_matches("./");
+            return Some(norm_link == norm_exp || norm_link.ends_with(&format!("/{norm_exp}")));
+        }
+        let content = std::fs::read_to_string(path).ok()?;
+        Some(content.contains(&expected_posix) || content.contains(&expected_win))
+    };
+
+    if let Some(matched) = check_file(&bin_dir.join(bin_name)) {
+        return matched;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(matched) = check_file(&bin_dir.join(format!("{bin_name}.cmd"))) {
+            return matched;
+        }
+        if let Some(matched) = check_file(&bin_dir.join(format!("{bin_name}.ps1"))) {
+            return matched;
+        }
+    }
+    false
+}
+
+fn shim_exists_in_bin_dir(bin_dir: &Path, bin_name: &str) -> bool {
+    if std::fs::symlink_metadata(bin_dir.join(bin_name)).is_ok() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if std::fs::symlink_metadata(bin_dir.join(format!("{bin_name}.cmd"))).is_ok()
+            || std::fs::symlink_metadata(bin_dir.join(format!("{bin_name}.ps1"))).is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Removes `.bin` shims belonging to `pkg_dir` from its enclosing `node_modules/.bin`,
-/// and cleans up the `.bin` directory if it becomes empty.
+/// preserving shims owned by other surviving packages, and cleans up `.bin` if empty.
 fn remove_package_bin_shims(
     pkg_dir: &Path,
     root_bin_dir: &Path,
@@ -328,7 +374,11 @@ fn remove_package_bin_shims(
         return;
     }
     let enclosing_bin_dir = crate::link::find_enclosing_bin_dir(pkg_dir, root_bin_dir, root_nm_dir);
-    for (bin_name, _) in bin_entries {
+    for (bin_name, script_rel) in bin_entries {
+        let expected_rel = crate::link::compute_bin_target_rel(pkg_dir, &enclosing_bin_dir, script_rel);
+        if !shim_belongs_to_target(&enclosing_bin_dir, bin_name, &expected_rel) {
+            continue;
+        }
         let _ = std::fs::remove_file(enclosing_bin_dir.join(bin_name));
         #[cfg(windows)]
         {
@@ -345,7 +395,8 @@ fn remove_package_bin_shims(
     }
 }
 
-/// Creates `.bin` shims for a hoisted package in its enclosing `node_modules/.bin`.
+/// Creates `.bin` shims for a hoisted package in its enclosing `node_modules/.bin`,
+/// preserving any already-existing shim when `force = false`.
 fn install_package_bin_shims(
     pkg_dir: &Path,
     root_bin_dir: &Path,
@@ -358,6 +409,15 @@ fn install_package_bin_shims(
     let enclosing_bin_dir = crate::link::find_enclosing_bin_dir(pkg_dir, root_bin_dir, root_nm_dir);
     std::fs::create_dir_all(&enclosing_bin_dir)?;
     for (bin_name, script_rel) in bin_entries {
+        if shim_exists_in_bin_dir(&enclosing_bin_dir, bin_name) {
+            tracing::debug!(
+                "Preserving existing bin shim '{}' in {} while hoisting {}",
+                bin_name,
+                enclosing_bin_dir.display(),
+                pkg_dir.display()
+            );
+            continue;
+        }
         let target_rel = crate::link::compute_bin_target_rel(pkg_dir, &enclosing_bin_dir, script_rel);
         let _ = rnpm_shim::normalize_shebang(&pkg_dir.join(script_rel));
         if let Err(err) =
@@ -620,6 +680,21 @@ fn check_lockfile_target_writable(path: &Path) -> Result<()> {
     }
 }
 
+/// Preflight check verifying project/hidden lockfiles are writable before mutating `node_modules`.
+pub fn preflight_lockfile_writable(project_dir: &Path) -> Result<()> {
+    let (lockfile_path, _) = crate::resolve_lockfile_path(project_dir);
+    if lockfile_path.exists() {
+        check_lockfile_target_writable(&lockfile_path)?;
+    } else {
+        check_lockfile_target_writable(&project_dir.join("package-lock.json"))?;
+    }
+    let hidden_lockfile_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+    if hidden_lockfile_path.exists() {
+        check_lockfile_target_writable(&hidden_lockfile_path)?;
+    }
+    Ok(())
+}
+
 /// O(depth) path remapper checking hoisted package boundaries deepest-to-shallowest.
 fn remap_path<'a>(orig: &'a str, remaps: &HashMap<String, String>) -> Cow<'a, str> {
     if remaps.is_empty() {
@@ -646,20 +721,6 @@ fn remap_path<'a>(orig: &'a str, remaps: &HashMap<String, String>) -> Cow<'a, st
     }
 }
 
-fn is_moved_by_hoist(path: &str, hoisted: &HashSet<&str>) -> bool {
-    if hoisted.is_empty() {
-        return false;
-    }
-    let mut cur = path;
-    while !cur.is_empty() {
-        if hoisted.contains(cur) {
-            return true;
-        }
-        cur = get_parent_location(cur);
-    }
-    false
-}
-
 fn propagate_surviving_ancestors<'a>(
     start_path: &'a str,
     hoisted: &HashSet<&str>,
@@ -668,9 +729,6 @@ fn propagate_surviving_ancestors<'a>(
     dropped: &mut [bool],
     worklist: &mut VecDeque<usize>,
 ) {
-    if is_moved_by_hoist(start_path, hoisted) {
-        return;
-    }
     let mut cur = get_parent_location(start_path);
     while !cur.is_empty() {
         if hoisted.contains(cur) {
@@ -953,9 +1011,18 @@ pub fn execute_dedupe_with_report(options: &DedupeOptions) -> Result<DedupeExecu
     let mut scratch_buf = String::with_capacity(128);
 
     {
+        // Only trust hidden lockfile incoming specs when the hidden lockfile matches the scanned
+        // on-disk tree; live on-disk manifest ranges ALWAYS take precedence over stale metadata.
+        let hidden_matches_disk = hidden_lockfile.as_ref().is_some_and(|hl| {
+            installed_map.iter().all(|(loc, pkg)| {
+                hl.packages
+                    .get(loc)
+                    .is_none_or(|locked| locked.version == pkg.version)
+            })
+        });
         let incoming_specs_by_target = lockfile
             .as_ref()
-            .or(hidden_lockfile.as_ref())
+            .or_else(|| hidden_matches_disk.then_some(hidden_lockfile.as_ref()).flatten())
             .map(build_incoming_specs_by_target);
 
         let get_req_range = |parent: &str, dep: &str| -> Option<&str> {
@@ -963,6 +1030,32 @@ pub fn execute_dedupe_with_report(options: &DedupeOptions) -> Result<DedupeExecu
                 .get(parent)
                 .and_then(|m| m.get(dep))
                 .map(|s| s.as_str())
+        };
+
+        let satisfies_consumers = |nested: &InstalledPackage,
+                                   dep_name: &str,
+                                   cand_ver: &str,
+                                   cand_parsed: Option<&Version>,
+                                   range_cache: &mut RangeCache|
+         -> bool {
+            let live_req = get_req_range(&nested.parent_path, dep_name);
+            if let Some(req_range) = live_req {
+                if !range_cache.matches(cand_ver, cand_parsed, req_range) {
+                    return false;
+                }
+            }
+            if let Some(ref incoming_map) = incoming_specs_by_target {
+                let incoming = incoming_map
+                    .get(nested.path.as_str())
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                if !incoming.is_empty() {
+                    return incoming
+                        .iter()
+                        .all(|spec| range_cache.matches(cand_ver, cand_parsed, spec));
+                }
+            }
+            live_req.is_some()
         };
 
         // 5. Evaluate deduplication opportunities for duplicated packages
@@ -998,28 +1091,13 @@ pub fn execute_dedupe_with_report(options: &DedupeOptions) -> Result<DedupeExecu
                     }
                     let nested = &installed_map[nested_path];
 
-                    let satisfies = if let Some(ref incoming_map) = incoming_specs_by_target {
-                        let incoming = incoming_map
-                            .get(nested.path.as_str())
-                            .map(|v| v.as_slice())
-                            .unwrap_or(&[]);
-
-                        if incoming.is_empty() {
-                            if let Some(req_range) = get_req_range(&nested.parent_path, &pkg_name) {
-                                range_cache.matches(root_ver, root_parsed, req_range)
-                            } else {
-                                false
-                            }
-                        } else {
-                            incoming
-                                .iter()
-                                .all(|spec| range_cache.matches(root_ver, root_parsed, spec))
-                        }
-                    } else if let Some(req_range) = get_req_range(&nested.parent_path, &pkg_name) {
-                        range_cache.matches(root_ver, root_parsed, req_range)
-                    } else {
-                        false
-                    };
+                    let satisfies = satisfies_consumers(
+                        nested,
+                        &pkg_name,
+                        root_ver,
+                        root_parsed,
+                        &mut range_cache,
+                    );
 
                     if satisfies
                         && !is_shadowed_by_ancestor(
@@ -1165,37 +1243,16 @@ pub fn execute_dedupe_with_report(options: &DedupeOptions) -> Result<DedupeExecu
                     }
 
                     let cand_parsed = cand.parsed_version.as_ref();
-                    let all_satisfied = if let Some(ref incoming_map) = incoming_specs_by_target {
-                        instance_paths.iter().all(|nested_path| {
-                            let nested = &installed_map[nested_path];
-                            let incoming = incoming_map
-                                .get(nested.path.as_str())
-                                .map(|v| v.as_slice())
-                                .unwrap_or(&[]);
-                            if incoming.is_empty() {
-                                if let Some(req_range) =
-                                    get_req_range(&nested.parent_path, &pkg_name)
-                                {
-                                    range_cache.matches(cand_ver, cand_parsed, req_range)
-                                } else {
-                                    false
-                                }
-                            } else {
-                                incoming
-                                    .iter()
-                                    .all(|spec| range_cache.matches(cand_ver, cand_parsed, spec))
-                            }
-                        })
-                    } else {
-                        instance_paths.iter().all(|nested_path| {
-                            let nested = &installed_map[nested_path];
-                            if let Some(req_range) = get_req_range(&nested.parent_path, &pkg_name) {
-                                range_cache.matches(cand_ver, cand_parsed, req_range)
-                            } else {
-                                false
-                            }
-                        })
-                    };
+                    let all_satisfied = instance_paths.iter().all(|nested_path| {
+                        let nested = &installed_map[nested_path];
+                        satisfies_consumers(
+                            nested,
+                            &pkg_name,
+                            cand_ver,
+                            cand_parsed,
+                            &mut range_cache,
+                        )
+                    });
 
                     if all_satisfied {
                         chosen = Some(cand);
