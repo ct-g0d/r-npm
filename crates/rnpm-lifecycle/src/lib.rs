@@ -3215,7 +3215,9 @@ pub(crate) fn create_shell_command(ctx: &LifecycleContext) -> Command {
 }
 
 /// Spawns `cmd` inside a pre-created Windows Job Object using `CREATE_SUSPENDED` (plus
-/// `CREATE_NO_WINDOW` when output is captured or the parent process has no console window).
+/// `CREATE_NO_WINDOW` only when the parent process has no console window, so children with
+/// inherited stdin never lose their parent console handle while headless runs never flash
+/// a console popup).
 /// Note: `CommandExt::creation_flags` replaces any previously set flags on `cmd`.
 /// Assigns the process to the Job Object before resuming its primary thread so fast scripts cannot
 /// spawn grandchildren outside the Job Object. Fails closed if assignment or thread resume fails.
@@ -3223,13 +3225,12 @@ pub(crate) fn create_shell_command(ctx: &LifecycleContext) -> Command {
 pub(crate) fn spawn_contained_command_with_guard(
     cmd: &mut Command,
     guard: &process_guard::ProcessTreeGuard,
-    inherit_console: bool,
     context_label: &str,
 ) -> Result<std::process::Child> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
 
-    let flags = if inherit_console && process_guard::has_console_window() {
+    let flags = if process_guard::has_console_window() {
         process_guard::CREATE_SUSPENDED
     } else {
         process_guard::CREATE_SUSPENDED | process_guard::CREATE_NO_WINDOW
@@ -3264,12 +3265,11 @@ pub(crate) fn spawn_contained_command_with_guard(
 }
 
 /// Spawns `cmd` under process-tree containment (Windows suspended Job Object attachment with
-/// `CREATE_NO_WINDOW` unless inheriting an existing parent console, or Unix process-group
+/// `CREATE_NO_WINDOW` only when the parent has no console window, or Unix process-group
 /// tracking via `cmd.process_group(0)`).
 fn spawn_contained_command(
     cmd: &mut Command,
     active_process_limit: Option<u32>,
-    inherit_console: bool,
     context_label: &str,
 ) -> Result<(std::process::Child, process_guard::ProcessTreeGuard)> {
     #[cfg(windows)]
@@ -3278,17 +3278,11 @@ fn spawn_contained_command(
             .ok_or_else(|| {
                 anyhow::anyhow!("Failed to create Windows Job Object for {context_label}")
             })?;
-        let child = spawn_contained_command_with_guard(
-            cmd,
-            &guard,
-            inherit_console,
-            context_label,
-        )?;
+        let child = spawn_contained_command_with_guard(cmd, &guard, context_label)?;
         Ok((child, guard))
     }
     #[cfg(not(windows))]
     {
-        let _ = inherit_console;
         let guard = process_guard::ProcessTreeGuard::new_with_limits(active_process_limit)
             .ok_or_else(|| {
                 anyhow::anyhow!("Failed to create process tree guard for {context_label}")
@@ -3358,8 +3352,7 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
     cmd.envs(env);
     cmd.stdin(std::process::Stdio::inherit());
 
-    let inherit_console = !(ctx.capture_output && !ctx.foreground_scripts);
-    if !inherit_console {
+    if ctx.capture_output && !ctx.foreground_scripts {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
     } else {
@@ -3370,7 +3363,6 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
     let (mut child, guard) = spawn_contained_command(
         &mut cmd,
         ctx.sandbox_policy.max_active_processes,
-        inherit_console,
         &format!("lifecycle script for {}", ctx.package_name),
     )?;
 
@@ -3562,8 +3554,7 @@ where
     cmd.envs(env);
     cmd.stdin(std::process::Stdio::inherit());
 
-    let inherit_console = !(ctx.capture_output && !ctx.foreground_scripts);
-    if !inherit_console {
+    if ctx.capture_output && !ctx.foreground_scripts {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
     } else {
@@ -3574,7 +3565,6 @@ where
     let (mut child, guard) = spawn_contained_command(
         &mut cmd,
         ctx.sandbox_policy.max_active_processes,
-        inherit_console,
         &format!("lifecycle script for {}", ctx.package_name),
     )?;
     let guard = Arc::new(guard);
@@ -4238,7 +4228,6 @@ pub fn execute_binary(
     let (mut child, guard) = spawn_contained_command(
         &mut cmd,
         None,
-        true,
         &format!("binary '{}'", binary_path.display()),
     )?;
 
@@ -4298,7 +4287,6 @@ where
     let (mut child, guard) = spawn_contained_command(
         &mut cmd,
         None,
-        true,
         &format!("binary '{}'", binary_path.display()),
     )?;
     let guard = Arc::new(guard);
@@ -4445,7 +4433,9 @@ pub async fn execute_topological_with_abort(
         return Ok(());
     }
 
-    let root_config = Arc::new(get_trusted_config().unwrap_or_else(|| {
+    let trusted_cfg = get_trusted_config();
+    let reused_trusted = trusted_cfg.is_some();
+    let root_config = Arc::new(trusted_cfg.unwrap_or_else(|| {
         rnpm_config::Config::load(Some(&opts.root_dir)).unwrap_or_default()
     }));
     let base_env = Arc::new(ScriptBaseEnv::build(
@@ -4466,13 +4456,15 @@ pub async fn execute_topological_with_abort(
         .await?;
     }
     if has_root_hooks {
-        execute_root_hooks_with_shared_env(
-            root_manifest,
-            opts,
-            abort_rx,
-            Some((root_config.as_ref(), base_env.as_ref())),
-        )
-        .await?;
+        // Reuse the precomputed env when the caller supplied a trusted config or no
+        // dependency hooks ran; otherwise reload so `.npmrc` changes written by a
+        // dependency hook are visible to root hooks.
+        let root_shared = if reused_trusted || !has_dep_hooks {
+            Some((root_config.as_ref(), base_env.as_ref()))
+        } else {
+            None
+        };
+        execute_root_hooks_with_shared_env(root_manifest, opts, abort_rx, root_shared).await?;
     }
     Ok(())
 }

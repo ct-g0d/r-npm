@@ -1700,7 +1700,6 @@ fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
     let res = spawn_contained_command_with_guard(
         &mut cmd,
         &process_guard::ProcessTreeGuard::with_invalid_handle_for_test(),
-        false,
         "test suspended fail-closed",
     );
     let err = res.expect_err("Job Object assignment failure must fail closed");
@@ -1743,7 +1742,6 @@ fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
     let mut occupant = spawn_contained_command_with_guard(
         &mut occupant_cmd,
         &guard_limit_1,
-        false,
         "occupant-pkg",
     )
     .expect("First process should fit within ActiveProcessLimit=1");
@@ -1757,7 +1755,6 @@ fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
     let res_second = spawn_contained_command_with_guard(
         &mut second_cmd,
         &guard_limit_1,
-        false,
         "second-pkg",
     );
 
@@ -1775,7 +1772,7 @@ fn test_windows_suspended_spawn_job_assignment_failure_fails_closed() {
 }
 
 #[test]
-fn test_build_process_env_precomputed_skips_config_load() {
+fn test_build_process_env_precomputed_applies_overrides_and_scrubs_credentials() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let pkg_dir = root.join("pkg-with-npmrc");
@@ -1813,6 +1810,62 @@ fn test_build_process_env_precomputed_skips_config_load() {
     assert!(
         !env.contains_key("//registry.npmjs.org/:_authToken"),
         "precomputed_env must still scrub sensitive credential keys"
+    );
+}
+
+#[tokio::test]
+async fn test_topological_root_hook_reloads_npmrc_written_by_dependency_hook() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dep_dir = root.join("node_modules").join("dep-writes-npmrc");
+    std::fs::create_dir_all(&dep_dir).unwrap();
+
+    let npmrc_path = root.join(".npmrc");
+    let out_path = root.join("root_fetch_retries.txt");
+    let npmrc_fwd = npmrc_path.to_string_lossy().replace('\\', "/");
+    let out_fwd = out_path.to_string_lossy().replace('\\', "/");
+
+    let mut dep_manifest = Manifest::default();
+    dep_manifest.name = Some("dep-writes-npmrc".to_string());
+    dep_manifest.version = Some("1.0.0".to_string());
+    dep_manifest.scripts.insert(
+        "postinstall".to_string(),
+        format!("node -e \"require('fs').writeFileSync('{npmrc_fwd}', 'fetch-retries=99\\n')\""),
+    );
+
+    let mut root_manifest = Manifest::default();
+    root_manifest.name = Some("root-app".to_string());
+    root_manifest.version = Some("1.0.0".to_string());
+    root_manifest.scripts.insert(
+        "postinstall".to_string(),
+        format!(
+            "node -e \"require('fs').writeFileSync('{out_fwd}', process.env.npm_config_fetch_retries || '')\""
+        ),
+    );
+
+    let nodes = vec![LifecyclePackageNode {
+        package_path: "node_modules/dep-writes-npmrc".to_string(),
+        disk_path: dep_dir,
+        manifest: dep_manifest,
+        dependencies: vec![],
+        source: PackageSource::Registry,
+        optional: false,
+    }];
+
+    let opts = LifecycleOptions {
+        root_dir: root.to_path_buf(),
+        ..Default::default()
+    };
+
+    execute_topological_with_abort(&nodes, &root_manifest, &opts, None)
+        .await
+        .expect("topological execution should succeed");
+
+    let recorded = std::fs::read_to_string(&out_path).unwrap_or_default();
+    assert_eq!(
+        recorded.trim(),
+        "99",
+        "root hook must see .npmrc written by a dependency hook when no trusted config was supplied"
     );
 }
 
