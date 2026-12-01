@@ -71,9 +71,28 @@ struct DnsCacheEntry {
     expires_at: Instant,
 }
 
+enum DnsFlightOutcome {
+    Resolved(Arc<[SocketAddr]>),
+    Failed { message: String },
+}
+
+struct DnsFlight {
+    notify: Notify,
+    outcome: Mutex<Option<DnsFlightOutcome>>,
+}
+
+impl DnsFlight {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            outcome: Mutex::new(None),
+        }
+    }
+}
+
 struct DnsState {
     cache: HashMap<String, DnsCacheEntry>,
-    inflight: HashMap<String, Arc<Notify>>,
+    inflight: HashMap<String, Arc<DnsFlight>>,
 }
 
 impl DnsState {
@@ -87,21 +106,21 @@ impl DnsState {
 
 enum DnsFlightStep {
     Cached(Arc<[SocketAddr]>),
-    Leader(Arc<Notify>),
-    Wait(Arc<Notify>),
+    Leader(Arc<DnsFlight>),
+    Wait(Arc<DnsFlight>),
 }
 
 struct DnsLeaderGuard<'a> {
     pool: &'a Http1Pool,
     key: String,
-    notify: Arc<Notify>,
+    flight: Arc<DnsFlight>,
     finished: bool,
 }
 
 impl Drop for DnsLeaderGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.pool.finish_dns_flight(&self.key, &self.notify, None);
+            self.pool.finish_dns_flight(&self.key, &self.flight, None);
         }
     }
 }
@@ -307,12 +326,12 @@ impl Http1Pool {
     fn finish_dns_flight(
         &self,
         key: &str,
-        notify: &Arc<Notify>,
-        resolved: Option<Arc<[SocketAddr]>>,
+        flight: &Arc<DnsFlight>,
+        outcome: Option<DnsFlightOutcome>,
     ) {
         {
             let mut guard = self.dns.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(addrs) = resolved {
+            if let Some(DnsFlightOutcome::Resolved(ref addrs)) = outcome {
                 if !addrs.is_empty() {
                     if guard.cache.len() >= 256 && !guard.cache.contains_key(key) {
                         if let Some(first) = guard.cache.keys().next().cloned() {
@@ -322,21 +341,25 @@ impl Http1Pool {
                     guard.cache.insert(
                         key.to_owned(),
                         DnsCacheEntry {
-                            addrs,
+                            addrs: Arc::clone(addrs),
                             expires_at: Instant::now() + DNS_CACHE_TTL,
                         },
                     );
                 }
             }
+            if let Some(out) = outcome {
+                let mut slot = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(out);
+            }
             if guard
                 .inflight
                 .get(key)
-                .is_some_and(|curr| Arc::ptr_eq(curr, notify))
+                .is_some_and(|curr| Arc::ptr_eq(curr, flight))
             {
                 guard.inflight.remove(key);
             }
         }
-        notify.notify_waiters();
+        flight.notify.notify_waiters();
     }
 
     async fn resolve_dns_with<F, Fut>(
@@ -381,19 +404,19 @@ impl Http1Pool {
 
                 if let Some(addrs) = cached {
                     DnsFlightStep::Cached(addrs)
-                } else if let Some(notify) = guard.inflight.get(key) {
-                    DnsFlightStep::Wait(Arc::clone(notify))
+                } else if let Some(flight) = guard.inflight.get(key) {
+                    DnsFlightStep::Wait(Arc::clone(flight))
                 } else {
-                    let notify = Arc::new(Notify::new());
-                    guard.inflight.insert(key.to_owned(), Arc::clone(&notify));
-                    DnsFlightStep::Leader(notify)
+                    let flight = Arc::new(DnsFlight::new());
+                    guard.inflight.insert(key.to_owned(), Arc::clone(&flight));
+                    DnsFlightStep::Leader(flight)
                 }
             };
 
             match step {
                 DnsFlightStep::Cached(addrs) => return Ok(addrs),
-                DnsFlightStep::Wait(notify) => {
-                    let mut notified = std::pin::pin!(notify.notified());
+                DnsFlightStep::Wait(flight) => {
+                    let mut notified = std::pin::pin!(flight.notify.notified());
                     notified.as_mut().enable();
 
                     let still_inflight = {
@@ -406,14 +429,12 @@ impl Http1Pool {
                         guard
                             .inflight
                             .get(key)
-                            .is_some_and(|curr| Arc::ptr_eq(curr, &notify))
+                            .is_some_and(|curr| Arc::ptr_eq(curr, &flight))
                     };
 
-                    if !still_inflight {
-                        continue;
-                    }
-
-                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    if still_inflight
+                        && tokio::time::timeout_at(deadline, notified).await.is_err()
+                    {
                         return Err(RegistryError::Transport(HttpTransportError {
                             message: format_io_error(
                                 url,
@@ -427,19 +448,41 @@ impl Http1Pool {
                             is_transient: true,
                         }));
                     }
+
+                    // Share the leader's completed outcome (success or resolver error) with
+                    // current waiters; if the leader was cancelled or timed out (outcome is None),
+                    // loop to re-elect a replacement leader.
+                    let outcome = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                    match outcome.as_ref() {
+                        Some(DnsFlightOutcome::Resolved(addrs)) => {
+                            return Ok(Arc::clone(addrs));
+                        }
+                        Some(DnsFlightOutcome::Failed { message }) => {
+                            return Err(RegistryError::Transport(HttpTransportError {
+                                message: message.clone(),
+                                is_connect: true,
+                                is_timeout: false,
+                                is_decode: false,
+                                is_transient: true,
+                            }));
+                        }
+                        None => {}
+                    }
                 }
-                DnsFlightStep::Leader(notify) => {
+                DnsFlightStep::Leader(flight) => {
                     let mut leader_guard = DnsLeaderGuard {
                         pool: self,
                         key: key.to_owned(),
-                        notify: Arc::clone(&notify),
+                        flight: Arc::clone(&flight),
                         finished: false,
                     };
 
-                    let res = tokio::time::timeout_at(deadline, lookup())
-                        .await
-                        .map_err(|_| {
-                            RegistryError::Transport(HttpTransportError {
+                    let lookup_res = match tokio::time::timeout_at(deadline, lookup()).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            // Leader timed out: leave outcome = None so remaining waiters can
+                            // elect a replacement leader if their own deadlines allow.
+                            return Err(RegistryError::Transport(HttpTransportError {
                                 message: format_io_error(
                                     url,
                                     &std::io::Error::new(
@@ -453,17 +496,31 @@ impl Http1Pool {
                                 is_timeout: true,
                                 is_decode: false,
                                 is_transient: true,
-                            })
-                        })?
-                        .map_err(|err| {
-                            RegistryError::Transport(HttpTransportError {
-                                message: format_io_error(url, &err, true, false),
+                            }));
+                        }
+                    };
+
+                    let res = match lookup_res {
+                        Ok(addrs) => addrs,
+                        Err(err) => {
+                            let message = format_io_error(url, &err, true, false);
+                            leader_guard.finished = true;
+                            self.finish_dns_flight(
+                                key,
+                                &flight,
+                                Some(DnsFlightOutcome::Failed {
+                                    message: message.clone(),
+                                }),
+                            );
+                            return Err(RegistryError::Transport(HttpTransportError {
+                                message,
                                 is_connect: true,
                                 is_timeout: false,
                                 is_decode: false,
                                 is_transient: true,
-                            })
-                        })?;
+                            }));
+                        }
+                    };
 
                     let resolved: Arc<[SocketAddr]> = res.into();
                     if resolved.is_empty() {
@@ -471,8 +528,17 @@ impl Http1Pool {
                             ErrorKind::AddrNotAvailable,
                             "failed to lookup address information",
                         );
+                        let message = format_io_error(url, &err, true, false);
+                        leader_guard.finished = true;
+                        self.finish_dns_flight(
+                            key,
+                            &flight,
+                            Some(DnsFlightOutcome::Failed {
+                                message: message.clone(),
+                            }),
+                        );
                         return Err(RegistryError::Transport(HttpTransportError {
-                            message: format_io_error(url, &err, true, false),
+                            message,
                             is_connect: true,
                             is_timeout: false,
                             is_decode: false,
@@ -481,7 +547,11 @@ impl Http1Pool {
                     }
 
                     leader_guard.finished = true;
-                    self.finish_dns_flight(key, &notify, Some(Arc::clone(&resolved)));
+                    self.finish_dns_flight(
+                        key,
+                        &flight,
+                        Some(DnsFlightOutcome::Resolved(Arc::clone(&resolved))),
+                    );
                     return Ok(resolved);
                 }
             }
@@ -1811,10 +1881,14 @@ pub(crate) async fn execute_hop(
             });
         }
 
-        // 3xx Redirect: drain small bodies (<= 16 KiB) to reuse keep-alive sockets;
-        // drop oversized, EOF-delimited, or failing/stalled drain sockets without failing the redirect.
+        // 3xx Redirect: drain small bodies (<= 16 KiB wire bytes) to reuse keep-alive sockets;
+        // skip draining when pooling is disabled; drop oversized, EOF-delimited, or failing/stalled
+        // drain sockets without failing the redirect.
         if parsed.status.is_redirection() {
-            if parsed.keep_alive {
+            if parsed.keep_alive
+                && params.max_idle_per_host > 0
+                && !params.pool_idle_timeout.is_zero()
+            {
                 let drain_cap_timeout = Duration::from_millis(250);
                 let drain_idle_timeout = params.chunk_idle_timeout.min(drain_cap_timeout);
                 let drain_deadline =
@@ -1829,6 +1903,7 @@ pub(crate) async fn execute_hop(
                             head_all,
                             header_end,
                             &mut drain,
+                            Some(MAX_REDIRECT_DRAIN_BYTES),
                             params.url,
                             drain_idle_timeout,
                             drain_deadline,
@@ -1986,6 +2061,7 @@ pub(crate) async fn execute_hop(
                 head_all,
                 header_end,
                 &mut sink,
+                None,
                 params.url,
                 params.chunk_idle_timeout,
                 total_deadline,
@@ -2295,6 +2371,7 @@ async fn read_chunked_body(
     head_buf: &[u8],
     body_start: usize,
     sink: &mut BodySink<'_>,
+    max_wire_bytes: Option<usize>,
     url: &Url,
     idle_timeout: Duration,
     total_deadline: tokio::time::Instant,
@@ -2302,6 +2379,20 @@ async fn read_chunked_body(
 ) -> Result<bool, RegistryError> {
     let mut buf = Vec::with_capacity(STACK_HEAD_BUF);
     buf.extend_from_slice(&head_buf[body_start..]);
+    let mut wire_bytes: usize = buf.len();
+    let check_wire_budget = |seen: usize| -> Result<(), RegistryError> {
+        if let Some(limit) = max_wire_bytes {
+            if seen > limit {
+                return Err(RegistryError::SizeLimitExceeded {
+                    limit: limit as u64,
+                    actual: seen as u64,
+                    message: format!("Chunked wire body exceeded {limit} byte budget"),
+                });
+            }
+        }
+        Ok(())
+    };
+    check_wire_budget(wire_bytes)?;
     let mut pos = 0usize;
     let mut scratch: Vec<u8> = Vec::new();
 
@@ -2324,8 +2415,12 @@ async fn read_chunked_body(
                     is_transient: false,
                 }));
             }
-            buf.reserve(4096);
-            let mut limited = (&mut *stream).take(4096);
+            let read_cap = match max_wire_bytes {
+                Some(limit) => limit.saturating_sub(wire_bytes).saturating_add(1).min(4096) as u64,
+                None => 4096,
+            };
+            buf.reserve(read_cap as usize);
+            let mut limited = (&mut *stream).take(read_cap);
             let n = read_buf_with_timeouts(
                 &mut limited,
                 &mut buf,
@@ -2335,6 +2430,8 @@ async fn read_chunked_body(
                 idle_sleep,
             )
             .await?;
+            wire_bytes = wire_bytes.saturating_add(n);
+            check_wire_budget(wire_bytes)?;
             if n == 0 {
                 return Err(RegistryError::Transport(HttpTransportError {
                     message: format_io_error(
@@ -2353,16 +2450,6 @@ async fn read_chunked_body(
                 }));
             }
         };
-
-        if line_end - pos > 4096 {
-            return Err(RegistryError::Transport(HttpTransportError {
-                message: "Chunked size line exceeded 4096 bytes".into(),
-                is_connect: false,
-                is_timeout: false,
-                is_decode: true,
-                is_transient: false,
-            }));
-        }
 
         let line = &buf[pos..line_end];
         let size_bytes = match line.iter().position(|&b| b == b';') {
@@ -2422,8 +2509,12 @@ async fn read_chunked_body(
                         is_transient: false,
                     }));
                 }
-                buf.reserve(4096);
-                let mut limited = (&mut *stream).take(4096);
+                let read_cap = match max_wire_bytes {
+                    Some(limit) => limit.saturating_sub(wire_bytes).saturating_add(1).min(4096) as u64,
+                    None => 4096,
+                };
+                buf.reserve(read_cap as usize);
+                let mut limited = (&mut *stream).take(read_cap);
                 let n = read_buf_with_timeouts(
                     &mut limited,
                     &mut buf,
@@ -2433,6 +2524,8 @@ async fn read_chunked_body(
                     idle_sleep,
                 )
                 .await?;
+                wire_bytes = wire_bytes.saturating_add(n);
+                check_wire_budget(wire_bytes)?;
                 if n == 0 {
                     return Err(RegistryError::Transport(HttpTransportError {
                         message: format_io_error(
@@ -2474,11 +2567,16 @@ async fn read_chunked_body(
             scratch.clear();
             let target_cap = remaining.min(CHUNK_SCRATCH_CAP);
             if scratch.capacity() < target_cap {
-                scratch.reserve(target_cap);
+                scratch.reserve_exact(target_cap);
             }
             while remaining > 0 {
                 scratch.clear();
-                let want = remaining.min(CHUNK_SCRATCH_CAP) as u64;
+                let want = match max_wire_bytes {
+                    Some(limit) => remaining
+                        .min(CHUNK_SCRATCH_CAP)
+                        .min(limit.saturating_sub(wire_bytes).saturating_add(1)) as u64,
+                    None => remaining.min(CHUNK_SCRATCH_CAP) as u64,
+                };
                 let mut limited = (&mut *stream).take(want);
                 let n = read_buf_with_timeouts(
                     &mut limited,
@@ -2489,6 +2587,8 @@ async fn read_chunked_body(
                     idle_sleep,
                 )
                 .await?;
+                wire_bytes = wire_bytes.saturating_add(n);
+                check_wire_budget(wire_bytes)?;
                 if n == 0 {
                     return Err(RegistryError::Transport(HttpTransportError {
                         message: format_io_error(
@@ -2517,8 +2617,12 @@ async fn read_chunked_body(
                 buf.truncate(buf.len() - pos);
                 pos = 0;
             }
-            buf.reserve(4096);
-            let mut limited = (&mut *stream).take(4096);
+            let read_cap = match max_wire_bytes {
+                Some(limit) => limit.saturating_sub(wire_bytes).saturating_add(1).min(4096) as u64,
+                None => 4096,
+            };
+            buf.reserve(read_cap as usize);
+            let mut limited = (&mut *stream).take(read_cap);
             let n = read_buf_with_timeouts(
                 &mut limited,
                 &mut buf,
@@ -2528,6 +2632,8 @@ async fn read_chunked_body(
                 idle_sleep,
             )
             .await?;
+            wire_bytes = wire_bytes.saturating_add(n);
+            check_wire_budget(wire_bytes)?;
             if n == 0 {
                 return Err(RegistryError::Transport(HttpTransportError {
                     message: format_io_error(
@@ -2610,6 +2716,7 @@ async fn read_error_body(
             initial_rem,
             0,
             &mut sink,
+            None,
             url,
             idle_timeout,
             total_deadline,
