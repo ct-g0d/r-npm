@@ -208,3 +208,412 @@ async fn test_full_metadata_accept_header_sent_on_ideal_tree_packument_fetch() {
         "Expected full application/json Accept header (matching npm 11.20.0 buildIdealTree fullMetadata: true) so license/libc/workspaces/time metadata is preserved"
     );
 }
+
+fn build_test_tgz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Cursor;
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = tar::Builder::new(&mut gz);
+        for &(rel_path, content, mode) in entries {
+            let full_path = format!("package/{rel_path}");
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, full_path, Cursor::new(content))
+                .expect("append tar entry");
+        }
+        builder.finish().expect("finish tar");
+    }
+    gz.finish().expect("finish gzip")
+}
+
+fn ssri_sha512(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha512};
+    let mut hasher = Sha512::new();
+    hasher.update(bytes);
+    format!(
+        "sha512-{}",
+        data_encoding::BASE64.encode(&hasher.finalize())
+    )
+}
+
+#[tokio::test]
+async fn test_warm_install_fresh_dir_symlink_and_populated_parity() {
+    use std::sync::atomic::AtomicUsize;
+
+    let bin_tool_tgz = build_test_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"bin-tool","version":"1.0.0","bin":{"bin-tool":"bin/cli.js"},"dependencies":{"leaf-dep":"^1.0.0"}}"#,
+            0o644,
+        ),
+        (
+            "bin/cli.js",
+            b"#!/usr/bin/env node\nconsole.log('bin-tool');\n",
+            0o755,
+        ),
+        (
+            "lib/sub/helper.js",
+            b"module.exports = 'helper-ok';\n",
+            0o644,
+        ),
+    ]);
+    let leaf_dep_tgz = build_test_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"leaf-dep","version":"1.0.0"}"#,
+            0o644,
+        ),
+        ("index.js", b"module.exports = 'leaf-ok';\n", 0o644),
+    ]);
+    let bin_tool_integrity = ssri_sha512(&bin_tool_tgz);
+    let leaf_dep_integrity = ssri_sha512(&leaf_dep_tgz);
+
+    let tarball_requests = Arc::new(AtomicUsize::new(0));
+    let req_counter = Arc::clone(&tarball_requests);
+    let bin_tool_clone = bin_tool_tgz.clone();
+    let leaf_dep_clone = leaf_dep_tgz.clone();
+
+    let server = MockInstallServer::start(move |_method, path, _accept| {
+        if path.ends_with("/bin-tool-1.0.0.tgz") {
+            req_counter.fetch_add(1, Ordering::SeqCst);
+            (200, vec![], bin_tool_clone.clone())
+        } else if path.ends_with("/leaf-dep-1.0.0.tgz") {
+            req_counter.fetch_add(1, Ordering::SeqCst);
+            (200, vec![], leaf_dep_clone.clone())
+        } else {
+            (404, vec![], b"not found".to_vec())
+        }
+    })
+    .await;
+
+    let base_url = format!("http://127.0.0.1:{}", server.addr.port());
+    let lock_json = serde_json::json!({
+        "name": "warm-parity-app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "warm-parity-app",
+                "version": "1.0.0",
+                "dependencies": {
+                    "bin-tool": "^1.0.0"
+                }
+            },
+            "node_modules/bin-tool": {
+                "version": "1.0.0",
+                "resolved": format!("{base_url}/bin-tool/-/bin-tool-1.0.0.tgz"),
+                "integrity": bin_tool_integrity,
+                "bin": {
+                    "bin-tool": "bin/cli.js"
+                },
+                "dependencies": {
+                    "leaf-dep": "^1.0.0"
+                }
+            },
+            "node_modules/leaf-dep": {
+                "version": "1.0.0",
+                "resolved": format!("{base_url}/leaf-dep/-/leaf-dep-1.0.0.tgz"),
+                "integrity": leaf_dep_integrity
+            }
+        }
+    });
+    let pkg_json = serde_json::json!({
+        "name": "warm-parity-app",
+        "version": "1.0.0",
+        "dependencies": {
+            "bin-tool": "^1.0.0"
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    let store_dir = tmp.path().join("store");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(
+        project_dir.join("package.json"),
+        serde_json::to_string_pretty(&pkg_json).unwrap(),
+    )
+    .unwrap();
+    let lock_text = serde_json::to_string_pretty(&lock_json).unwrap();
+    std::fs::write(project_dir.join("package-lock.json"), &lock_text).unwrap();
+
+    let make_opts = || InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir.clone()),
+        store_dir: Some(store_dir.clone()),
+        registry_url: Some(base_url.clone()),
+        ignore_scripts: true,
+        ..Default::default()
+    };
+
+    // 1. Seed pack store via `ci` and capture reference node_modules + .bin outputs.
+    let mut ci_installer = Installer::new(make_opts()).unwrap();
+    let ci_summary = ci_installer.run_ci().await.expect("initial ci must succeed");
+    assert_eq!(ci_summary.packages_installed, 2);
+    assert_eq!(tarball_requests.load(Ordering::SeqCst), 2);
+    let expected_helper =
+        std::fs::read(project_dir.join("node_modules/bin-tool/lib/sub/helper.js")).unwrap();
+    let expected_leaf = std::fs::read(project_dir.join("node_modules/leaf-dep/index.js")).unwrap();
+    let expected_shim = std::fs::read(project_dir.join("node_modules/.bin/bin-tool")).unwrap();
+
+    // 2. Fresh-dir warm `install` must hit the fused warm path with zero HTTP tarball requests
+    //    and produce identical node_modules, lockfile, and .bin shims.
+    std::fs::remove_dir_all(project_dir.join("node_modules")).unwrap();
+    tarball_requests.store(0, Ordering::SeqCst);
+    let mut warm_installer = Installer::new(make_opts()).unwrap();
+    let warm_summary = warm_installer
+        .run()
+        .await
+        .expect("fresh-dir warm install must succeed");
+    assert_eq!(warm_summary.packages_installed, 2);
+    assert_eq!(warm_summary.cache_hits, 2);
+    assert_eq!(warm_summary.cache_misses, 0);
+    assert_eq!(
+        tarball_requests.load(Ordering::SeqCst),
+        0,
+        "fresh-dir warm install must materialize from pack store without fetching tarballs"
+    );
+    assert_eq!(
+        std::fs::read(project_dir.join("node_modules/bin-tool/lib/sub/helper.js")).unwrap(),
+        expected_helper
+    );
+    assert_eq!(
+        std::fs::read(project_dir.join("node_modules/leaf-dep/index.js")).unwrap(),
+        expected_leaf
+    );
+    assert_eq!(
+        std::fs::read(project_dir.join("node_modules/.bin/bin-tool")).unwrap(),
+        expected_shim
+    );
+    #[cfg(windows)]
+    {
+        assert!(project_dir.join("node_modules/.bin/bin-tool.cmd").is_file());
+        assert!(project_dir.join("node_modules/.bin/bin-tool.ps1").is_file());
+    }
+    assert_eq!(
+        std::fs::read_to_string(project_dir.join("package-lock.json")).unwrap(),
+        lock_text
+    );
+
+    // 3. When `node_modules` is a symlink/junction pointing outside, warm `install` must unlink
+    //    it without modifying the external target, then materialize a clean real `node_modules`.
+    std::fs::remove_dir_all(project_dir.join("node_modules")).unwrap();
+    let outside_target = tmp.path().join("outside_target");
+    std::fs::create_dir_all(&outside_target).unwrap();
+    std::fs::write(outside_target.join("keep.txt"), b"must-stay").unwrap();
+    rnpm_fs::junction::create_junction(&project_dir.join("node_modules"), &outside_target)
+        .unwrap();
+
+    tarball_requests.store(0, Ordering::SeqCst);
+    let mut symlink_installer = Installer::new(make_opts()).unwrap();
+    let symlink_summary = symlink_installer
+        .run()
+        .await
+        .expect("warm install replacing junction/symlink node_modules must succeed");
+    assert_eq!(symlink_summary.cache_hits, 2);
+    assert_eq!(tarball_requests.load(Ordering::SeqCst), 0);
+    assert!(
+        !rnpm_fs::is_junction(&project_dir.join("node_modules")).unwrap_or(false),
+        "node_modules must be a real directory after install"
+    );
+    assert_eq!(
+        std::fs::read(outside_target.join("keep.txt")).unwrap(),
+        b"must-stay"
+    );
+    assert_eq!(
+        std::fs::read(project_dir.join("node_modules/bin-tool/lib/sub/helper.js")).unwrap(),
+        expected_helper
+    );
+
+    // 4. When `node_modules` is already populated with an extraneous directory, warm `install`
+    //    must remove the extraneous directory and leave the expected tree intact.
+    let stale_dir = project_dir.join("node_modules/stale-pkg");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(
+        stale_dir.join("package.json"),
+        r#"{"name":"stale-pkg","version":"0.0.1"}"#,
+    )
+    .unwrap();
+    let mut populated_installer = Installer::new(make_opts()).unwrap();
+    populated_installer
+        .run()
+        .await
+        .expect("warm install on already-populated node_modules must succeed");
+    assert!(
+        !stale_dir.exists(),
+        "extraneous package must be removed on populated warm install"
+    );
+    assert_eq!(
+        std::fs::read(project_dir.join("node_modules/leaf-dep/index.js")).unwrap(),
+        expected_leaf
+    );
+}
+
+#[tokio::test]
+async fn test_cold_lockfile_install_nested_dirs_optional_skip_and_required_error() {
+    let nested_tgz = build_test_tgz(&[
+        (
+            "package.json",
+            br#"{"name":"nested-pkg","version":"1.0.0"}"#,
+            0o644,
+        ),
+        (
+            "a/b/c/deep.js",
+            b"module.exports = 'deep-nested-ok';\n",
+            0o644,
+        ),
+    ]);
+    let nested_integrity = ssri_sha512(&nested_tgz);
+    let missing_integrity = ssri_sha512(b"not-present");
+
+    let nested_clone = nested_tgz.clone();
+    let server = MockInstallServer::start(move |_method, path, _accept| {
+        if path.ends_with("/nested-pkg-1.0.0.tgz") {
+            (200, vec![], nested_clone.clone())
+        } else {
+            (404, vec![], b"not found".to_vec())
+        }
+    })
+    .await;
+    let base_url = format!("http://127.0.0.1:{}", server.addr.port());
+
+    // 1. Cold lockfile install with deeply nested dirs and a failing optional dependency.
+    let tmp = tempdir().unwrap();
+    let opt_proj = tmp.path().join("opt_proj");
+    std::fs::create_dir_all(&opt_proj).unwrap();
+    std::fs::write(
+        opt_proj.join("package.json"),
+        serde_json::json!({
+            "name": "cold-opt-app",
+            "version": "1.0.0",
+            "dependencies": { "nested-pkg": "1.0.0" },
+            "optionalDependencies": { "bad-opt": "1.0.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        opt_proj.join("package-lock.json"),
+        serde_json::json!({
+            "name": "cold-opt-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "cold-opt-app",
+                    "version": "1.0.0",
+                    "dependencies": { "nested-pkg": "1.0.0" },
+                    "optionalDependencies": { "bad-opt": "1.0.0" }
+                },
+                "node_modules/nested-pkg": {
+                    "version": "1.0.0",
+                    "resolved": format!("{base_url}/nested-pkg/-/nested-pkg-1.0.0.tgz"),
+                    "integrity": nested_integrity
+                },
+                "node_modules/bad-opt": {
+                    "version": "1.0.0",
+                    "resolved": format!("{base_url}/bad-opt/-/bad-opt-1.0.0.tgz"),
+                    "integrity": missing_integrity,
+                    "optional": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut opt_installer = Installer::new(InstallOptions {
+        project_dir: opt_proj.clone(),
+        cache_dir: Some(tmp.path().join("cache1")),
+        store_dir: Some(tmp.path().join("store1")),
+        registry_url: Some(base_url.clone()),
+        ignore_scripts: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let summary = opt_installer
+        .run()
+        .await
+        .expect("cold lockfile install must succeed when only optional dep fails");
+    assert_eq!(summary.packages_installed, 1);
+    assert_eq!(
+        std::fs::read(opt_proj.join("node_modules/nested-pkg/a/b/c/deep.js")).unwrap(),
+        b"module.exports = 'deep-nested-ok';\n"
+    );
+    assert!(!opt_proj.join("node_modules/bad-opt").exists());
+
+    // 2. Cold lockfile install with a failing required dependency must error cleanly.
+    let err_proj = tmp.path().join("err_proj");
+    std::fs::create_dir_all(&err_proj).unwrap();
+    std::fs::write(
+        err_proj.join("package.json"),
+        serde_json::json!({
+            "name": "cold-err-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "nested-pkg": "1.0.0",
+                "missing-req": "1.0.0"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        err_proj.join("package-lock.json"),
+        serde_json::json!({
+            "name": "cold-err-app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": {
+                    "name": "cold-err-app",
+                    "version": "1.0.0",
+                    "dependencies": {
+                        "nested-pkg": "1.0.0",
+                        "missing-req": "1.0.0"
+                    }
+                },
+                "node_modules/nested-pkg": {
+                    "version": "1.0.0",
+                    "resolved": format!("{base_url}/nested-pkg/-/nested-pkg-1.0.0.tgz"),
+                    "integrity": nested_integrity
+                },
+                "node_modules/missing-req": {
+                    "version": "1.0.0",
+                    "resolved": format!("{base_url}/missing-req/-/missing-req-1.0.0.tgz"),
+                    "integrity": missing_integrity
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut err_installer = Installer::new(InstallOptions {
+        project_dir: err_proj,
+        cache_dir: Some(tmp.path().join("cache2")),
+        store_dir: Some(tmp.path().join("store2")),
+        registry_url: Some(base_url),
+        ignore_scripts: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = err_installer
+        .run()
+        .await
+        .expect_err("cold lockfile install must fail when required tarball returns 404");
+    assert!(
+        err.to_string().contains("404") || err.to_string().contains("Failed to download"),
+        "unexpected error message: {err}"
+    );
+}

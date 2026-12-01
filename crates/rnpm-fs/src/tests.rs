@@ -4225,3 +4225,105 @@ fn test_atomic_replace_dir_missing_staging_restores_destination_safely() {
     );
     assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"original");
 }
+
+#[test]
+fn test_materialize_files_parallel_small_and_large_batches() {
+    let dir = tempdir().unwrap();
+
+    // 1. Small-byte batch (< 512 KiB) across 120 files in nested dirs using auto SSD config.
+    let small_root = dir.path().join("small_batch");
+    let mut small_files = Vec::with_capacity(120);
+    for i in 0..120 {
+        let sub = small_root.join(format!("pkg_{}", i % 12)).join("lib");
+        fs::create_dir_all(&sub).unwrap();
+        let payload = format!("export const id = {i};\n").into_bytes();
+        small_files.push(crate::writer::MaterializeFile {
+            path: sub.join(format!("mod_{i}.js")),
+            data: std::sync::Arc::new(payload),
+            mode: 0o644,
+            package_id: Some(format!("pkg-{}", i % 12)),
+        });
+    }
+    let auto_ssd_cfg = crate::writer::ParallelWriterConfig {
+        worker_threads: 0,
+        is_hdd: false,
+        preallocate_threshold: 64 * 1024,
+        skip_existing_matching: false,
+    };
+    crate::writer::materialize_files_parallel(small_files.clone(), &auto_ssd_cfg).unwrap();
+    for (i, f) in small_files.iter().enumerate() {
+        assert_eq!(
+            fs::read(&f.path).unwrap(),
+            format!("export const id = {i};\n").as_bytes()
+        );
+    }
+
+    // 2. Small-byte borrowed ref batch (< 512 KiB) with 24 workers.
+    let refs_root = dir.path().join("small_refs");
+    let ref_payloads: Vec<(std::path::PathBuf, Vec<u8>, String)> = (0..64)
+        .map(|i| {
+            let sub = refs_root.join(format!("d_{}", i % 8));
+            fs::create_dir_all(&sub).unwrap();
+            (
+                sub.join(format!("f_{i}.txt")),
+                format!("ref-payload-{i}").into_bytes(),
+                format!("ref-{}", i % 8),
+            )
+        })
+        .collect();
+    let file_refs: Vec<crate::writer::MaterializeFileRef<'_>> = ref_payloads
+        .iter()
+        .map(|(p, data, pkg)| crate::writer::MaterializeFileRef {
+            path: p.clone(),
+            data: data.as_slice(),
+            mode: 0o644,
+            package_id: Some(pkg.as_str()),
+            source_path: None,
+            expected_sha256: None,
+            source_verified: false,
+        })
+        .collect();
+    let cfg_24 = crate::writer::ParallelWriterConfig {
+        worker_threads: 24,
+        is_hdd: false,
+        preallocate_threshold: 64 * 1024,
+        skip_existing_matching: false,
+    };
+    crate::writer::materialize_files_parallel_refs(file_refs, &cfg_24).unwrap();
+    for (p, expected, _) in &ref_payloads {
+        assert_eq!(fs::read(p).unwrap(), *expected);
+    }
+
+    // 3. Large batch (> 4 MiB) mixing small files and multi-hundred-KiB / MiB payloads.
+    let large_root = dir.path().join("large_batch");
+    fs::create_dir_all(&large_root).unwrap();
+    let mut large_files = Vec::new();
+    for i in 0..32 {
+        large_files.push(crate::writer::MaterializeFile {
+            path: large_root.join(format!("tiny_{i}.json")),
+            data: std::sync::Arc::new(format!(r#"{{"index":{i}}}"#).into_bytes()),
+            mode: 0o644,
+            package_id: Some("tiny".to_string()),
+        });
+    }
+    for (name, len, seed) in [
+        ("chunk_100k.bin", 100 * 1024usize, 17u8),
+        ("chunk_1m.bin", 1024 * 1024usize, 73u8),
+        ("chunk_4m.bin", 4 * 1024 * 1024usize, 199u8),
+    ] {
+        let mut buf = vec![0u8; len];
+        for (idx, b) in buf.iter_mut().enumerate() {
+            *b = seed.wrapping_add((idx % 251) as u8);
+        }
+        large_files.push(crate::writer::MaterializeFile {
+            path: large_root.join(name),
+            data: std::sync::Arc::new(buf),
+            mode: 0o644,
+            package_id: Some("big".to_string()),
+        });
+    }
+    crate::writer::materialize_files_parallel(large_files.clone(), &auto_ssd_cfg).unwrap();
+    for f in &large_files {
+        assert_eq!(fs::read(&f.path).unwrap(), *f.data);
+    }
+}
