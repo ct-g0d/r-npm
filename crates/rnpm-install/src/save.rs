@@ -436,7 +436,9 @@ where
         std::collections::HashSet::with_capacity(targets.len());
 
     // Preflight serialization, parent writability, and original file backups before writing any file.
-    for (path, target_manifest, error_context) in targets {
+    for (raw_path, target_manifest, error_context) in targets {
+        let path = rnpm_core::resolve_atomic_write_target(&raw_path)
+            .with_context(|| format!("Failed to resolve manifest path {}", raw_path.display()))?;
         let content = target_manifest
             .to_json_string()
             .with_context(|| error_context.clone())?;

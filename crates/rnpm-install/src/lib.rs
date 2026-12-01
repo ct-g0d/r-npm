@@ -5125,9 +5125,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     let rel = &workspace_members[idx].relative_path;
                     paths.push(self.options.project_dir.join(rel).join("package.json"));
                 }
-                self.manifest_rollback = paths
+                let rollback_entries: Vec<(PathBuf, Vec<u8>)> = paths
                     .into_iter()
-                    .filter_map(|p| std::fs::read(&p).ok().map(|b| (p, b)))
+                    .filter_map(|p| {
+                        let resolved = rnpm_core::resolve_atomic_write_target(&p).unwrap_or(p);
+                        std::fs::read(&resolved).ok().map(|b| (resolved, b))
+                    })
                     .collect();
                 save::save_manifests(
                     &self.options.project_dir,
@@ -5136,6 +5139,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     &workspace_members,
                     &targeted_workspace_indices,
                 )?;
+                // Register outer rollback only after save_manifests succeeds so a preflight
+                // rejection never rewrites untouched manifests on unwind.
+                self.manifest_rollback = rollback_entries;
             } else if self.options.dry_run && !self.options.silent {
                 for added in &added_pkgs {
                     println!("rnpm: would add {} to package.json", added.name);

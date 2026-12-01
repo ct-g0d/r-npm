@@ -17,7 +17,10 @@ pub mod semver;
 pub mod spec;
 pub mod workspace;
 
-pub use atomic::{atomic_write_file, atomic_write_file_with_options, AtomicWriteOptions};
+pub use atomic::{
+    atomic_write_file, atomic_write_file_with_options, resolve_atomic_write_target,
+    AtomicWriteOptions,
+};
 
 pub use error::{
     CoreError, IntegrityError, ManifestError, OverrideError, SemverError, SpecError, WorkspaceError,
