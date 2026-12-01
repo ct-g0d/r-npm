@@ -42,8 +42,8 @@ pub use rebuild::{execute_rebuild, matches_rebuild_filter, RebuildOptions, Rebui
 
 pub mod dedupe;
 pub use dedupe::{
-    execute_dedupe, version_matches_range, DedupeAction, DedupeActionType, DedupeOptions,
-    DedupeSummary,
+    execute_dedupe, execute_dedupe_with_report, version_matches_range, DedupeAction,
+    DedupeActionType, DedupeExecution, DedupeOptions, DedupeSummary,
 };
 
 mod bundled;

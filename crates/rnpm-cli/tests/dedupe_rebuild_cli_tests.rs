@@ -216,6 +216,166 @@ fn test_cli_find_dupes() {
 }
 
 #[test]
+fn test_cli_dedupe_json_and_dry_run_parity() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path();
+
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name": "json-dedupe-cli", "version": "1.0.0", "dependencies": {"pa": "^1.0.0", "pb": "^1.0.0", "dup": "^1.0.0"}}"#,
+    )
+    .unwrap();
+
+    let root_dup = project_dir.join("node_modules").join("dup");
+    let pa = project_dir.join("node_modules").join("pa");
+    let pb = project_dir.join("node_modules").join("pb");
+    let pa_dup = pa.join("node_modules").join("dup");
+    let pa_hoist = pa.join("node_modules").join("hoistable");
+    let pa_hoist_child = pa_hoist.join("node_modules").join("sub-dep");
+    let pb_hoist = pb.join("node_modules").join("hoistable");
+    for d in [&root_dup, &pa_dup, &pa_hoist_child, &pb_hoist] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        root_dup.join("package.json"),
+        r#"{"name": "dup", "version": "1.2.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa.join("package.json"),
+        r#"{"name": "pa", "version": "1.0.0", "dependencies": {"dup": "^1.0.0", "hoistable": "^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pb.join("package.json"),
+        r#"{"name": "pb", "version": "1.0.0", "dependencies": {"hoistable": "^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa_dup.join("package.json"),
+        r#"{"name": "dup", "version": "1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa_hoist.join("package.json"),
+        r#"{"name": "hoistable", "version": "1.3.0", "dependencies": {"sub-dep": "^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa_hoist_child.join("package.json"),
+        r#"{"name": "sub-dep", "version": "1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pb_hoist.join("package.json"),
+        r#"{"name": "hoistable", "version": "1.0.0"}"#,
+    )
+    .unwrap();
+
+    let rnpm_bin = env!("CARGO_BIN_EXE_rnpm");
+
+    let find_out = Command::new(rnpm_bin)
+        .args(["find-dupes", "--json"])
+        .current_dir(project_dir)
+        .output()
+        .expect("Failed to run rnpm find-dupes --json");
+    assert!(find_out.status.success());
+    let find_json: serde_json::Value =
+        serde_json::from_slice(&find_out.stdout).expect("valid JSON from find-dupes");
+    assert_eq!(find_json["added"].as_u64(), Some(2));
+    assert_eq!(find_json["removed"].as_u64(), Some(4));
+    assert!(pa_dup.exists(), "find-dupes --json must not mutate disk");
+
+    let dedupe_out = Command::new(rnpm_bin)
+        .args(["dedupe", "--json"])
+        .current_dir(project_dir)
+        .output()
+        .expect("Failed to run rnpm dedupe --json");
+    assert!(dedupe_out.status.success());
+    let dedupe_json: serde_json::Value =
+        serde_json::from_slice(&dedupe_out.stdout).expect("valid JSON from dedupe");
+    assert_eq!(
+        find_json, dedupe_json,
+        "find-dupes --json and dedupe --json must match identically"
+    );
+    assert!(project_dir.join("node_modules/hoistable/node_modules/sub-dep/package.json").exists());
+    assert!(!pa_dup.exists());
+    assert!(!pb_hoist.exists());
+}
+
+#[test]
+fn test_cli_dedupe_fails_cleanly_on_readonly_lockfile() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path();
+
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name": "ro-cli", "version": "1.0.0", "dependencies": {"p": "^1.0.0", "d": "^1.0.0"}}"#,
+    )
+    .unwrap();
+    let root_d = project_dir.join("node_modules").join("d");
+    let p = project_dir.join("node_modules").join("p");
+    let nested_d = p.join("node_modules").join("d");
+    fs::create_dir_all(&root_d).unwrap();
+    fs::create_dir_all(&nested_d).unwrap();
+    fs::write(root_d.join("package.json"), r#"{"name":"d","version":"1.2.0"}"#).unwrap();
+    fs::write(
+        p.join("package.json"),
+        r#"{"name":"p","version":"1.0.0","dependencies":{"d":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(nested_d.join("package.json"), r#"{"name":"d","version":"1.0.0"}"#).unwrap();
+
+    let mut lock = LockfileV3::new("ro-cli", Some("1.0.0".to_string()));
+    lock.insert_package(
+        "node_modules/p",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            dependencies: Some(BTreeMap::from([("d".to_string(), "^1.0.0".to_string())])),
+            ..Default::default()
+        },
+    );
+    lock.insert_package(
+        "node_modules/d",
+        LockfilePackage {
+            version: Some("1.2.0".to_string()),
+            ..Default::default()
+        },
+    );
+    lock.insert_package(
+        "node_modules/p/node_modules/d",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        },
+    );
+    let lock_path = project_dir.join("package-lock.json");
+    lock.save_to_file(&lock_path).unwrap();
+    let orig_perms = fs::metadata(&lock_path).unwrap().permissions();
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&lock_path, ro_perms).unwrap();
+
+    let rnpm_bin = env!("CARGO_BIN_EXE_rnpm");
+    let output = Command::new(rnpm_bin)
+        .arg("dedupe")
+        .current_dir(project_dir)
+        .output()
+        .expect("Failed to invoke rnpm dedupe");
+
+    assert!(
+        !output.status.success(),
+        "rnpm dedupe must fail on read-only package-lock.json"
+    );
+    assert!(
+        nested_d.join("package.json").exists(),
+        "nested duplicate must remain intact when dedupe fails preflight"
+    );
+
+    fs::set_permissions(&lock_path, orig_perms).unwrap();
+}
+
+#[test]
 fn test_cli_rebuild_runs_scripts() {
     let tmp = tempdir().unwrap();
     let project_dir = tmp.path();

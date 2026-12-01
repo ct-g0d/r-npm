@@ -4,9 +4,11 @@ use tempfile::tempdir;
 
 use rnpm_core::manifest::Manifest;
 use rnpm_install::dedupe::{
-    execute_dedupe, version_matches_range, DedupeActionType, DedupeOptions,
+    execute_dedupe, execute_dedupe_with_report, version_matches_range, DedupeActionType,
+    DedupeOptions,
 };
-use rnpm_lockfile::{LockfilePackage, LockfileV3};
+use rnpm_install::ReifyChange;
+use rnpm_lockfile::{LockfilePackage, LockfileV3, PackageBin};
 
 #[test]
 fn test_version_matches_range() {
@@ -789,4 +791,993 @@ fn test_dedupe_deepest_first_hoisting_and_nested_delete_remap() {
     assert!(!updated_lock
         .packages
         .contains_key("node_modules/outer-a/node_modules/inner-dup"));
+}
+
+#[test]
+fn test_dedupe_rejects_readonly_and_malformed_lockfile_without_partial_mutation() {
+    fn create_dupe_fixture(root: &std::path::Path) -> std::path::PathBuf {
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"ro-test","version":"1.0.0","dependencies":{"parent":"^1.0.0","dep":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let root_dep = root.join("node_modules").join("dep");
+        let nested_dep = root
+            .join("node_modules")
+            .join("parent")
+            .join("node_modules")
+            .join("dep");
+        fs::create_dir_all(&root_dep).unwrap();
+        fs::create_dir_all(&nested_dep).unwrap();
+        fs::write(
+            root_dep.join("package.json"),
+            r#"{"name":"dep","version":"1.2.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("node_modules")
+                .join("parent")
+                .join("package.json"),
+            r#"{"name":"parent","version":"1.0.0","dependencies":{"dep":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            nested_dep.join("package.json"),
+            r#"{"name":"dep","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let mut lock = LockfileV3::new("ro-test", Some("1.0.0".to_string()));
+        lock.insert_package(
+            "node_modules/parent",
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                dependencies: Some(BTreeMap::from([("dep".to_string(), "^1.0.0".to_string())])),
+                ..Default::default()
+            },
+        );
+        lock.insert_package(
+            "node_modules/dep",
+            LockfilePackage {
+                version: Some("1.2.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lock.insert_package(
+            "node_modules/parent/node_modules/dep",
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        lock.save_to_file(&root.join("package-lock.json")).unwrap();
+        lock.save_hidden(root).unwrap();
+        nested_dep
+    }
+
+    // Part A: Read-only package-lock.json fails cleanly before mutating node_modules,
+    // while dry-run succeeds.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nested_dep = create_dupe_fixture(root);
+        let lock_path = root.join("package-lock.json");
+        let orig_perms = fs::metadata(&lock_path).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&lock_path, ro_perms).unwrap();
+
+        let dry_summary = execute_dedupe(&DedupeOptions {
+            project_dir: root.to_path_buf(),
+            dry_run: true,
+            packages: vec![],
+        })
+        .expect("dry-run should succeed on read-only lockfile");
+        assert_eq!(dry_summary.actions.len(), 1);
+        assert!(nested_dep.exists());
+
+        let err = execute_dedupe(&DedupeOptions {
+            project_dir: root.to_path_buf(),
+            dry_run: false,
+            packages: vec![],
+        })
+        .expect_err("read-only package-lock.json must fail before mutation");
+        assert!(
+            err.to_string().to_lowercase().contains("read-only")
+                || err.to_string().to_lowercase().contains("cannot write")
+                || err.to_string().to_lowercase().contains("permission"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            nested_dep.join("package.json").exists(),
+            "nested package must NOT be deleted when lockfile is read-only"
+        );
+
+        fs::set_permissions(&lock_path, orig_perms).unwrap();
+    }
+
+    // Part B: Read-only hidden lockfile fails cleanly before mutating node_modules.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nested_dep = create_dupe_fixture(root);
+        let hidden_path = root.join("node_modules").join(".package-lock.json");
+        let orig_perms = fs::metadata(&hidden_path).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        fs::set_permissions(&hidden_path, ro_perms).unwrap();
+
+        execute_dedupe(&DedupeOptions {
+            project_dir: root.to_path_buf(),
+            dry_run: false,
+            packages: vec![],
+        })
+        .expect_err("read-only hidden lockfile must fail before mutation");
+        assert!(
+            nested_dep.join("package.json").exists(),
+            "nested package must NOT be deleted when hidden lockfile is read-only"
+        );
+
+        fs::set_permissions(&hidden_path, orig_perms).unwrap();
+    }
+
+    // Part C: Malformed package-lock.json fails cleanly before mutating node_modules.
+    {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let nested_dep = create_dupe_fixture(root);
+        fs::write(root.join("package-lock.json"), "{ invalid json !!!").unwrap();
+
+        execute_dedupe(&DedupeOptions {
+            project_dir: root.to_path_buf(),
+            dry_run: false,
+            packages: vec![],
+        })
+        .expect_err("malformed lockfile must fail cleanly");
+        assert!(
+            nested_dep.join("package.json").exists(),
+            "nested package must NOT be deleted when lockfile is malformed"
+        );
+    }
+}
+
+#[test]
+fn test_dedupe_skips_links_and_handles_shadowing_with_surviving_descendant() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Workspace / linked package at root `node_modules/ws-link` plus two nested copies
+    // of `shadowed` inside `pa`:
+    // - `pa/node_modules/shadowed` has a surviving child `unique-leaf`, so `pa/.../shadowed` MUST survive.
+    // - `pa/node_modules/mid/node_modules/shadowed` would otherwise be deleted against root `shadowed@1.2.0`,
+    //   EXCEPT `pa/node_modules/shadowed` (v1.0.0) shadows root for `mid`! So `mid/.../shadowed` MUST also survive.
+    let ws_target = root.join("packages").join("ws-link");
+    let root_ws_link = root.join("node_modules").join("ws-link");
+    let root_shadowed = root.join("node_modules").join("shadowed");
+    let pa = root.join("node_modules").join("pa");
+    let pa_shadowed = pa.join("node_modules").join("shadowed");
+    let unique_leaf = pa_shadowed.join("node_modules").join("unique-leaf");
+    let mid = pa.join("node_modules").join("mid");
+    let mid_shadowed = mid.join("node_modules").join("shadowed");
+
+    for d in [
+        &ws_target,
+        &root_shadowed,
+        &unique_leaf,
+        &mid_shadowed,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"shadow-cascade","version":"1.0.0","dependencies":{"pa":"^1.0.0","shadowed":"^1.0.0","ws-link":"*"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws_target.join("package.json"),
+        r#"{"name":"ws-link","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    rnpm_fs::junction::create_junction(&root_ws_link, &ws_target).unwrap();
+
+    // Also add two nested copies of `ws-link` under `pa` and `mid`: because root `ws-link`
+    // is occupied by a workspace junction, dedupe must NOT hoist over or delete the junction.
+    let pa_ws = pa.join("node_modules").join("ws-link");
+    let mid_ws = mid.join("node_modules").join("ws-link");
+    fs::create_dir_all(&pa_ws).unwrap();
+    fs::create_dir_all(&mid_ws).unwrap();
+    fs::write(
+        pa_ws.join("package.json"),
+        r#"{"name":"ws-link","version":"1.2.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mid_ws.join("package.json"),
+        r#"{"name":"ws-link","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root_shadowed.join("package.json"),
+        r#"{"name":"shadowed","version":"1.2.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa.join("package.json"),
+        r#"{"name":"pa","version":"1.0.0","dependencies":{"shadowed":"^1.0.0","mid":"^1.0.0","ws-link":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa_shadowed.join("package.json"),
+        r#"{"name":"shadowed","version":"1.0.0","dependencies":{"unique-leaf":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        unique_leaf.join("package.json"),
+        r#"{"name":"unique-leaf","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mid.join("package.json"),
+        r#"{"name":"mid","version":"1.0.0","dependencies":{"shadowed":"^1.0.0","ws-link":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        mid_shadowed.join("package.json"),
+        r#"{"name":"shadowed","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let summary = execute_dedupe(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+
+    assert!(
+        summary.actions.is_empty(),
+        "Both pa/shadowed (surviving child) and mid/shadowed (shadowed by surviving pa/shadowed) must survive: {:?}",
+        summary.actions
+    );
+    assert!(root_ws_link.exists());
+    assert!(unique_leaf.join("package.json").exists());
+    assert!(mid_shadowed.join("package.json").exists());
+}
+
+#[test]
+fn test_dedupe_single_scan_report_and_null_dependencies() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"null-deps-app","version":"1.0.0","dependencies":{"pa":"^1.0.0","pb":"^1.0.0","dup":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    let root_dup = root.join("node_modules").join("dup");
+    let pa = root.join("node_modules").join("pa");
+    let pb = root.join("node_modules").join("pb");
+    let pa_dup = pa.join("node_modules").join("dup");
+    let pa_hoist = pa.join("node_modules").join("hoistable");
+    let pb_hoist = pb.join("node_modules").join("hoistable");
+    for d in [&root_dup, &pa_dup, &pa_hoist, &pb_hoist] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        root_dup.join("package.json"),
+        r#"{"name":"dup","version":"1.2.0","dependencies":null}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa.join("package.json"),
+        r#"{"name":"pa","version":"1.0.0","dependencies":{"dup":"^1.0.0","hoistable":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pb.join("package.json"),
+        r#"{"name":"pb","version":"1.0.0","dependencies":{"hoistable":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa_dup.join("package.json"),
+        r#"{"name":"dup","version":"1.0.0","dependencies":null}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa_hoist.join("package.json"),
+        r#"{"name":"hoistable","version":"1.3.0","optionalDependencies":null}"#,
+    )
+    .unwrap();
+    fs::write(
+        pb_hoist.join("package.json"),
+        r#"{"name":"hoistable","version":"1.0.0","peerDependencies":null}"#,
+    )
+    .unwrap();
+
+    let dry_exec = execute_dedupe_with_report(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: true,
+        packages: vec![],
+    })
+    .unwrap();
+    assert_eq!(dry_exec.summary.actions.len(), 3);
+    assert_eq!(dry_exec.report.inventory, 5);
+    let dry_adds = dry_exec
+        .report
+        .changes
+        .iter()
+        .filter(|c| matches!(c, ReifyChange::Add(_)))
+        .count();
+    let dry_removes = dry_exec
+        .report
+        .changes
+        .iter()
+        .filter(|c| matches!(c, ReifyChange::Remove(_)))
+        .count();
+    assert_eq!(dry_adds, 1);
+    assert_eq!(dry_removes, 3);
+
+    let real_exec = execute_dedupe_with_report(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+    assert_eq!(real_exec.summary.hoisted_packages.len(), 1);
+    assert_eq!(real_exec.summary.removed_packages.len(), 2);
+    assert_eq!(real_exec.report.inventory, 5);
+    assert!(root.join("node_modules/hoistable/package.json").exists());
+    assert!(!pa_dup.exists());
+    assert!(!pb_hoist.exists());
+}
+
+#[test]
+fn test_dedupe_large_scale_tree_linear_performance() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let nm = root.join("node_modules");
+    fs::create_dir_all(&nm).unwrap();
+
+    // Build 450 parent groups -> 1532 packages total (including root shared + surviving children)
+    let groups = 450usize;
+    let mut root_deps = serde_json::Map::new();
+    root_deps.insert("shared-root".into(), serde_json::json!("^1.0.0"));
+    root_deps.insert("shared-with-child".into(), serde_json::json!("^1.0.0"));
+
+    let mut lock = LockfileV3::new("scale-test", Some("1.0.0".to_string()));
+    for name in ["shared-root", "shared-with-child"] {
+        let d = nm.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.2.0"}}"#),
+        )
+        .unwrap();
+        lock.insert_package(
+            &format!("node_modules/{name}"),
+            LockfilePackage {
+                version: Some("1.2.0".to_string()),
+                ..Default::default()
+            },
+        );
+    }
+
+    for i in 0..groups {
+        let p_name = format!("parent-{i}");
+        root_deps.insert(p_name.clone(), serde_json::json!("^1.0.0"));
+        let p_dir = nm.join(&p_name);
+        let p_nm = p_dir.join("node_modules");
+        fs::create_dir_all(&p_nm).unwrap();
+
+        let mut p_deps = BTreeMap::from([
+            ("shared-root".to_string(), "^1.0.0".to_string()),
+            ("hoist-target".to_string(), "^1.0.0".to_string()),
+        ]);
+        if i % 5 == 0 {
+            p_deps.insert("shared-with-child".to_string(), "^1.0.0".to_string());
+        }
+        fs::write(
+            p_dir.join("package.json"),
+            serde_json::to_string(&serde_json::json!({
+                "name": p_name,
+                "version": "1.0.0",
+                "dependencies": p_deps,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        lock.insert_package(
+            &format!("node_modules/{p_name}"),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                dependencies: Some(p_deps),
+                ..Default::default()
+            },
+        );
+
+        let sr = p_nm.join("shared-root");
+        fs::create_dir_all(&sr).unwrap();
+        fs::write(
+            sr.join("package.json"),
+            r#"{"name":"shared-root","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        lock.insert_package(
+            &format!("node_modules/{p_name}/node_modules/shared-root"),
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let ht_ver = if i == 0 { "1.2.0" } else { "1.0.0" };
+        let ht = p_nm.join("hoist-target");
+        fs::create_dir_all(&ht).unwrap();
+        fs::write(
+            ht.join("package.json"),
+            format!(r#"{{"name":"hoist-target","version":"{ht_ver}"}}"#),
+        )
+        .unwrap();
+        lock.insert_package(
+            &format!("node_modules/{p_name}/node_modules/hoist-target"),
+            LockfilePackage {
+                version: Some(ht_ver.to_string()),
+                ..Default::default()
+            },
+        );
+
+        if i % 5 == 0 {
+            let sc = p_nm.join("shared-with-child");
+            let uc_name = format!("unique-child-{i}");
+            let uc = sc.join("node_modules").join(&uc_name);
+            fs::create_dir_all(&uc).unwrap();
+            fs::write(
+                sc.join("package.json"),
+                format!(
+                    r#"{{"name":"shared-with-child","version":"1.0.0","dependencies":{{"{uc_name}":"^1.0.0"}}}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(
+                uc.join("package.json"),
+                format!(r#"{{"name":"{uc_name}","version":"1.0.0"}}"#),
+            )
+            .unwrap();
+            lock.insert_package(
+                &format!("node_modules/{p_name}/node_modules/shared-with-child"),
+                LockfilePackage {
+                    version: Some("1.0.0".to_string()),
+                    dependencies: Some(BTreeMap::from([(uc_name.clone(), "^1.0.0".to_string())])),
+                    ..Default::default()
+                },
+            );
+            lock.insert_package(
+                &format!(
+                    "node_modules/{p_name}/node_modules/shared-with-child/node_modules/{uc_name}"
+                ),
+                LockfilePackage {
+                    version: Some("1.0.0".to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    fs::write(
+        root.join("package.json"),
+        serde_json::to_string(&serde_json::json!({
+            "name": "scale-test",
+            "version": "1.0.0",
+            "dependencies": root_deps,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    lock.save_to_file(&root.join("package-lock.json")).unwrap();
+
+    let start_dry = std::time::Instant::now();
+    let dry_exec = execute_dedupe_with_report(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: true,
+        packages: vec![],
+    })
+    .unwrap();
+    let dry_elapsed = start_dry.elapsed();
+    assert_eq!(dry_exec.summary.hoisted_packages.len(), 1);
+    assert_eq!(
+        dry_exec.summary.removed_packages.len(),
+        groups + (groups - 1)
+    );
+    assert!(
+        dry_elapsed.as_secs_f64() < 5.0,
+        "Large-scale dry-run dedupe took too long: {:?}",
+        dry_elapsed
+    );
+
+    let real_exec = execute_dedupe_with_report(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+    assert_eq!(real_exec.summary.hoisted_packages.len(), 1);
+    assert_eq!(
+        real_exec.summary.removed_packages.len(),
+        groups + (groups - 1)
+    );
+    assert!(nm.join("hoist-target/package.json").exists());
+    // Surviving children must remain intact
+    assert!(nm
+        .join("parent-0/node_modules/shared-with-child/node_modules/unique-child-0/package.json")
+        .exists());
+    let updated = LockfileV3::load_from_file(&root.join("package-lock.json")).unwrap();
+    assert!(updated.packages.contains_key("node_modules/hoist-target"));
+    assert!(!updated
+        .packages
+        .contains_key("node_modules/parent-1/node_modules/shared-root"));
+}
+
+#[test]
+fn test_dedupe_reconciles_bin_shims_and_preserves_hidden_lockfile_validity() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"bin-dedupe","version":"1.0.0","dependencies":{"pa":"^1.0.0","pb":"^1.0.0"}}"#,
+    )
+    .unwrap();
+
+    let pa = root.join("node_modules/pa");
+    let pb = root.join("node_modules/pb");
+    let pa_cli = pa.join("node_modules/cli-tool");
+    let pb_cli = pb.join("node_modules/cli-tool");
+    for d in [&pa_cli.join("bin"), &pb_cli.join("bin")] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        pa.join("package.json"),
+        r#"{"name":"pa","version":"1.0.0","dependencies":{"cli-tool":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pb.join("package.json"),
+        r#"{"name":"pb","version":"1.0.0","dependencies":{"cli-tool":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pa_cli.join("package.json"),
+        r#"{"name":"cli-tool","version":"1.2.0","bin":{"my-cli":"bin/cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(pa_cli.join("bin/cli.js"), "#!/usr/bin/env node\nconsole.log('1.2');\n").unwrap();
+    fs::write(
+        pb_cli.join("package.json"),
+        r#"{"name":"cli-tool","version":"1.0.0","bin":{"my-cli":"bin/cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(pb_cli.join("bin/cli.js"), "#!/usr/bin/env node\nconsole.log('1.0');\n").unwrap();
+
+    // Pre-create nested .bin shims as a prior install would have
+    let pa_bin = pa.join("node_modules/.bin");
+    let pb_bin = pb.join("node_modules/.bin");
+    rnpm_shim::create_shims(&pa_bin, "my-cli", "cli-tool/bin/cli.js").unwrap();
+    rnpm_shim::create_shims(&pb_bin, "my-cli", "cli-tool/bin/cli.js").unwrap();
+
+    let mut lock = LockfileV3::new("bin-dedupe", Some("1.0.0".to_string()));
+    lock.insert_package(
+        "",
+        LockfilePackage {
+            name: Some("bin-dedupe".to_string()),
+            version: Some("1.0.0".to_string()),
+            dependencies: Some(BTreeMap::from([
+                ("pa".to_string(), "^1.0.0".to_string()),
+                ("pb".to_string(), "^1.0.0".to_string()),
+            ])),
+            ..Default::default()
+        },
+    );
+    for (loc, deps) in [
+        ("node_modules/pa", Some(BTreeMap::from([("cli-tool".into(), "^1.0.0".into())]))),
+        ("node_modules/pb", Some(BTreeMap::from([("cli-tool".into(), "^1.0.0".into())]))),
+    ] {
+        lock.insert_package(
+            loc,
+            LockfilePackage {
+                version: Some("1.0.0".to_string()),
+                dependencies: deps,
+                ..Default::default()
+            },
+        );
+    }
+    lock.insert_package(
+        "node_modules/pa/node_modules/cli-tool",
+        LockfilePackage {
+            version: Some("1.2.0".to_string()),
+            bin: Some(PackageBin::Map(BTreeMap::from([(
+                "my-cli".into(),
+                "bin/cli.js".into(),
+            )]))),
+            ..Default::default()
+        },
+    );
+    lock.insert_package(
+        "node_modules/pb/node_modules/cli-tool",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            bin: Some(PackageBin::Map(BTreeMap::from([(
+                "my-cli".into(),
+                "bin/cli.js".into(),
+            )]))),
+            ..Default::default()
+        },
+    );
+    lock.save_to_file(&root.join("package-lock.json")).unwrap();
+    lock.save_hidden(root).unwrap();
+
+    let summary = execute_dedupe(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+    assert_eq!(summary.hoisted_packages.len(), 1);
+    assert_eq!(summary.removed_packages.len(), 1);
+
+    // Root .bin shim must be created, stale nested .bin & empty node_modules removed
+    let root_bin = root.join("node_modules/.bin");
+    assert!(root_bin.join("my-cli").exists());
+    #[cfg(windows)]
+    assert!(root_bin.join("my-cli.cmd").exists());
+    assert!(!pa_bin.exists(), "stale pa nested .bin must be removed");
+    assert!(!pb_bin.exists(), "stale pb nested .bin must be removed");
+    assert!(!pa.join("node_modules").exists());
+    assert!(!pb.join("node_modules").exists());
+
+    // Hidden lockfile must remain valid for fast-path installs
+    assert!(
+        rnpm_install::validate_hidden_lockfile(root, None),
+        "validate_hidden_lockfile must pass after hoisting a bin-bearing package"
+    );
+}
+
+#[test]
+fn test_dedupe_updates_and_validates_hidden_lockfile_without_root_lockfile() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"hidden-only","version":"1.0.0","dependencies":{"p":"^1.0.0","d":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    let root_d = root.join("node_modules/d");
+    let p = root.join("node_modules/p");
+    let nested_d = p.join("node_modules/d");
+    fs::create_dir_all(&root_d).unwrap();
+    fs::create_dir_all(&nested_d).unwrap();
+    fs::write(root_d.join("package.json"), r#"{"name":"d","version":"1.2.0"}"#).unwrap();
+    fs::write(
+        p.join("package.json"),
+        r#"{"name":"p","version":"1.0.0","dependencies":{"d":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(nested_d.join("package.json"), r#"{"name":"d","version":"1.0.0"}"#).unwrap();
+
+    // Only hidden lockfile exists (no package-lock.json)
+    let mut hidden = LockfileV3::new("hidden-only", Some("1.0.0".to_string()));
+    hidden.insert_package(
+        "node_modules/p",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            dependencies: Some(BTreeMap::from([("d".into(), "^1.0.0".into())])),
+            ..Default::default()
+        },
+    );
+    hidden.insert_package(
+        "node_modules/d",
+        LockfilePackage {
+            version: Some("1.2.0".to_string()),
+            ..Default::default()
+        },
+    );
+    hidden.insert_package(
+        "node_modules/p/node_modules/d",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        },
+    );
+    hidden.save_hidden(root).unwrap();
+
+    // Read-only hidden lockfile must abort before deleting nested_d
+    let hidden_path = root.join("node_modules/.package-lock.json");
+    let orig_perms = fs::metadata(&hidden_path).unwrap().permissions();
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&hidden_path, ro_perms).unwrap();
+
+    execute_dedupe(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .expect_err("read-only hidden lockfile without root lockfile must fail preflight");
+    assert!(nested_d.join("package.json").exists());
+
+    fs::set_permissions(&hidden_path, orig_perms).unwrap();
+
+    // Now writable: dedupe succeeds and updates hidden lockfile without creating package-lock.json
+    let summary = execute_dedupe(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+    assert_eq!(summary.removed_packages.len(), 1);
+    assert!(!root.join("package-lock.json").exists());
+    let updated_hidden = LockfileV3::load_from_file(&hidden_path).unwrap();
+    assert!(updated_hidden
+        .get_package("node_modules/p/node_modules/d")
+        .is_none());
+    assert!(updated_hidden.get_package("node_modules/d").is_some());
+}
+
+#[test]
+fn test_stale_hidden_lockfile_does_not_override_live_disk_requirement() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    let a_dir = root.join("node_modules/a");
+    let root_foo = root.join("node_modules/foo");
+    let nested_foo = a_dir.join("node_modules/foo");
+    fs::create_dir_all(&root_foo).unwrap();
+    fs::create_dir_all(&nested_foo).unwrap();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"stale-hidden","version":"1.0.0","dependencies":{"a":"^1.0.0","foo":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    // On disk, `a` requires foo@^2.0.0 and has nested foo@2.0.0
+    fs::write(
+        a_dir.join("package.json"),
+        r#"{"name":"a","version":"1.0.0","dependencies":{"foo":"^2.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root_foo.join("package.json"),
+        r#"{"name":"foo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        nested_foo.join("package.json"),
+        r#"{"name":"foo","version":"2.0.0"}"#,
+    )
+    .unwrap();
+
+    // Stale hidden lockfile still claims `a` wants foo@^1.0.0
+    let mut hidden = LockfileV3::new("stale-hidden", Some("1.0.0".to_string()));
+    hidden.insert_package(
+        "node_modules/a",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            dependencies: Some(BTreeMap::from([("foo".into(), "^1.0.0".into())])),
+            ..Default::default()
+        },
+    );
+    hidden.insert_package(
+        "node_modules/foo",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        },
+    );
+    hidden.insert_package(
+        "node_modules/a/node_modules/foo",
+        LockfilePackage {
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        },
+    );
+    hidden.save_hidden(root).unwrap();
+
+    let summary = execute_dedupe(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+
+    assert!(
+        summary.removed_packages.is_empty(),
+        "stale hidden lockfile must not cause deletion of nested foo@2.0.0 required by live disk range ^2.0.0"
+    );
+    assert!(nested_foo.join("package.json").exists());
+}
+
+#[test]
+fn test_hoist_with_surviving_descendant_under_nested_duplicate_matches_dry_run_and_real() {
+    let build_tree = |root: &std::path::Path| {
+        let p1 = root.join("node_modules/p1");
+        let p2 = root.join("node_modules/p2");
+        let outer1 = p1.join("node_modules/outer");
+        let outer2 = p2.join("node_modules/outer");
+        let root_bar = root.join("node_modules/bar");
+        let nested_bar = outer1.join("node_modules/bar");
+        let nested_baz = nested_bar.join("node_modules/baz");
+        for d in [&outer2, &root_bar, &nested_baz] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"hoist-desc","version":"1.0.0","dependencies":{"p1":"^1.0.0","p2":"^1.0.0","bar":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            p1.join("package.json"),
+            r#"{"name":"p1","version":"1.0.0","dependencies":{"outer":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            p2.join("package.json"),
+            r#"{"name":"p2","version":"1.0.0","dependencies":{"outer":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            outer1.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0","dependencies":{"bar":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            outer2.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root_bar.join("package.json"),
+            r#"{"name":"bar","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            nested_bar.join("package.json"),
+            r#"{"name":"bar","version":"1.0.0","dependencies":{"baz":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            nested_baz.join("package.json"),
+            r#"{"name":"baz","version":"1.0.0"}"#,
+        )
+        .unwrap();
+    };
+
+    let tmp_dry = tempdir().unwrap();
+    build_tree(tmp_dry.path());
+    let dry_exec = rnpm_install::dedupe::execute_dedupe_with_report(&DedupeOptions {
+        project_dir: tmp_dry.path().to_path_buf(),
+        dry_run: true,
+        packages: vec![],
+    })
+    .unwrap();
+
+    let tmp_real = tempdir().unwrap();
+    build_tree(tmp_real.path());
+    let real_exec = rnpm_install::dedupe::execute_dedupe_with_report(&DedupeOptions {
+        project_dir: tmp_real.path().to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+
+    // `outer1` hoists to `node_modules/outer`, carrying `bar` + surviving child `baz`!
+    assert!(tmp_real.path().join("node_modules/outer/node_modules/bar/node_modules/baz/package.json").exists());
+    assert_eq!(dry_exec.summary.actions.len(), real_exec.summary.actions.len());
+    assert_eq!(dry_exec.report.inventory, real_exec.report.inventory);
+    assert_eq!(dry_exec.report.changes.len(), real_exec.report.changes.len());
+}
+
+#[test]
+fn test_dedupe_bin_shim_preserves_sibling_owner_and_existing_root_shim() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+
+    // Case 1: Deleting nested duplicate `dup` must NOT remove shared shim owned by surviving sibling `@scope/dup`
+    // (same basename and same script path `cli.js`).
+    let p = root.join("node_modules/p");
+    let p_owner = p.join("node_modules/@scope/dup");
+    let p_dup = p.join("node_modules/dup");
+    let root_dup = root.join("node_modules/dup");
+    let p_bin = p.join("node_modules/.bin");
+    for d in [&p_owner, &p_dup, &root_dup, &p_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"shim-own","version":"1.0.0","dependencies":{"p":"^1.0.0","dup":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        p.join("package.json"),
+        r#"{"name":"p","version":"1.0.0","dependencies":{"@scope/dup":"^1.0.0","dup":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        p_owner.join("package.json"),
+        r#"{"name":"@scope/dup","version":"1.0.0","bin":{"shared-cli":"./cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(p_owner.join("cli.js"), "#!/usr/bin/env node\nconsole.log('scoped-owner');\n").unwrap();
+    fs::write(
+        p_dup.join("package.json"),
+        r#"{"name":"dup","version":"1.0.0","bin":{"shared-cli":"./cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(p_dup.join("cli.js"), "#!/usr/bin/env node\nconsole.log('dup');\n").unwrap();
+    fs::write(
+        root_dup.join("package.json"),
+        r#"{"name":"dup","version":"1.0.0","bin":{"shared-cli":"./cli.js"}}"#,
+    )
+    .unwrap();
+    fs::write(root_dup.join("cli.js"), "#!/usr/bin/env node\nconsole.log('root-dup');\n").unwrap();
+
+    // Install `shared-cli` shim pointing to `@scope/dup/cli.js` (not unscoped `dup/cli.js`)
+    rnpm_shim::create_shims_with_force(&p_bin, "shared-cli", "@scope/dup/cli.js", true).unwrap();
+
+    // Case 2: Hoisting `hoistme` must NOT overwrite an already-existing root shim `root-cli`
+    let h1 = root.join("node_modules/h1/node_modules/hoistme");
+    let h2 = root.join("node_modules/h2/node_modules/hoistme");
+    let existing_owner = root.join("node_modules/existing-owner");
+    let root_bin = root.join("node_modules/.bin");
+    for d in [&h1, &h2, &existing_owner, &root_bin] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        existing_owner.join("bin.js"),
+        "#!/usr/bin/env node\nconsole.log('existing');\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("node_modules/h1/package.json"),
+        r#"{"name":"h1","version":"1.0.0","dependencies":{"hoistme":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("node_modules/h2/package.json"),
+        r#"{"name":"h2","version":"1.0.0","dependencies":{"hoistme":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    for h in [&h1, &h2] {
+        fs::write(
+            h.join("package.json"),
+            r#"{"name":"hoistme","version":"1.0.0","bin":{"root-cli":"./h.js"}}"#,
+        )
+        .unwrap();
+        fs::write(h.join("h.js"), "#!/usr/bin/env node\nconsole.log('hoistme');\n").unwrap();
+    }
+    rnpm_shim::create_shims_with_force(&root_bin, "root-cli", "existing-owner/bin.js", true)
+        .unwrap();
+    let orig_root_shim = fs::read_to_string(root_bin.join("root-cli")).unwrap();
+
+    let summary = execute_dedupe(&DedupeOptions {
+        project_dir: root.to_path_buf(),
+        dry_run: false,
+        packages: vec![],
+    })
+    .unwrap();
+    assert!(!summary.removed_packages.is_empty());
+    assert!(!summary.hoisted_packages.is_empty());
+
+    // Surviving sibling's `shared-cli` shim must still exist
+    assert!(
+        p_bin.join("shared-cli").exists(),
+        "deleting duplicate must preserve shared shim owned by surviving sibling"
+    );
+    // Existing root `root-cli` shim must NOT be overwritten
+    assert_eq!(
+        fs::read_to_string(root_bin.join("root-cli")).unwrap(),
+        orig_root_shim,
+        "hoisting must not overwrite an existing root shim when force=false"
+    );
 }
