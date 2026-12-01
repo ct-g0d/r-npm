@@ -1215,11 +1215,16 @@ impl PackagePack {
             }
         }
 
-        for (link_rel, target_rel) in &self.index.symlinks {
-            let link_path = target_dir.join(link_rel);
-            let target_path = target_dir.join(target_rel);
-            rnpm_fs::create_link_or_copy(&link_path, &target_path)
-                .map_err(std::io::Error::other)?;
+        if !self.index.symlinks.is_empty() {
+            let links: Vec<(PathBuf, PathBuf)> = self
+                .index
+                .symlinks
+                .iter()
+                .map(|(link_rel, target_rel)| {
+                    (target_dir.join(link_rel), target_dir.join(target_rel))
+                })
+                .collect();
+            rnpm_fs::materialize_package_links(&links).map_err(std::io::Error::other)?;
         }
 
         Ok(())
@@ -1590,10 +1595,16 @@ impl PackagePack {
         }
 
         // 3. Recreate symlinks if any
-        for (link_rel, target_rel) in &self.index.symlinks {
-            let link_path = target_dir.join(link_rel);
-            let target_path = target_dir.join(target_rel);
-            rnpm_fs::create_link_or_copy(&link_path, &target_path).map_err(CacheError::Fs)?;
+        if !self.index.symlinks.is_empty() {
+            let links: Vec<(PathBuf, PathBuf)> = self
+                .index
+                .symlinks
+                .iter()
+                .map(|(link_rel, target_rel)| {
+                    (target_dir.join(link_rel), target_dir.join(target_rel))
+                })
+                .collect();
+            rnpm_fs::materialize_package_links(&links).map_err(CacheError::Fs)?;
         }
 
         let elapsed = start_time.elapsed();
@@ -6159,6 +6170,60 @@ mod tests {
             b"payload"
         );
         assert_eq!(fs::read(warm.path().join("hard.js")).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn decoded_pack_symlink_before_target_and_dangling_symlink_materializes_without_1314() {
+        let mut tar = tar::Builder::new(Vec::new());
+        // Symlink to another symlink appears first, then symlink to file, then dangling symlink, then target file last.
+        let mut link2 = tar::Header::new_gnu();
+        link2.set_entry_type(tar::EntryType::Symlink);
+        link2.set_size(0);
+        link2.set_mode(0o777);
+        tar.append_link(&mut link2, "package/lib/link2.js", "link1.js")
+            .unwrap();
+
+        let mut link1 = tar::Header::new_gnu();
+        link1.set_entry_type(tar::EntryType::Symlink);
+        link1.set_size(0);
+        link1.set_mode(0o777);
+        tar.append_link(&mut link1, "package/lib/link1.js", "data.js")
+            .unwrap();
+
+        let mut dangling = tar::Header::new_gnu();
+        dangling.set_entry_type(tar::EntryType::Symlink);
+        dangling.set_size(0);
+        dangling.set_mode(0o777);
+        tar.append_link(&mut dangling, "package/lib/dangling.js", "missing.js")
+            .unwrap();
+
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(7);
+        header.set_cksum();
+        tar.append_data(&mut header, "package/lib/data.js", &b"payload"[..])
+            .unwrap();
+
+        let bytes = tar.into_inner().unwrap();
+        let target = tempdir().unwrap();
+        let store_root = tempdir().unwrap();
+        let decoded = PackStore::decode_package_tarball(&bytes, target.path(), "symlinks").unwrap();
+        let store = PackStore::new(store_root.path()).unwrap();
+        store
+            .put_decoded_package("sha512-symlink-order", target.path(), &decoded, false)
+            .unwrap();
+        let warm = tempdir().unwrap();
+        store
+            .materialize_pack("sha512-symlink-order", warm.path(), None)
+            .unwrap();
+        assert_eq!(
+            fs::read(warm.path().join("lib/link1.js")).unwrap(),
+            b"payload"
+        );
+        assert_eq!(
+            fs::read(warm.path().join("lib/link2.js")).unwrap(),
+            b"payload"
+        );
     }
 
     #[test]

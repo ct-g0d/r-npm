@@ -133,12 +133,12 @@ pub fn create_directory_link(link: &Path, target: &Path) -> Result<(), FsError> 
     create_junction(link, target)
 }
 
-/// Create a directory junction (if target is a directory) or a file symlink/copy (if target is a file).
+/// Create a directory junction (if target is a directory) or a file hardlink/copy (if target is a file).
 pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
-    if let Some(parent) = link.parent() {
+    let link_v = crate::path::to_verbatim_path(link);
+    if let Some(parent) = link_v.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let link_v = crate::path::to_verbatim_path(link);
     // If link already exists, safely remove it first without clobbering target contents
     if is_reparse_point_or_symlink(&link_v).unwrap_or(false) {
         let _ = remove_junction(&link_v);
@@ -160,20 +160,42 @@ pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
 
     #[cfg(windows)]
     {
-        if target.is_dir() {
-            create_junction(link, target)
-        } else if target.is_file() {
-            // Target is a file: try symlink_file first, fall back to copy
-            if std::os::windows::fs::symlink_file(target, link).is_err() {
-                fs::copy(target, link).map_err(FsError::Io)?;
+        let target_v = crate::path::to_verbatim_path(target);
+        if target_v.is_dir() {
+            match create_junction(link, target) {
+                Ok(()) => Ok(()),
+                Err(junction_err) => {
+                    if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                        record_junction_created();
+                        Ok(())
+                    } else {
+                        Err(junction_err)
+                    }
+                }
+            }
+        } else if target_v.is_file() {
+            // Target is a file: try hardlink first, fall back to copy (never requires 1314 privilege)
+            if fs::hard_link(&target_v, &link_v).is_err() {
+                fs::copy(&target_v, &link_v).map_err(FsError::Io)?;
             }
             Ok(())
         } else {
-            // Target does not exist yet: try junction first, then symlink_file
-            if create_junction(link, target).is_err() {
-                std::os::windows::fs::symlink_file(target, link).map_err(FsError::Io)?;
+            // Target does not exist yet: try symlink_file (works under Dev Mode / Admin);
+            // map ERROR_PRIVILEGE_NOT_HELD (1314) to a structured NotFound error.
+            match std::os::windows::fs::symlink_file(target, link) {
+                Ok(()) => Ok(()),
+                Err(e) if e.raw_os_error() == Some(1314) => {
+                    Err(FsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "Cannot create link '{}' to non-existent target '{}' without Windows symlink privilege",
+                            link.display(),
+                            target.display()
+                        ),
+                    )))
+                }
+                Err(e) => Err(FsError::Io(e)),
             }
-            Ok(())
         }
     }
 
@@ -181,6 +203,43 @@ pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
     {
         std::os::unix::fs::symlink(target, link).map_err(FsError::Io)
     }
+}
+
+/// Materialize `(link, target)` package symlink entries across passes so chained
+/// links resolve regardless of entry order, skipping unresolvable dangling targets
+/// when unprivileged symlink creation is unavailable.
+pub fn materialize_package_links(
+    links: &[(std::path::PathBuf, std::path::PathBuf)],
+) -> Result<(), FsError> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let mut pending: Vec<&(std::path::PathBuf, std::path::PathBuf)> = links.iter().collect();
+    while !pending.is_empty() {
+        let mut deferred = Vec::new();
+        let mut made_progress = false;
+        for pair in pending {
+            if crate::path::to_verbatim_path(&pair.1).exists() {
+                create_link_or_copy(&pair.0, &pair.1)?;
+                made_progress = true;
+            } else {
+                deferred.push(pair);
+            }
+        }
+        if !made_progress {
+            pending = deferred;
+            break;
+        }
+        pending = deferred;
+    }
+    for pair in pending {
+        match create_link_or_copy(&pair.0, &pair.1) {
+            Ok(()) => {}
+            Err(FsError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn remove_junction_with_meta(

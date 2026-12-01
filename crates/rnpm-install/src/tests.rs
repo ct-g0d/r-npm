@@ -7158,3 +7158,410 @@ async fn test_incremental_install_unlinks_symlinked_node_modules_without_touchin
         "install must never write packages into the external symlink target"
     );
 }
+
+#[tokio::test]
+async fn test_install_lockfile_write_failure_rolls_back_manifest_and_lockfile() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let pkg_a_tgz = create_test_bin_tarball("pkg-a", "1.0.0", "cli-a");
+    let pkg_b_tgz = create_test_bin_tarball("pkg-b", "1.0.0", "cli-b");
+    fs::write(project_dir.join("pkg-a-1.0.0.tgz"), &pkg_a_tgz).unwrap();
+    fs::write(project_dir.join("pkg-b-1.0.0.tgz"), &pkg_b_tgz).unwrap();
+
+    fs::write(
+        project_dir.join("package.json"),
+        serde_json::json!({
+            "name": "atomic-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "pkg-a": "file:./pkg-a-1.0.0.tgz"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut initial_installer = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir.clone()),
+        offline: true,
+        ignore_scripts: true,
+        ..Default::default()
+    })
+    .unwrap();
+    initial_installer.install().await.unwrap();
+
+    let manifest_before = fs::read(project_dir.join("package.json")).unwrap();
+    let lockfile_before = fs::read(project_dir.join("package-lock.json")).unwrap();
+    let hidden_lock_path = project_dir.join("node_modules/.package-lock.json");
+    let hidden_before = fs::read(&hidden_lock_path).unwrap();
+
+    // Force hidden lockfile write to fail AFTER public package-lock.json write succeeds
+    // by replacing node_modules/.package-lock.json with a directory.
+    fs::remove_file(&hidden_lock_path).unwrap();
+    fs::create_dir_all(&hidden_lock_path).unwrap();
+
+    let mut add_installer = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir.clone()),
+        offline: true,
+        ignore_scripts: true,
+        packages: vec!["file:./pkg-b-1.0.0.tgz".to_string()],
+        ..Default::default()
+    })
+    .unwrap();
+    let err = add_installer
+        .install()
+        .await
+        .expect_err("install must fail when hidden lockfile write fails");
+    assert!(
+        err.to_string().contains("hidden package-lock.json"),
+        "unexpected error: {err}"
+    );
+
+    assert_eq!(
+        fs::read(project_dir.join("package.json")).unwrap(),
+        manifest_before,
+        "package.json must roll back when lockfile persistence fails"
+    );
+    assert_eq!(
+        fs::read(project_dir.join("package-lock.json")).unwrap(),
+        lockfile_before,
+        "package-lock.json must roll back to previous bytes when hidden lockfile fails"
+    );
+
+    // Also test direct public lockfile write failure.
+    fs::remove_dir(&hidden_lock_path).unwrap();
+    fs::write(&hidden_lock_path, &hidden_before).unwrap();
+    let lock_path = project_dir.join("package-lock.json");
+    let orig_perms = fs::metadata(&lock_path).unwrap().permissions();
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&lock_path, ro_perms).unwrap();
+
+    let mut add_installer2 = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir),
+        offline: true,
+        ignore_scripts: true,
+        packages: vec!["file:./pkg-b-1.0.0.tgz".to_string()],
+        ..Default::default()
+    })
+    .unwrap();
+    let err2 = add_installer2.install().await;
+    let _ = fs::set_permissions(&lock_path, orig_perms);
+    // On non-root/Windows readonly fails; if running as root on Unix where chmod 444 is writable, skip assertion.
+    if err2.is_err() {
+        assert_eq!(
+            fs::read(project_dir.join("package.json")).unwrap(),
+            manifest_before,
+            "package.json must roll back when public package-lock.json write fails"
+        );
+        assert_eq!(
+            fs::read(&lock_path).unwrap(),
+            lockfile_before,
+            "package-lock.json must remain intact"
+        );
+    }
+}
+
+#[test]
+fn test_uninstall_hidden_lockfile_write_failure_rolls_back_manifest_and_lockfile() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path();
+    setup_fixture_project(project_dir);
+
+    let manifest_before = fs::read(project_dir.join("package.json")).unwrap();
+    let lockfile_before = fs::read(project_dir.join("package-lock.json")).unwrap();
+    let hidden_lock_path = project_dir.join("node_modules/.package-lock.json");
+    fs::create_dir_all(&hidden_lock_path).unwrap();
+
+    let installer = Installer::new(InstallOptions {
+        project_dir: project_dir.to_path_buf(),
+        ..Default::default()
+    })
+    .unwrap();
+    let res = installer.uninstall(&UninstallOptions {
+        packages: vec!["pkg-a".to_string()],
+        ..Default::default()
+    });
+    assert!(
+        res.is_err(),
+        "uninstall must fail when hidden lockfile persistence fails"
+    );
+    assert_eq!(
+        fs::read(project_dir.join("package.json")).unwrap(),
+        manifest_before,
+        "uninstall must roll back package.json on lockfile failure"
+    );
+    assert_eq!(
+        fs::read(project_dir.join("package-lock.json")).unwrap(),
+        lockfile_before,
+        "uninstall must roll back package-lock.json on hidden lockfile failure"
+    );
+    assert!(
+        project_dir.join("node_modules/pkg-a").exists(),
+        "uninstall must not delete packages when metadata persistence failed"
+    );
+}
+
+#[tokio::test]
+async fn test_install_midflight_extraction_failure_cleans_up_partial_package_dirs() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(project_dir.join("node_modules/untouched-pkg")).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(
+        project_dir.join("node_modules/untouched-pkg/package.json"),
+        r#"{"name":"untouched-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    // Build a tarball that writes package.json + file `sub`, then tries to write `sub/nested.js`
+    // (failing mid-flight after package.json is written!).
+    let bad_tgz = {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar = Builder::new(&mut gz);
+            let pkg_json = br#"{"name":"midflight-bad","version":"1.0.0"}"#;
+            let mut h1 = Header::new_gnu();
+            h1.set_size(pkg_json.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            tar.append_data(&mut h1, "package/package.json", &pkg_json[..])
+                .unwrap();
+
+            let mut h2 = Header::new_gnu();
+            h2.set_size(4);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            tar.append_data(&mut h2, "package/sub", &b"file"[..])
+                .unwrap();
+
+            let mut h3 = Header::new_gnu();
+            h3.set_size(4);
+            h3.set_mode(0o644);
+            h3.set_cksum();
+            tar.append_data(&mut h3, "package/sub/nested.js", &b"fail"[..])
+                .unwrap();
+
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    };
+
+    let good_tgz = create_test_bin_tarball("sibling-good", "1.0.0", "good-cli");
+    fs::write(project_dir.join("midflight-bad.tgz"), &bad_tgz).unwrap();
+    fs::write(project_dir.join("sibling-good.tgz"), &good_tgz).unwrap();
+
+    fs::write(
+        project_dir.join("package.json"),
+        serde_json::json!({
+            "name": "cleanup-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "midflight-bad": "file:./midflight-bad.tgz",
+                "sibling-good": "file:./sibling-good.tgz"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut installer = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir),
+        offline: true,
+        ignore_scripts: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let res = installer.install().await;
+    assert!(
+        res.is_err(),
+        "install must fail when mid-flight extraction fails"
+    );
+
+    assert!(
+        !project_dir.join("node_modules/midflight-bad").exists(),
+        "partial directory with orphan package.json must be removed on extraction failure"
+    );
+    assert!(
+        !project_dir.join("node_modules/sibling-good").exists(),
+        "newly extracted sibling directory in failed batch must be cleaned up"
+    );
+    assert!(
+        project_dir
+            .join("node_modules/untouched-pkg/package.json")
+            .is_file(),
+        "pre-existing untouched package must never be deleted"
+    );
+}
+
+#[tokio::test]
+async fn test_ci_missing_packs_failure_cleans_up_partial_dirs_and_keeps_untouched() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let untouched_tgz = create_test_bin_tarball("untouched-pkg", "1.0.0", "untouched-cli");
+    let good_tgz = create_test_bin_tarball("ci-good", "1.0.0", "ci-cli");
+    let bad_tgz = {
+        // Tarball with escaping symlink so decode fails AFTER missing_packs precreated its dir.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tar = Builder::new(&mut gz);
+            let pkg_json = br#"{"name":"ci-bad","version":"1.0.0"}"#;
+            let mut h1 = Header::new_gnu();
+            h1.set_size(pkg_json.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            tar.append_data(&mut h1, "package/package.json", &pkg_json[..])
+                .unwrap();
+
+            let mut sym = Header::new_gnu();
+            sym.set_entry_type(tar::EntryType::Symlink);
+            sym.set_size(0);
+            sym.set_mode(0o777);
+            tar.append_link(&mut sym, "package/escape", "../../outside")
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        gz.finish().unwrap()
+    };
+
+    fs::write(project_dir.join("untouched-pkg.tgz"), &untouched_tgz).unwrap();
+    fs::write(project_dir.join("ci-good.tgz"), &good_tgz).unwrap();
+    fs::write(project_dir.join("ci-bad.tgz"), &bad_tgz).unwrap();
+
+    let integrity_of = |bytes: &[u8]| -> String {
+        use sha2::Digest;
+        let hash = sha2::Sha512::digest(bytes);
+        format!("sha512-{}", data_encoding::BASE64.encode(&hash))
+    };
+
+    // Seed node_modules with an already-installed untouched package + hidden lockfile.
+    fs::create_dir_all(project_dir.join("node_modules/untouched-pkg")).unwrap();
+    fs::write(
+        project_dir.join("node_modules/untouched-pkg/package.json"),
+        r#"{"name":"untouched-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let mut hidden = LockfileV3::new("ci-cleanup-app", Some("1.0.0".into()));
+    hidden.insert_package(
+        "node_modules/untouched-pkg",
+        LockfilePackage {
+            version: Some("1.0.0".into()),
+            resolved: Some("file:./untouched-pkg.tgz".into()),
+            integrity: Some(integrity_of(&untouched_tgz)),
+            ..Default::default()
+        },
+    );
+    hidden.save_hidden(&project_dir).unwrap();
+
+    fs::write(
+        project_dir.join("package.json"),
+        serde_json::json!({
+            "name": "ci-cleanup-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "untouched-pkg": "file:./untouched-pkg.tgz",
+                "ci-good": "file:./ci-good.tgz",
+                "ci-bad": "file:./ci-bad.tgz"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut lock = LockfileV3::new("ci-cleanup-app", Some("1.0.0".into()));
+    if let Some(root) = lock.root_package_mut() {
+        root.dependencies = Some(BTreeMap::from([
+            (
+                "untouched-pkg".to_string(),
+                "file:./untouched-pkg.tgz".to_string(),
+            ),
+            ("ci-good".to_string(), "file:./ci-good.tgz".to_string()),
+            ("ci-bad".to_string(), "file:./ci-bad.tgz".to_string()),
+        ]));
+    }
+    lock.insert_package(
+        "node_modules/untouched-pkg",
+        LockfilePackage {
+            version: Some("1.0.0".into()),
+            resolved: Some("file:./untouched-pkg.tgz".into()),
+            integrity: Some(integrity_of(&untouched_tgz)),
+            ..Default::default()
+        },
+    );
+    lock.insert_package(
+        "node_modules/ci-good",
+        LockfilePackage {
+            version: Some("1.0.0".into()),
+            resolved: Some("file:./ci-good.tgz".into()),
+            integrity: Some(integrity_of(&good_tgz)),
+            ..Default::default()
+        },
+    );
+    lock.insert_package(
+        "node_modules/ci-bad",
+        LockfilePackage {
+            version: Some("1.0.0".into()),
+            resolved: Some("file:./ci-bad.tgz".into()),
+            integrity: Some(integrity_of(&bad_tgz)),
+            ..Default::default()
+        },
+    );
+    lock.save_to_file(&project_dir.join("package-lock.json"))
+        .unwrap();
+
+    let mut installer = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir.clone()),
+        offline: true,
+        ignore_scripts: true,
+        ..Default::default()
+    })
+    .unwrap();
+    // 1. Lockfile-matched install (`run_ci_internal(false)`) enters `missing_packs` without wiping `node_modules`.
+    let res = installer.install().await;
+    assert!(
+        res.is_err(),
+        "lockfile install must fail when missing_packs contains escaping symlink"
+    );
+    assert!(
+        !project_dir.join("node_modules/ci-bad").exists(),
+        "precreated/partial ci-bad dir must be cleaned up on failure"
+    );
+    assert!(
+        !project_dir.join("node_modules/ci-good").exists(),
+        "newly materialized sibling ci-good dir must be cleaned up on batch failure"
+    );
+    assert!(
+        project_dir
+            .join("node_modules/untouched-pkg/package.json")
+            .is_file(),
+        "pre-existing untouched package must remain intact"
+    );
+
+    // 2. Clean `ci()` (`from_scratch == true`) must also leave no partial `ci-bad` / `ci-good` dirs.
+    let mut ci_installer = Installer::new(InstallOptions {
+        project_dir: project_dir.clone(),
+        cache_dir: Some(cache_dir),
+        offline: true,
+        ignore_scripts: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let ci_res = ci_installer.ci().await;
+    assert!(ci_res.is_err());
+    assert!(!project_dir.join("node_modules/ci-bad").exists());
+    assert!(!project_dir.join("node_modules/ci-good").exists());
+}
