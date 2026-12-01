@@ -9697,6 +9697,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                     files: decoded.files.clone(),
                                     dirs: decoded.dirs.clone(),
                                     symlinks: decoded.symlinks.clone(),
+                                    rel_paths: decoded.rel_paths.clone(),
                                 };
                                 let pkg_target_pack = pkg_target.clone();
                                 let pkg_key_pack = pkg_key_for_pack.clone();
