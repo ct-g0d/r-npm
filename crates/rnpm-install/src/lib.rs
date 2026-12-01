@@ -7913,7 +7913,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
         let pending_pack_tasks = deferred_pack_tasks.take();
 
-        let mut stamped_hidden_lock: Option<LockfileV3> = None;
+        let mut wrote_hidden_lock = false;
         {
             let _lock_guard = collector.enter_phase(Phase::Lockfile);
             let mut lockfile_guard = FileRollbackGuard::new();
@@ -7989,7 +7989,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         },
                     )
                     .context("Failed to save hidden package-lock.json")?;
-                stamped_hidden_lock = Some(actual_lockfile);
+                wrote_hidden_lock = true;
             } else {
                 if hidden_path.exists() {
                     let _ = std::fs::remove_file(&hidden_path);
@@ -8066,12 +8066,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let has_peer_warnings = reify_report
                 .as_ref()
                 .is_some_and(|r| !r.peer_warnings.is_empty());
-            if !has_peer_warnings && stamped_hidden_lock.is_some() {
+            if !has_peer_warnings && wrote_hidden_lock {
                 let _ = fast_path::write_fast_path_stamp(
                     &self.options.project_dir,
                     &self.options,
                     None,
-                    stamped_hidden_lock.as_ref(),
+                    None,
                     computed_funding_count,
                     None,
                     Some(false),
