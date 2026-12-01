@@ -8050,19 +8050,43 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let actual = if from_scratch && !self.options.dry_run {
                 BTreeMap::new()
             } else {
-                let hidden_valid =
-                    validate_hidden_lockfile(&self.options.project_dir, Some(&self.options));
-                reify_report::load_actual(
-                    &self.options.project_dir,
-                    hidden_valid,
-                    Some(&lockfile.packages),
-                )
+                let nm_path = self.options.project_dir.join("node_modules");
+                let nm_is_link = !self.options.dry_run
+                    && (rnpm_fs::is_junction(&nm_path).unwrap_or(false)
+                        || std::fs::symlink_metadata(&nm_path)
+                            .is_ok_and(|m| m.file_type().is_symlink()));
+                if nm_is_link
+                    || (!nm_path.exists() && !rnpm_fs::is_junction(&nm_path).unwrap_or(false))
+                {
+                    BTreeMap::new()
+                } else if let Some((hidden, _)) =
+                    crate::fast_path::validate_hidden_lockfile_loaded(
+                        &self.options.project_dir,
+                        Some(&self.options),
+                    )
+                {
+                    hidden.packages
+                } else {
+                    reify_report::load_actual(
+                        &self.options.project_dir,
+                        false,
+                        Some(&lockfile.packages),
+                    )
+                }
             };
             reify_report_for(&self.options, &lockfile, &actual, None, None)
         });
         if let Some(report) = &mut reify_report {
-            let graph = peer_graph_from_lockfile(&lockfile, &manifest);
-            report.peer_warnings = self.peer_conflict_warnings(&graph, Some(&lockfile)).await;
+            if !self.options.legacy_peer_deps
+                && lockfile.packages.values().any(|p| {
+                    p.peer_dependencies
+                        .as_ref()
+                        .is_some_and(|peers| !peers.is_empty())
+                })
+            {
+                let graph = peer_graph_from_lockfile(&lockfile, &manifest);
+                report.peer_warnings = self.peer_conflict_warnings(&graph, Some(&lockfile)).await;
+            }
         }
         if self.options.dry_run {
             let host_platform = self.options.platform();
@@ -8135,6 +8159,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 unlink_symlinked_dir(&bin_dir)?;
             }
         }
+        // Capture initial absence BEFORE `create_dir_all(&node_modules_dir)` creates
+        // the directory, so fresh-dir warm `install` can take `can_fused_warm`.
+        let nm_initially_absent = !node_modules_dir.exists()
+            && !rnpm_fs::is_junction(&node_modules_dir).unwrap_or(false);
         // `rnpm ci` (`from_scratch == true`) performs a clean wipe of `node_modules`.
         // Incremental `rnpm install` (`from_scratch == false`) preserves `node_modules`
         // and only removes extraneous/mismatched packages in place.
@@ -8147,11 +8175,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 fast_trash_wipe_dir(&node_modules_dir)?;
             }
         } else if self.options.install_strategy != InstallStrategy::Linked
-            && node_modules_dir.exists()
-            && !rnpm_fs::is_junction(&node_modules_dir).unwrap_or(false)
+            && !nm_initially_absent
         {
             let hidden_path = self.options.project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
-            let hidden_matches_disk = std::fs::symlink_metadata(&hidden_path)
+            let hidden_mtime_ok = std::fs::symlink_metadata(&hidden_path)
                 .ok()
                 .and_then(|hm| hm.modified().ok())
                 .is_some_and(|hm| {
@@ -8159,16 +8186,20 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         .ok()
                         .and_then(|nm| nm.modified().ok())
                         .is_none_or(|nm| nm <= hm)
-                })
-                && LockfileV3::load_from_file_readonly(&hidden_path).is_ok();
+                });
+            let loaded_hidden_for_inc = if hidden_mtime_ok {
+                LockfileV3::load_from_file_readonly(&hidden_path).ok()
+            } else {
+                None
+            };
+            let hidden_matches_disk = loaded_hidden_for_inc.is_some();
             // Do not backfill `resolved`/`integrity` from `lockfile.packages` when the
             // hidden lockfile is absent or stale vs `node_modules`, or `pkg_matches_on_disk`
             // would compare desired lockfile metadata against itself.
-            let actual_packages = reify_report::load_actual(
-                &self.options.project_dir,
-                hidden_matches_disk,
-                None,
-            );
+            let actual_packages = match loaded_hidden_for_inc {
+                Some(hidden) => hidden.packages,
+                None => reify_report::load_actual(&self.options.project_dir, false, None),
+            };
             let mut desired_packages: HashMap<&str, &rnpm_lockfile::LockfilePackage> =
                 HashMap::new();
             for (pkg_key, pkg_info) in &lockfile.packages {
@@ -8902,13 +8933,24 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let block_cloning = self.pack_store().is_block_cloning_eligible(&loc_base_dir);
         let had_any_packs = self.pack_store().has_any_packs();
         let clean_targets = from_scratch
-            || (!node_modules_dir.exists()
-                && !rnpm_fs::is_junction(&node_modules_dir).unwrap_or(false)
+            || (nm_initially_absent
                 && packages_to_process
                     .iter()
                     .all(|(k, ..)| k.starts_with("node_modules/")));
+        let is_clean_bin_install = from_scratch
+            || (nm_initially_absent
+                && !self.options.is_global
+                && workspace_members.iter().all(|m| {
+                    std::fs::symlink_metadata(
+                        loc_base_dir.join(&m.relative_path).join("node_modules"),
+                    )
+                    .is_err()
+                }));
+        let use_node_writer = std::env::var("RNPM_WRITER")
+            .is_ok_and(|pref| pref.eq_ignore_ascii_case("node"));
         let can_fused_warm = had_any_packs
             && clean_targets
+            && !use_node_writer
             && !stage_into_pack_store_only
             && !block_cloning
             && !self.options.offline
@@ -9332,24 +9374,48 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let already_materialized_keys: HashSet<String> = if !missing_packs.is_empty() {
             let t_missing_start = std::time::Instant::now();
             let node_modules_dir_v = rnpm_fs::to_verbatim_path(&node_modules_dir);
-            let mut dirs_to_precreate = Vec::with_capacity(missing_packs.len() * 2 + 1);
             let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
+            let mut dirs_to_precreate = Vec::new();
             if !stage_into_pack_store_only {
                 dirs_to_precreate.push(node_modules_dir_v.clone());
-                for (_, pkg_key, _, _, is_optional, _) in &missing_packs {
-                    if *is_optional {
-                        continue;
+                if use_node_writer {
+                    dirs_to_precreate.reserve(missing_packs.len() * 2);
+                    for (_, pkg_key, _, _, is_optional, _) in &missing_packs {
+                        if *is_optional {
+                            continue;
+                        }
+                        let pkg_key_clean = if cfg!(windows) && pkg_key.contains('/') {
+                            pkg_key.replace('/', "\\")
+                        } else {
+                            pkg_key.clone()
+                        };
+                        let target = loc_base_dir_v.join(pkg_key_clean);
+                        if let Some(parent) = target.parent() {
+                            dirs_to_precreate.push(parent.to_path_buf());
+                        }
+                        dirs_to_precreate.push(target);
                     }
-                    let pkg_key_clean = if cfg!(windows) && pkg_key.contains('/') {
-                        pkg_key.replace('/', "\\")
-                    } else {
-                        pkg_key.clone()
-                    };
-                    let target = loc_base_dir_v.join(pkg_key_clean);
-                    if let Some(parent) = target.parent() {
-                        dirs_to_precreate.push(parent.to_path_buf());
+                } else {
+                    let mut seen_parents: HashSet<PathBuf> = HashSet::new();
+                    seen_parents.insert(node_modules_dir_v.clone());
+                    for (_, pkg_key, _, _, is_optional, _) in &missing_packs {
+                        if *is_optional {
+                            continue;
+                        }
+                        let pkg_key_clean = if cfg!(windows) && pkg_key.contains('/') {
+                            pkg_key.replace('/', "\\")
+                        } else {
+                            pkg_key.clone()
+                        };
+                        let target = loc_base_dir_v.join(pkg_key_clean);
+                        if let Some(parent) = target.parent() {
+                            if !seen_parents.contains(parent) {
+                                let p = parent.to_path_buf();
+                                seen_parents.insert(p.clone());
+                                dirs_to_precreate.push(p);
+                            }
+                        }
                     }
-                    dirs_to_precreate.push(target);
                 }
                 let dir_refs: Vec<&Path> = dirs_to_precreate.iter().map(|p| p.as_path()).collect();
                 let _ = precreate_directories(dir_refs);
@@ -9364,18 +9430,24 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let semaphore = Arc::clone(&self.io_semaphore);
             let active_semaphore = Arc::new(tokio::sync::Semaphore::new(48));
             let cpu_semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+            let direct_write_semaphore =
+                Arc::new(tokio::sync::Semaphore::new(ci_writer_cfg.worker_threads.max(1)));
             let pack_persist_semaphore = Arc::new(tokio::sync::Semaphore::new(16));
-            let mut init_dirs = std::collections::HashSet::with_capacity(dirs_to_precreate.len());
-            init_dirs.extend(dirs_to_precreate);
-            let seen_dirs = Arc::new(std::sync::RwLock::new(init_dirs));
-            let mut join_set = tokio::task::JoinSet::new();
-
-            let mut async_writer = if stage_into_pack_store_only {
-                None
-            } else {
+            let mut async_writer = if !stage_into_pack_store_only && use_node_writer {
                 rnpm_fs::AsyncFileWriter::spawn_with_config(ci_writer_cfg.worker_threads, 4096).ok()
+            } else {
+                None
             };
             let writer_sender = async_writer.as_ref().map(|w| w.sender());
+            let seen_dirs: Option<Arc<std::sync::RwLock<HashSet<PathBuf>>>> = if writer_sender.is_some() {
+                let mut init_dirs = std::collections::HashSet::with_capacity(dirs_to_precreate.len());
+                init_dirs.extend(dirs_to_precreate);
+                Some(Arc::new(std::sync::RwLock::new(init_dirs)))
+            } else {
+                drop(dirs_to_precreate);
+                None
+            };
+            let mut join_set = tokio::task::JoinSet::new();
 
             for (idx, pkg_key, resolved_url, integrity_str, is_optional, has_bins_or_scripts) in
                 &missing_packs
@@ -9383,8 +9455,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 let sem = Arc::clone(&semaphore);
                 let active_sem = Arc::clone(&active_semaphore);
                 let cpu_sem = Arc::clone(&cpu_semaphore);
+                let direct_write_sem = Arc::clone(&direct_write_semaphore);
                 let pack_persist_sem = Arc::clone(&pack_persist_semaphore);
-                let seen_dirs = Arc::clone(&seen_dirs);
+                let seen_dirs = seen_dirs.clone();
                 let cache = self.cache().clone();
                 let registry_client = self.registry_client().clone();
                 let project_dir = loc_base_dir.clone();
@@ -9564,43 +9637,18 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let loc_base_dir_v = rnpm_fs::to_verbatim_path(&project_dir);
                         let pkg_target = loc_base_dir_v.join(pkg_key_clean);
                         let pkg_key_for_pack = pkg_key.clone();
+                        let mat_collector = worker_collector.clone();
+                        let pack_store_bg = Arc::clone(&pack_store);
+                        let cache_bg = cache.clone();
+                        let pack_sem_bg = Arc::clone(&pack_persist_sem);
+                        let cancel_bg_worker = Arc::clone(&cancel_bg);
+                        let integrity_bg = integrity_str.clone();
+                        let to_cache_bg = to_cache.clone();
+                        let tokio_handle = tokio::runtime::Handle::current();
                         tokio::task::spawn_blocking(move || {
-                            let _hold_cpu = _cpu_permit;
                             let decoded = rnpm_cache::PackStore::decode_package_tarball(&bytes, &pkg_target, &pkg_key_for_pack)
                                 .map_err(|e| anyhow!("{e}"))?;
-
-                            if !stage_into_pack_store_only {
-                                for d in &decoded.dirs {
-                                    let already_created = {
-                                        let guard = seen_dirs
-                                            .read()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        guard.contains(d)
-                                    };
-                                    if !already_created {
-                                        // Safely create directory without holding the global lock during I/O
-                                        std::fs::create_dir_all(d).map_err(|e| {
-                                            anyhow!("Failed to create directory '{}': {e}", d.display())
-                                        })?;
-
-                                        // Mark as created only after successful create_dir_all
-                                        let mut guard = seen_dirs
-                                            .write()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        guard.insert(d.clone());
-                                        let mut curr = d.as_path();
-                                        while let Some(parent) = curr.parent() {
-                                            if parent == project_dir || parent.as_os_str().is_empty() {
-                                                break;
-                                            }
-                                            if !guard.insert(parent.to_path_buf()) {
-                                                break;
-                                            }
-                                            curr = parent;
-                                        }
-                                    }
-                                }
-                            }
+                            drop(_cpu_permit);
 
                             let pkg_json_target = pkg_target.join("package.json");
                             let has_binding_gyp = decoded.files.iter().any(|f| {
@@ -9631,9 +9679,100 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             } else {
                                 None
                             };
+                            let symlinks = decoded.symlinks.clone();
+
+                            // For required packages on the direct Rust extraction path, kick off
+                            // pack/blob persistence concurrently with node_modules file writes.
+                            let early_pack_task = if !stage_into_pack_store_only
+                                && writer_sender_clone.is_none()
+                                && !is_optional
+                            {
+                                let decoded_for_pack = rnpm_cache::DecodedPackage {
+                                    files: decoded.files.clone(),
+                                    dirs: decoded.dirs.clone(),
+                                    symlinks: decoded.symlinks.clone(),
+                                };
+                                let pkg_target_pack = pkg_target.clone();
+                                let pkg_key_pack = pkg_key_for_pack.clone();
+                                Some(tokio_handle.spawn(async move {
+                                    if cancel_bg_worker.load(std::sync::atomic::Ordering::Relaxed) {
+                                        return Ok(());
+                                    }
+                                    let _permit = pack_sem_bg
+                                        .acquire_owned()
+                                        .await
+                                        .map_err(|e| anyhow!("{e}"))?;
+                                    if cancel_bg_worker.load(std::sync::atomic::Ordering::Relaxed) {
+                                        return Ok(());
+                                    }
+                                    tokio::task::spawn_blocking(move || {
+                                        let _hold_permit = _permit;
+                                        if cancel_bg_worker.load(std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            return Ok::<(), anyhow::Error>(());
+                                        }
+                                        if !integrity_bg.is_empty() {
+                                            pack_store_bg
+                                                .put_decoded_package_uncached(
+                                                    &integrity_bg,
+                                                    &pkg_target_pack,
+                                                    &decoded_for_pack,
+                                                    false,
+                                                )
+                                                .map_err(|e| {
+                                                    anyhow!(
+                                                        "Failed to persist pack for {pkg_key_pack} ({integrity_bg}): {e}"
+                                                    )
+                                                })?;
+                                        }
+                                        if let Some((blob_bytes, sha512_hex)) = to_cache_bg {
+                                            cache_bg.put_blob_direct(&blob_bytes, &sha512_hex).map_err(|e| {
+                                                anyhow!(
+                                                    "Failed to write cache blob for {pkg_key_pack} ({sha512_hex}): {e}"
+                                                )
+                                            })?;
+                                        }
+                                        Ok::<(), anyhow::Error>(())
+                                    })
+                                    .await
+                                    .map_err(|e| anyhow!("pack worker panicked: {e}"))?
+                                }))
+                            } else {
+                                None
+                            };
 
                             if !stage_into_pack_store_only {
                                 if let Some(ref sender) = writer_sender_clone {
+                                    if let Some(ref seen_dirs) = seen_dirs {
+                                        for d in &decoded.dirs {
+                                            let already_created = {
+                                                let guard = seen_dirs
+                                                    .read()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                guard.contains(d)
+                                            };
+                                            if !already_created {
+                                                std::fs::create_dir_all(d).map_err(|e| {
+                                                    anyhow!("Failed to create directory '{}': {e}", d.display())
+                                                })?;
+
+                                                let mut guard = seen_dirs
+                                                    .write()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                guard.insert(d.clone());
+                                                let mut curr = d.as_path();
+                                                while let Some(parent) = curr.parent() {
+                                                    if parent == project_dir || parent.as_os_str().is_empty() {
+                                                        break;
+                                                    }
+                                                    if !guard.insert(parent.to_path_buf()) {
+                                                        break;
+                                                    }
+                                                    curr = parent;
+                                                }
+                                            }
+                                        }
+                                    }
                                     if timing_debug {
                                         let now_ms = t_missing_start.elapsed().as_millis() as u64;
                                         tm_first_enqueue.fetch_min(now_ms, std::sync::atomic::Ordering::Relaxed);
@@ -9652,23 +9791,119 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         tm_last_enqueue.fetch_max(now_ms, std::sync::atomic::Ordering::Relaxed);
                                     }
                                 } else {
-                                    for file in &decoded.files {
-                                        rnpm_fs::writer::write_file_fast(&file.path, &file.data, file.mode, 65536)
-                                            .map_err(|e| anyhow!("Failed to write file '{}': {e}", file.path.display()))?;
+                                    let _write_permit = tokio_handle
+                                        .block_on(direct_write_sem.acquire())
+                                        .map_err(|e| anyhow!("direct writer semaphore closed: {e}"))?;
+                                    let t_mat = std::time::Instant::now();
+                                    let write_res: anyhow::Result<()> = (|| {
+                                        if !clean_targets
+                                            && (rnpm_fs::is_junction(&pkg_target).unwrap_or(false)
+                                                || std::fs::symlink_metadata(&pkg_target)
+                                                    .is_ok_and(|m| m.file_type().is_symlink()))
+                                        {
+                                            unlink_symlinked_dir(&pkg_target)?;
+                                        }
+                                        let mut dir_buf: Vec<u16> = Vec::with_capacity(260);
+                                        let mut wide_buf: Vec<u16> = Vec::with_capacity(260);
+                                        let mut local_dirs: HashSet<PathBuf> =
+                                            HashSet::with_capacity(decoded.dirs.len() + 1);
+                                        rnpm_fs::writer::create_dir_fast_buf(&pkg_target, &mut dir_buf)
+                                            .map_err(|e| {
+                                                anyhow!(
+                                                    "Failed to create directory '{}': {e}",
+                                                    pkg_target.display()
+                                                )
+                                            })?;
+                                        local_dirs.insert(pkg_target.clone());
+                                        for d in &decoded.dirs {
+                                            if local_dirs.insert(d.clone()) {
+                                                rnpm_fs::writer::create_dir_fast_buf(d, &mut dir_buf)
+                                                    .map_err(|e| {
+                                                        anyhow!(
+                                                            "Failed to create directory '{}': {e}",
+                                                            d.display()
+                                                        )
+                                                    })?;
+                                            }
+                                        }
+                                        if timing_debug {
+                                            let now_ms = t_missing_start.elapsed().as_millis() as u64;
+                                            tm_first_enqueue.fetch_min(now_ms, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        let mut local_files: u64 = 0;
+                                        let mut local_bytes: u64 = 0;
+                                        for file in &decoded.files {
+                                            rnpm_fs::writer::write_file_fast_buf(
+                                                &file.path,
+                                                &file.data,
+                                                file.mode,
+                                                65536,
+                                                &mut wide_buf,
+                                                false,
+                                            )
+                                            .map_err(|e| {
+                                                anyhow!(
+                                                    "Failed to write file '{}': {e}",
+                                                    file.path.display()
+                                                )
+                                            })?;
+                                            local_files += 1;
+                                            local_bytes += file.data.len() as u64;
+                                        }
+                                        if local_files > 0 {
+                                            rnpm_fs::tarball::record_files_created_batch(
+                                                local_files,
+                                                local_bytes,
+                                            );
+                                        }
+                                        if timing_debug {
+                                            let now_ms = t_missing_start.elapsed().as_millis() as u64;
+                                            tm_last_enqueue.fetch_max(now_ms, std::sync::atomic::Ordering::Relaxed);
+                                            tm_nm_count.fetch_add(local_files, std::sync::atomic::Ordering::Relaxed);
+                                            tm_nm_bytes.fetch_add(local_bytes, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        Ok(())
+                                    })();
+                                    if let Err(err) = write_res {
+                                        if let Some(ref handle) = early_pack_task {
+                                            handle.abort();
+                                        }
+                                        // Clean up any partial extraction so a failed write never
+                                        // leaves a half-populated package behind on disk.
+                                        let _ = rnpm_fs::remove_dir_all_safe(&pkg_target);
+                                        return Err(anyhow!("MATERIALIZE_WRITE_ERROR: {err}"));
                                     }
+                                    mat_collector.record_phase(Phase::Materialize, t_mat.elapsed());
                                 }
                             }
 
-                            Ok::<(rnpm_cache::DecodedPackage, PathBuf, Option<Manifest>, bool, bool), anyhow::Error>((decoded, pkg_target, in_mem_manifest, has_no_scripts, has_funding))
+                            Ok::<_, anyhow::Error>((
+                                (early_pack_task.is_none()).then_some(decoded),
+                                early_pack_task,
+                                pkg_target,
+                                symlinks,
+                                in_mem_manifest,
+                                has_no_scripts,
+                                has_funding,
+                            ))
                         })
                         .await
                         .map_err(|e| anyhow!("decode worker panicked: {e}"))?
                     };
 
-                    let (decoded, pkg_target, in_mem_manifest, has_no_scripts, has_funding) = match decoded_res {
+                    let (
+                        deferred_decoded,
+                        early_pack_task,
+                        pkg_target,
+                        symlinks,
+                        in_mem_manifest,
+                        has_no_scripts,
+                        has_funding,
+                    ) = match decoded_res {
                         Ok(tuple) => tuple,
                         Err(e) => {
-                            if is_optional {
+                            let is_write_err = e.to_string().starts_with("MATERIALIZE_WRITE_ERROR:");
+                            if is_optional && !is_write_err {
                                 warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to decode {pkg_key}: {e}");
                                 return Ok(None);
                             } else {
@@ -9677,56 +9912,60 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     };
 
-                    let symlinks = decoded.symlinks.clone();
                     let funding_entry = is_top_level_nm_pkg(&pkg_key).then_some((pkg_key.clone(), has_funding));
                     let manifest_entry = in_mem_manifest.map(|m| (pkg_key.clone(), m));
                     let no_scripts_entry = has_no_scripts.then(|| pkg_key.clone());
                     drop(_active_permit);
-                    let pack_task = tokio::task::spawn(async move {
-                        if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        let _permit = pack_persist_sem
-                            .acquire_owned()
-                            .await
-                            .map_err(|e| anyhow!("{e}"))?;
-                        if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                            return Ok(());
-                        }
-                        tokio::task::spawn_blocking(move || {
-                            let _hold_permit = _permit;
+                    let pack_task = if let Some(handle) = early_pack_task {
+                        handle
+                    } else {
+                        let decoded = deferred_decoded.expect("decoded present when early_pack_task is None");
+                        tokio::task::spawn(async move {
                             if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                                return Ok::<(), anyhow::Error>(());
+                                return Ok(());
                             }
-                            let populate_cas = false;
-                            if !integrity_str.is_empty() {
-                                pack_store
-                                    .put_decoded_package_uncached(
-                                        &integrity_str,
-                                        &pkg_target,
-                                        &decoded,
-                                        populate_cas,
-                                    )
-                                    .map_err(|e| {
+                            let _permit = pack_persist_sem
+                                .acquire_owned()
+                                .await
+                                .map_err(|e| anyhow!("{e}"))?;
+                            if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            tokio::task::spawn_blocking(move || {
+                                let _hold_permit = _permit;
+                                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                                    return Ok::<(), anyhow::Error>(());
+                                }
+                                let populate_cas = false;
+                                if !integrity_str.is_empty() {
+                                    pack_store
+                                        .put_decoded_package_uncached(
+                                            &integrity_str,
+                                            &pkg_target,
+                                            &decoded,
+                                            populate_cas,
+                                        )
+                                        .map_err(|e| {
+                                            anyhow!(
+                                                "Failed to persist pack for {pkg_key} ({integrity_str}): {e}"
+                                            )
+                                        })?;
+                                }
+
+                                if let Some((blob_bytes, sha512_hex)) = to_cache {
+                                    cache.put_blob_direct(&blob_bytes, &sha512_hex).map_err(|e| {
                                         anyhow!(
-                                            "Failed to persist pack for {pkg_key} ({integrity_str}): {e}"
+                                            "Failed to write cache blob for {pkg_key} ({sha512_hex}): {e}"
                                         )
                                     })?;
-                            }
+                                }
 
-                            if let Some((blob_bytes, sha512_hex)) = to_cache {
-                                cache.put_blob_direct(&blob_bytes, &sha512_hex).map_err(|e| {
-                                    anyhow!(
-                                        "Failed to write cache blob for {pkg_key} ({sha512_hex}): {e}"
-                                    )
-                                })?;
-                            }
-
-                            Ok::<(), anyhow::Error>(())
+                                Ok::<(), anyhow::Error>(())
+                            })
+                            .await
+                            .map_err(|e| anyhow!("pack worker panicked: {e}"))?
                         })
-                        .await
-                        .map_err(|e| anyhow!("pack worker panicked: {e}"))?
-                    });
+                    };
 
                     Ok(Some((
                         idx,
@@ -10292,7 +10531,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 loc_base_ref,
                                 bin_dir_ref,
                                 nm_dir_ref,
-                                from_scratch,
+                                is_clean_bin_install,
                                 None,
                                 self.options.force,
                                 (!bin_headers.is_empty()).then_some(&bin_headers),
@@ -10894,7 +11133,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     &loc_base_dir,
                     &bin_dir,
                     &node_modules_dir,
-                    from_scratch,
+                    is_clean_bin_install,
                     Some(&collector),
                     self.options.force,
                     (!bin_header_refs.is_empty()).then_some(&bin_header_refs),

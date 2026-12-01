@@ -1668,10 +1668,33 @@ fn materialize_items_slice<T: MatItem>(
                     break;
                 }
             }
-            if approx_bytes < 512 * 1024 {
-                num_threads = num_threads.min((total_files / 20).max(4)).min(8);
-            } else if approx_bytes < 4 * 1024 * 1024 {
-                num_threads = num_threads.min(12);
+            #[cfg(windows)]
+            {
+                // On Windows NVMe, small-file batches are dominated by per-file
+                // CreateFileW + Defender syscall latency; scale with file count
+                // rather than throttling small-byte batches down to 4 threads.
+                let win_cap = std::thread::available_parallelism()
+                    .map(|n| (n.get() * 2).clamp(8, 24))
+                    .unwrap_or(16);
+                let target_cap = num_threads.min(win_cap);
+                let file_scaled = total_files
+                    .div_ceil(2)
+                    .max(8)
+                    .min(target_cap)
+                    .min(total_files);
+                if approx_bytes < 512 * 1024 {
+                    num_threads = num_threads.min(file_scaled);
+                } else if approx_bytes < 4 * 1024 * 1024 {
+                    num_threads = num_threads.min(file_scaled.max(12.min(num_threads)));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if approx_bytes < 512 * 1024 {
+                    num_threads = num_threads.min((total_files / 20).max(4)).min(8);
+                } else if approx_bytes < 4 * 1024 * 1024 {
+                    num_threads = num_threads.min(12);
+                }
             }
         }
         if total_files == 1 || num_threads <= 1 {
