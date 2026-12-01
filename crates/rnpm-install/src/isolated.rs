@@ -243,6 +243,7 @@ pub fn shake256_16(data: &[u8]) -> [u8; 16] {
     stream.finalize()
 }
 
+#[cfg(target_arch = "x86_64")]
 struct ArenaStreamCursor<'a> {
     arena: &'a [u8],
     ranges: &'a [(usize, usize)],
@@ -252,6 +253,7 @@ struct ArenaStreamCursor<'a> {
     finished: bool,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl<'a> ArenaStreamCursor<'a> {
     #[inline]
     fn new(arena: &'a [u8], ranges: &'a [(usize, usize)]) -> Self {
@@ -1086,13 +1088,26 @@ fn should_omit(pkg: &LockfilePackage, omit: &Omit) -> bool {
 }
 
 fn lookup_local_package<'a>(lock: &'a LockfileV3, loc: &str) -> Option<&'a LockfilePackage> {
-    lock.packages.get(loc).or_else(|| {
-        if loc.contains('/') {
-            lock.packages.get(&loc.replace('/', "\\"))
-        } else {
-            None
-        }
-    })
+    lock.packages
+        .get(loc)
+        .or_else(|| {
+            if loc.contains('/') {
+                lock.packages.get(&loc.replace('/', "\\"))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            lock.packages
+                .iter()
+                .find(|(k, p)| {
+                    !k.is_empty()
+                        && !is_external_location(k)
+                        && p.link != Some(true)
+                        && normalize_local_path(k) == loc
+                })
+                .map(|(_, p)| p)
+        })
 }
 
 struct Builder<'a> {
@@ -1863,16 +1878,6 @@ pub fn plan(lock: &LockfileV3, omit: Omit, manifests: &HashMap<String, Value>) -
     plan_with_options(lock, omit, manifests, None, &PlanContext::default())
 }
 
-#[allow(dead_code)]
-fn plan_with_cache(
-    lock: &LockfileV3,
-    omit: Omit,
-    manifests: &HashMap<String, Value>,
-    cache: Option<&rnpm_cache::Cache>,
-) -> IsolatedPlan {
-    plan_with_options(lock, omit, manifests, cache, &PlanContext::default())
-}
-
 pub(crate) fn plan_with_options(
     lock: &LockfileV3,
     omit: Omit,
@@ -2606,7 +2611,8 @@ impl crate::Installer {
                 }) else {
                     continue;
                 };
-                let bin_dir = project.join(join(folder, "node_modules")).join(".bin");
+                let bin_dir =
+                    rnpm_fs::to_verbatim_path(&project.join(join(folder, "node_modules")).join(".bin"));
                 for (bin_name, script) in bins {
                     let script = script.trim_start_matches("./");
                     let target_script = rnpm_fs::to_verbatim_path(&project.join(target).join(script));
@@ -2941,6 +2947,37 @@ mod tests {
             .find(|l| l.location == "packages/ws-a/node_modules/dep")
             .unwrap();
         assert_eq!(ws_dep_link.target, dep_entry.location);
+
+        // Unnormalized synthetic local key (`./packages/ws-b`) must still populate hidden_lock
+        // and pass cached plan validation.
+        let mut unnorm_pkgs = lock.packages.clone();
+        unnorm_pkgs.insert(
+            "./packages/ws-b".to_string(),
+            LockfilePackage {
+                name: Some("ws-b".to_string()),
+                version: Some("1.0.0".to_string()),
+                ..Default::default()
+            },
+        );
+        let unnorm_lock = LockfileV3 {
+            packages: unnorm_pkgs,
+            ..lock
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let disk_cache = rnpm_cache::Cache::new(temp.path()).unwrap();
+        let ctx = PlanContext::default();
+        let k = plan_cache_key(&unnorm_lock, &empty_omit(), &HashMap::new(), &ctx);
+        let p_unnorm = plan_with_options(
+            &unnorm_lock,
+            empty_omit(),
+            &HashMap::new(),
+            Some(&disk_cache),
+            &ctx,
+        );
+        assert!(p_unnorm.hidden_lock["packages"].get("packages/ws-b").is_some());
+        let (_, cached_bytes) = disk_cache.get(&k).unwrap().unwrap();
+        let env: CachedIsolatedPlan = serde_json::from_slice(&cached_bytes).unwrap();
+        assert!(validate_cached_plan(&env, &k));
     }
 
     #[test]
