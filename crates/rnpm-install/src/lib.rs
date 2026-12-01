@@ -8946,8 +8946,11 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     )
                     .is_err()
                 }));
+        let use_node_writer = std::env::var("RNPM_WRITER")
+            .is_ok_and(|pref| pref.eq_ignore_ascii_case("node"));
         let can_fused_warm = had_any_packs
             && clean_targets
+            && !use_node_writer
             && !stage_into_pack_store_only
             && !block_cloning
             && !self.options.offline
@@ -9370,8 +9373,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
         let already_materialized_keys: HashSet<String> = if !missing_packs.is_empty() {
             let t_missing_start = std::time::Instant::now();
-            let use_node_writer = std::env::var("RNPM_WRITER")
-                .is_ok_and(|pref| pref.eq_ignore_ascii_case("node"));
             let node_modules_dir_v = rnpm_fs::to_verbatim_path(&node_modules_dir);
             let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
             let mut dirs_to_precreate = Vec::new();
@@ -9429,6 +9430,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let semaphore = Arc::clone(&self.io_semaphore);
             let active_semaphore = Arc::new(tokio::sync::Semaphore::new(48));
             let cpu_semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+            let direct_write_semaphore =
+                Arc::new(tokio::sync::Semaphore::new(ci_writer_cfg.worker_threads.max(1)));
             let pack_persist_semaphore = Arc::new(tokio::sync::Semaphore::new(16));
             let mut async_writer = if !stage_into_pack_store_only && use_node_writer {
                 rnpm_fs::AsyncFileWriter::spawn_with_config(ci_writer_cfg.worker_threads, 4096).ok()
@@ -9452,6 +9455,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 let sem = Arc::clone(&semaphore);
                 let active_sem = Arc::clone(&active_semaphore);
                 let cpu_sem = Arc::clone(&cpu_semaphore);
+                let direct_write_sem = Arc::clone(&direct_write_semaphore);
                 let pack_persist_sem = Arc::clone(&pack_persist_semaphore);
                 let seen_dirs = seen_dirs.clone();
                 let cache = self.cache().clone();
@@ -9787,6 +9791,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         tm_last_enqueue.fetch_max(now_ms, std::sync::atomic::Ordering::Relaxed);
                                     }
                                 } else {
+                                    let _write_permit = tokio_handle
+                                        .block_on(direct_write_sem.acquire())
+                                        .map_err(|e| anyhow!("direct writer semaphore closed: {e}"))?;
                                     let t_mat = std::time::Instant::now();
                                     let write_res: anyhow::Result<()> = (|| {
                                         if !clean_targets
@@ -9794,7 +9801,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                                 || std::fs::symlink_metadata(&pkg_target)
                                                     .is_ok_and(|m| m.file_type().is_symlink()))
                                         {
-                                            let _ = rnpm_fs::remove_junction(&pkg_target);
+                                            unlink_symlinked_dir(&pkg_target)?;
                                         }
                                         let mut dir_buf: Vec<u16> = Vec::with_capacity(260);
                                         let mut wide_buf: Vec<u16> = Vec::with_capacity(260);
@@ -9861,7 +9868,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         if let Some(ref handle) = early_pack_task {
                                             handle.abort();
                                         }
-                                        return Err(err);
+                                        // Clean up any partial extraction so a failed write never
+                                        // leaves a half-populated package behind on disk.
+                                        let _ = rnpm_fs::remove_dir_all_safe(&pkg_target);
+                                        return Err(anyhow!("MATERIALIZE_WRITE_ERROR: {err}"));
                                     }
                                     mat_collector.record_phase(Phase::Materialize, t_mat.elapsed());
                                 }
@@ -9892,7 +9902,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     ) = match decoded_res {
                         Ok(tuple) => tuple,
                         Err(e) => {
-                            if is_optional {
+                            let is_write_err = e.to_string().starts_with("MATERIALIZE_WRITE_ERROR:");
+                            if is_optional && !is_write_err {
                                 warn!("npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to decode {pkg_key}: {e}");
                                 return Ok(None);
                             } else {
