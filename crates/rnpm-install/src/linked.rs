@@ -46,26 +46,27 @@ impl std::fmt::Display for InstallStrategy {
     }
 }
 
-
 /// Safely creates or replaces an NTFS junction or directory.
 pub fn create_or_replace_junction(link: &Path, target: &Path) -> Result<()> {
-    if let Some(parent) = link.parent() {
+    let link_v = rnpm_fs::to_verbatim_path(link);
+    let target_v = rnpm_fs::to_verbatim_path(target);
+    if let Some(parent) = link_v.parent() {
         fs::create_dir_all(parent)?;
     }
-    if let Ok(meta) = fs::symlink_metadata(link) {
-        if meta.file_type().is_symlink() || is_junction(link).unwrap_or(false) {
-            let _ = remove_junction(link);
+    if let Ok(meta) = fs::symlink_metadata(&link_v) {
+        if meta.file_type().is_symlink() || is_junction(&link_v).unwrap_or(false) {
+            let _ = remove_junction(&link_v);
             #[cfg(unix)]
-            let _ = fs::remove_file(link);
+            let _ = fs::remove_file(&link_v);
             #[cfg(windows)]
-            let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
+            let _ = fs::remove_dir(&link_v).or_else(|_| fs::remove_file(&link_v));
         } else if meta.is_dir() {
-            let _ = remove_dir_all_safe(link);
+            let _ = remove_dir_all_safe(&link_v);
         } else {
-            let _ = fs::remove_file(link);
+            let _ = fs::remove_file(&link_v);
         }
     }
-    create_junction(link, target).map_err(|e| {
+    create_junction(&link_v, &target_v).map_err(|e| {
         anyhow!(
             "Failed to create junction from {:?} to {:?}: {}",
             link,
@@ -94,21 +95,36 @@ pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolves a dependency from an arbitrary consumer location in a LockfileV3 tree,
+/// reusing `buf` across ancestor scope probes to avoid per-probe heap allocations.
+pub fn resolve_lockfile_dep_ref_with_buf<'a>(
+    lockfile: &'a LockfileV3,
+    consumer_loc: &str,
+    dep_name: &str,
+    buf: &mut String,
+) -> Option<(&'a str, &'a LockfilePackage)> {
+    for scope in rnpm_solver::hoisting::iter_ancestor_scopes(consumer_loc) {
+        buf.clear();
+        if !scope.is_empty() {
+            buf.push_str(scope);
+            buf.push('/');
+        }
+        buf.push_str("node_modules/");
+        buf.push_str(dep_name);
+        if let Some((key, pkg)) = lockfile.packages.get_key_value(buf.as_str()) {
+            return Some((key.as_str(), pkg));
+        }
+    }
+    None
+}
+
 /// Resolves a dependency from an arbitrary consumer location in a LockfileV3 tree.
 pub fn resolve_lockfile_dep<'a>(
     lockfile: &'a LockfileV3,
     consumer_loc: &str,
     dep_name: &str,
 ) -> Option<(String, &'a LockfilePackage)> {
-    for scope in rnpm_solver::hoisting::iter_ancestor_scopes(consumer_loc) {
-        let candidate = if scope.is_empty() {
-            format!("node_modules/{dep_name}")
-        } else {
-            format!("{scope}/node_modules/{dep_name}")
-        };
-        if let Some(pkg) = lockfile.packages.get(&candidate) {
-            return Some((candidate, pkg));
-        }
-    }
-    None
+    let mut buf = String::with_capacity(consumer_loc.len() + dep_name.len() + 16);
+    resolve_lockfile_dep_ref_with_buf(lockfile, consumer_loc, dep_name, &mut buf)
+        .map(|(k, pkg)| (k.to_string(), pkg))
 }
