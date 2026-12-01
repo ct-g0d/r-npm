@@ -535,19 +535,6 @@ pub fn scan_node_modules_with_links(project_dir: &Path) -> Result<Vec<(String, b
     Ok(discovered)
 }
 
-fn scan_node_modules_with_junctions(project_dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let entries = scan_node_modules_with_links(project_dir)?;
-    let mut discovered = Vec::with_capacity(entries.len());
-    let mut junction_prefixes = Vec::new();
-    for (pkg_rel, is_junc) in entries {
-        if is_junc {
-            junction_prefixes.push(pkg_rel.clone());
-        }
-        discovered.push(pkg_rel);
-    }
-    Ok((discovered, junction_prefixes))
-}
-
 fn scan_nm_directory_with_links(
     project_dir: &Path,
     nm_rel_posix: &str,
