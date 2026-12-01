@@ -149,7 +149,8 @@ pub use node_writer::{
 };
 
 pub use atomic::{
-    extract_and_replace, recover_atomic_writes, recover_dir_replacement, replace_dir_with_retries,
+    atomic_write_file, atomic_write_file_with_options, extract_and_replace, recover_atomic_writes,
+    recover_dir_replacement, replace_dir_with_retries, AtomicWriteOptions,
 };
 pub use block_clone::{
     block_clones_performed, clone_file_from_pack, clone_or_write_pack_file, duplicate_extents,

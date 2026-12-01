@@ -2892,9 +2892,11 @@ impl Manifest {
                 source: err,
             })?;
         }
-        fs::write(path, content).map_err(|err| ManifestError::Io {
-            path: path.to_path_buf(),
-            source: err,
+        crate::atomic::atomic_write_file(path, content.as_bytes()).map_err(|err| {
+            ManifestError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            }
         })?;
         Ok(())
     }

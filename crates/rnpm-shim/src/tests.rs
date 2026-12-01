@@ -1928,3 +1928,126 @@ fn test_read_long_shebang_over_512_bytes() {
         "normalized script should remain intact"
     );
 }
+
+#[test]
+fn test_create_shim_trio_atomic_overwrite_and_mode_preservation() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let dir = tempdir().unwrap();
+    let bin_dir = dir.path().join(".bin");
+    let pkg_dir = dir.path().join("pkg");
+    fs::create_dir_all(&pkg_dir).unwrap();
+
+    let script_v1 = pkg_dir.join("cli-v1.js");
+    let script_v2 = pkg_dir.join("cli-v2.js");
+    fs::write(&script_v1, b"#!/usr/bin/env node\nconsole.log('v1');\n").unwrap();
+    fs::write(&script_v2, b"#!/usr/bin/env python3\nprint('v2')\n").unwrap();
+
+    let trio = generator::create_shim_trio(&script_v1, &bin_dir, "atomic-tool").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&trio.sh_path, &trio.cmd_path, &trio.ps1_path] {
+            let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "shim {} must have mode 0o755", p.display());
+        }
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_reader = Arc::clone(&done);
+    let sh_path = trio.sh_path.clone();
+    let cmd_path = trio.cmd_path.clone();
+    let ps1_path = trio.ps1_path.clone();
+    let reader = std::thread::spawn(move || {
+        let mut checks = 0usize;
+        while !done_reader.load(Ordering::Relaxed) || checks < 20 {
+            let sh = fs::read_to_string(&sh_path).unwrap();
+            let cmd = fs::read_to_string(&cmd_path).unwrap();
+            let ps1 = fs::read_to_string(&ps1_path).unwrap();
+            assert!(sh.starts_with("#!/bin/sh"), "truncated sh shim: {sh:?}");
+            assert!(cmd.starts_with("@ECHO off"), "truncated cmd shim: {cmd:?}");
+            assert!(
+                ps1.starts_with("#!/usr/bin/env pwsh"),
+                "truncated ps1 shim: {ps1:?}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&sh_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o755, "reader observed non-executable sh shim");
+            }
+            checks += 1;
+            if done_reader.load(Ordering::Relaxed) && checks >= 20 {
+                break;
+            }
+        }
+        checks
+    });
+
+    for round in 0..24 {
+        let target = if round % 2 == 0 {
+            &script_v2
+        } else {
+            &script_v1
+        };
+        generator::create_shim_trio(target, &bin_dir, "atomic-tool").unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    assert!(reader.join().unwrap() >= 20);
+
+    let leftovers: Vec<_> = fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover .tmp files: {leftovers:?}");
+}
+
+#[test]
+fn test_create_shim_trio_rolls_back_on_partial_failure() {
+    let dir = tempdir().unwrap();
+    let bin_dir = dir.path().join(".bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let target = dir.path().join("cli.js");
+    fs::write(&target, b"#!/usr/bin/env node\nconsole.log(1);\n").unwrap();
+
+    // Case 1: Fresh creation where the 3rd file (.ps1) fails because a directory blocks it.
+    let fresh_ps1_blocker = bin_dir.join("freshfail.ps1");
+    fs::create_dir_all(&fresh_ps1_blocker).unwrap();
+
+    let fresh_err = generator::create_shim_trio(&target, &bin_dir, "freshfail");
+    assert!(fresh_err.is_err(), "blocking .ps1 directory must fail trio");
+    assert!(
+        !bin_dir.join("freshfail").exists(),
+        "newly created sh shim must be rolled back on partial trio failure"
+    );
+    assert!(
+        !bin_dir.join("freshfail.cmd").exists(),
+        "newly created cmd shim must be rolled back on partial trio failure"
+    );
+    assert!(fresh_ps1_blocker.is_dir());
+
+    // Case 2: Overwrite where earlier shims had prior contents and the 3rd file fails.
+    let ov_sh = bin_dir.join("ovfail");
+    let ov_cmd = bin_dir.join("ovfail.cmd");
+    let ov_ps1_blocker = bin_dir.join("ovfail.ps1");
+    fs::write(&ov_sh, b"previous-sh-content").unwrap();
+    fs::write(&ov_cmd, b"previous-cmd-content").unwrap();
+    fs::create_dir_all(&ov_ps1_blocker).unwrap();
+
+    let ov_err = generator::create_shim_trio(&target, &bin_dir, "ovfail");
+    assert!(ov_err.is_err(), "blocking .ps1 directory must fail overwrite");
+    assert_eq!(fs::read(&ov_sh).unwrap(), b"previous-sh-content");
+    assert_eq!(fs::read(&ov_cmd).unwrap(), b"previous-cmd-content");
+
+    let leftovers: Vec<_> = fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover .tmp files: {leftovers:?}");
+}

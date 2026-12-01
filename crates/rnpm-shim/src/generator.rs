@@ -7,7 +7,6 @@ use crate::{
     push_escaped_ps1_arg, sanitize_shebang_program,
 };
 use rnpm_core::manifest::{Manifest, PackageBin};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The string contents of the executable shim trio (sh, cmd, ps1).
@@ -41,44 +40,6 @@ fn set_executable_mode(path: &Path) -> Result<(), std::io::Error> {
 #[cfg(not(unix))]
 fn set_executable_mode(_path: &Path) -> Result<(), std::io::Error> {
     Ok(())
-}
-
-fn prepare_shim_destination(path: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            let attrs = meta.file_attributes();
-            if attrs & 0x400 != 0 {
-                if attrs & 0x10 != 0 {
-                    let _ = std::fs::remove_dir(path);
-                } else {
-                    let _ = std::fs::remove_file(path);
-                }
-                return;
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            if meta.file_type().is_symlink() {
-                let _ = std::fs::remove_file(path);
-                return;
-            }
-        }
-        #[cfg(windows)]
-        if meta.permissions().readonly() {
-            let mut perms = meta.permissions();
-            perms.set_readonly(false);
-            let _ = std::fs::set_permissions(path, perms);
-        }
-        #[cfg(unix)]
-        if meta.permissions().readonly() {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = meta.permissions();
-            perms.set_mode(perms.mode() | 0o200);
-            let _ = std::fs::set_permissions(path, perms);
-        }
-    }
 }
 
 /// Generates the content of the executable shim trio for a target script.
@@ -257,23 +218,160 @@ exit $ret\r\n",
     ShimContent { sh, cmd, ps1 }
 }
 
-fn write_trio_shim_file(path: &Path, data: &[u8]) -> Result<(), ShimError> {
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        f.write_all(data).map_err(|e| ShimError::Io {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-        return Ok(());
+fn prepare_shim_for_atomic_replace(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            // Unix rename() atomically replaces symlinks without pre-unlinking; on Windows,
+            // replacing a symlink can fail without removing the link entry first.
+            #[cfg(windows)]
+            {
+                let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
+            }
+        } else if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
     }
-    prepare_shim_destination(path);
-    std::fs::write(path, data).map_err(|e| ShimError::Io {
+}
+
+fn write_trio_shim_file(path: &Path, data: &[u8]) -> Result<(), ShimError> {
+    prepare_shim_for_atomic_replace(path);
+    rnpm_core::atomic_write_file_with_options(
+        path,
+        data,
+        rnpm_core::AtomicWriteOptions {
+            unix_mode: Some(0o755),
+            follow_symlinks: false,
+        },
+    )
+    .map_err(|e| ShimError::Io {
         path: path.to_path_buf(),
         source: e,
     })
+}
+
+enum ShimBackup {
+    Missing,
+    File {
+        bytes: Vec<u8>,
+        permissions: std::fs::Permissions,
+    },
+    Symlink {
+        target: PathBuf,
+        #[cfg(windows)]
+        was_dir: bool,
+    },
+}
+
+fn snapshot_shim_target(path: &Path) -> Result<ShimBackup, ShimError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::read_link(path).map_err(|e| ShimError::Io {
+                path: path.to_path_buf(),
+                source: e,
+            })?;
+            Ok(ShimBackup::Symlink {
+                target,
+                #[cfg(windows)]
+                was_dir: meta.is_dir(),
+            })
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let bytes = std::fs::read(path).map_err(|e| ShimError::Io {
+                path: path.to_path_buf(),
+                source: e,
+            })?;
+            Ok(ShimBackup::File {
+                bytes,
+                permissions: meta.permissions(),
+            })
+        }
+        Ok(meta) => {
+            let (kind, msg) = if meta.is_dir() {
+                (
+                    std::io::ErrorKind::IsADirectory,
+                    format!(
+                        "EEXIST: refusing to overwrite existing directory {} with bin link",
+                        path.display()
+                    ),
+                )
+            } else {
+                (
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Unsupported existing shim target at {}", path.display()),
+                )
+            };
+            Err(ShimError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(kind, msg),
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ShimBackup::Missing),
+        Err(err) => Err(ShimError::Io {
+            path: path.to_path_buf(),
+            source: err,
+        }),
+    }
+}
+
+fn restore_shim_target(path: &Path, backup: &ShimBackup) {
+    match backup {
+        ShimBackup::Missing => {
+            let _ = std::fs::remove_file(path);
+        }
+        ShimBackup::File { bytes, permissions } => {
+            prepare_shim_for_atomic_replace(path);
+            let _ = rnpm_core::atomic_write_file_with_options(
+                path,
+                bytes,
+                rnpm_core::AtomicWriteOptions {
+                    unix_mode: None,
+                    follow_symlinks: false,
+                },
+            );
+            let _ = std::fs::set_permissions(path, permissions.clone());
+        }
+        ShimBackup::Symlink {
+            target,
+            #[cfg(windows)]
+            was_dir,
+        } => {
+            let _ = std::fs::remove_file(path);
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(target, path);
+            }
+            #[cfg(windows)]
+            {
+                if *was_dir {
+                    let _ = std::os::windows::fs::symlink_dir(target, path);
+                } else {
+                    let _ = std::os::windows::fs::symlink_file(target, path);
+                }
+            }
+        }
+    }
+}
+
+/// Atomically writes a shim trio (`sh`, `.cmd`, `.ps1`) with preflight backup snapshots and
+/// full rollback (including the failing destination itself) if any companion fails.
+pub(crate) fn write_shim_trio_atomically(targets: [(&Path, &[u8]); 3]) -> Result<(), ShimError> {
+    let backups = [
+        snapshot_shim_target(targets[0].0)?,
+        snapshot_shim_target(targets[1].0)?,
+        snapshot_shim_target(targets[2].0)?,
+    ];
+
+    for (idx, (path, data)) in targets.iter().enumerate() {
+        if let Err(err) = write_trio_shim_file(path, data) {
+            for prev_idx in (0..=idx).rev() {
+                restore_shim_target(targets[prev_idx].0, &backups[prev_idx]);
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// Generates the standard executable shim trio into `bin_dir` for a target script file.
@@ -311,19 +409,17 @@ fn create_shim_trio_with_precreated_dir(
         })?;
     }
 
-    // 5. Write shims to disk
+    // 5. Write shims to disk atomically; roll back earlier files in the trio if any step fails.
     let sh_path = bin_dir.join(bin_name);
     let cmd_path = bin_dir.join(format!("{bin_name}.cmd"));
     let ps1_path = bin_dir.join(format!("{bin_name}.ps1"));
 
-    write_trio_shim_file(&sh_path, content.sh.as_bytes())?;
-    let _ = set_executable_mode(&sh_path);
-
-    write_trio_shim_file(&cmd_path, content.cmd.as_bytes())?;
-    let _ = set_executable_mode(&cmd_path);
-
-    write_trio_shim_file(&ps1_path, content.ps1.as_bytes())?;
-    let _ = set_executable_mode(&ps1_path);
+    let trio_targets = [
+        (sh_path.as_path(), content.sh.as_bytes()),
+        (cmd_path.as_path(), content.cmd.as_bytes()),
+        (ps1_path.as_path(), content.ps1.as_bytes()),
+    ];
+    write_shim_trio_atomically(trio_targets)?;
 
     Ok(ShimTrio {
         name: bin_name.to_string(),

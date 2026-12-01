@@ -4,6 +4,7 @@
     clippy::should_implement_trait
 )]
 
+pub mod atomic;
 pub mod error;
 mod fast_hash;
 pub mod integrity;
@@ -15,6 +16,11 @@ pub mod platform_list;
 pub mod semver;
 pub mod spec;
 pub mod workspace;
+
+pub use atomic::{
+    atomic_write_file, atomic_write_file_with_options, resolve_atomic_write_target,
+    AtomicWriteOptions,
+};
 
 pub use error::{
     CoreError, IntegrityError, ManifestError, OverrideError, SemverError, SpecError, WorkspaceError,

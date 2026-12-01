@@ -3658,7 +3658,10 @@ impl LockfileV3 {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, content)?;
+        rnpm_core::atomic_write_file(path, content.as_bytes())?;
+        if path.file_name().and_then(|n| n.to_str()) == Some(".package-lock.json") {
+            Self::sync_hidden_lockfile_mtime(path);
+        }
         Ok(())
     }
 
@@ -3964,8 +3967,28 @@ impl LockfileV3 {
         if let Some(parent) = hidden_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&hidden_path, content)?;
+        rnpm_core::atomic_write_file(&hidden_path, content.as_bytes())?;
+        Self::sync_hidden_lockfile_mtime(&hidden_path);
         Ok(())
+    }
+
+    /// Atomic temp-file creation + rename inside `node_modules/` advances the directory's
+    /// mtime after the temp file's content mtime was recorded. Re-stamp the hidden
+    /// lockfile mtime so `hidden_mtime >= nm_mtime` without touching `node_modules/`.
+    fn sync_hidden_lockfile_mtime(hidden_path: &Path) {
+        if let Some(parent) = hidden_path.parent() {
+            if let Ok(nm_mtime) = fs::metadata(parent).and_then(|m| m.modified()) {
+                let hidden_mtime = fs::metadata(hidden_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                if hidden_mtime.is_none_or(|hm| nm_mtime > hm) {
+                    if let Ok(file) = fs::OpenOptions::new().write(true).open(hidden_path) {
+                        let target_time = std::time::SystemTime::now().max(nm_mtime);
+                        let _ = file.set_modified(target_time);
+                    }
+                }
+            }
+        }
     }
 
     /// Serializes with npm's `json-stringify-nice` key ordering so diffs against npm are minimal.

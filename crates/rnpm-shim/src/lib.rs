@@ -1312,133 +1312,23 @@ pub fn create_shims_with_preloaded_header(
     bin_dir_precreated: bool,
     preloaded_header: Option<&[u8]>,
 ) -> Result<()> {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let is_dot_bin = bin_dir.file_name().is_some_and(|f| f == ".bin");
     let posix_path = bin_dir.join(bin_name);
     let cmd_path = bin_dir.join(format!("{bin_name}.cmd"));
     let ps1_path = bin_dir.join(format!("{bin_name}.ps1"));
 
-    let (existing_posix_meta, existing_cmd_meta, existing_ps1_meta) = if is_dot_bin {
-        (None, None, None)
-    } else {
-        if !bin_dir_precreated {
-            fs::create_dir_all(bin_dir)
-                .with_context(|| format!("Failed to create bin dir {}", bin_dir.display()))?;
-        }
+    if !bin_dir_precreated {
+        fs::create_dir_all(bin_dir)
+            .with_context(|| format!("Failed to create bin dir {}", bin_dir.display()))?;
+    }
+    if !is_dot_bin {
         let rel_target = compute_symlink_target(bin_dir, target_rel_from_node_modules);
-        (
-            check_existing_bin_collision_meta(bin_dir, &posix_path, &rel_target, force)?,
-            check_existing_bin_collision_meta(bin_dir, &cmd_path, &rel_target, force)?,
-            check_existing_bin_collision_meta(bin_dir, &ps1_path, &rel_target, force)?,
-        )
-    };
-
-    let remove_reparse_or_prepare = |path: &Path, meta: &fs::Metadata| -> Result<()> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            let attrs = meta.file_attributes();
-            if attrs & 0x400 != 0 {
-                if attrs & 0x10 != 0 {
-                    fs::remove_dir(path).with_context(|| {
-                        format!(
-                            "Failed to remove existing directory reparse point {}",
-                            path.display()
-                        )
-                    })?;
-                } else {
-                    fs::remove_file(path).with_context(|| {
-                        format!(
-                            "Failed to remove existing file reparse point {}",
-                            path.display()
-                        )
-                    })?;
-                }
-            } else if meta.is_dir() {
-                anyhow::bail!(
-                    "EEXIST: refusing to overwrite existing directory {} with bin link",
-                    path.display()
-                );
-            } else if meta.permissions().readonly() {
-                let mut perms = meta.permissions();
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            if meta.file_type().is_symlink() {
-                fs::remove_file(path).with_context(|| {
-                    format!("Failed to remove existing symlink {}", path.display())
-                })?;
-            } else if meta.permissions().readonly() {
-                let mut perms = meta.permissions();
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(path, perms);
-            }
-        }
-        Ok(())
-    };
-
-    let write_shim_file_dot_bin = |path: &Path, data: &[u8]| -> Result<()> {
-        if !force {
-            // Optimistic CREATE_NEW: 0 symlink_metadata syscalls on fresh installs.
-            match fs::OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(mut f) => {
-                    return f
-                        .write_all(data)
-                        .with_context(|| format!("Failed to write shim {}", path.display()));
-                }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::AlreadyExists
-                        || e.kind() == std::io::ErrorKind::PermissionDenied => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir_all(bin_dir).with_context(|| {
-                        format!("Failed to create bin dir {}", bin_dir.display())
-                    })?;
-                    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
-                        Ok(mut f) => {
-                            return f.write_all(data).with_context(|| {
-                                format!("Failed to write shim {}", path.display())
-                            });
-                        }
-                        Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {}
-                        Err(e2) => {
-                            return Err(e2).with_context(|| {
-                                format!("Failed to write shim {}", path.display())
-                            });
-                        }
-                    }
-                }
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Failed to write shim {}", path.display()));
-                }
-            }
-        }
-
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                remove_reparse_or_prepare(path, &meta)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !bin_dir_precreated => {
-                fs::create_dir_all(bin_dir)
-                    .with_context(|| format!("Failed to create bin dir {}", bin_dir.display()))?;
-            }
-            Err(_) => {}
-        }
-        fs::write(path, data).with_context(|| format!("Failed to write shim {}", path.display()))
-    };
-
-    let write_shim_file_global =
-        |path: &Path, known_meta: Option<fs::Metadata>, data: &[u8]| -> Result<()> {
-            if let Some(ref meta) = known_meta {
-                remove_reparse_or_prepare(path, meta)?;
-            }
-            fs::write(path, data)
-                .with_context(|| format!("Failed to write shim {}", path.display()))
-        };
+        let _ = check_existing_bin_collision_meta(bin_dir, &posix_path, &rel_target, force)?;
+        let _ = check_existing_bin_collision_meta(bin_dir, &cmd_path, &rel_target, force)?;
+        let _ = check_existing_bin_collision_meta(bin_dir, &ps1_path, &rel_target, force)?;
+    }
 
     // Single-open target shebang read (+ optional CRLF normalization).
     let custom = if is_dot_bin {
@@ -1586,16 +1476,22 @@ pub fn create_shims_with_preloaded_header(
 
     if is_dot_bin {
         if let Some((sh, cmd, ps1)) = custom {
-            write_shim_file_dot_bin(&posix_path, sh.as_bytes())?;
-            write_shim_file_dot_bin(&cmd_path, cmd.as_bytes())?;
-            write_shim_file_dot_bin(&ps1_path, ps1.as_bytes())?;
+            generator::write_shim_trio_atomically([
+                (posix_path.as_path(), sh.as_bytes()),
+                (cmd_path.as_path(), cmd.as_bytes()),
+                (ps1_path.as_path(), ps1.as_bytes()),
+            ])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         } else {
             let posix_content = generate_posix_shim(target_rel_from_node_modules);
-            write_shim_file_dot_bin(&posix_path, posix_content.as_bytes())?;
             let cmd_content = generate_cmd_shim(target_rel_from_node_modules);
-            write_shim_file_dot_bin(&cmd_path, cmd_content.as_bytes())?;
             let ps1_content = generate_ps1_shim(target_rel_from_node_modules);
-            write_shim_file_dot_bin(&ps1_path, ps1_content.as_bytes())?;
+            generator::write_shim_trio_atomically([
+                (posix_path.as_path(), posix_content.as_bytes()),
+                (cmd_path.as_path(), cmd_content.as_bytes()),
+                (ps1_path.as_path(), ps1_content.as_bytes()),
+            ])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     } else {
         let rel_path = if cfg!(windows) {
@@ -1604,9 +1500,12 @@ pub fn create_shims_with_preloaded_header(
             format!("../lib/node_modules/{target_rel_from_node_modules}")
         };
         let content = generator::generate_shim_content(&rel_path, None);
-        write_shim_file_global(&posix_path, existing_posix_meta, content.sh.as_bytes())?;
-        write_shim_file_global(&cmd_path, existing_cmd_meta, content.cmd.as_bytes())?;
-        write_shim_file_global(&ps1_path, existing_ps1_meta, content.ps1.as_bytes())?;
+        generator::write_shim_trio_atomically([
+            (posix_path.as_path(), content.sh.as_bytes()),
+            (cmd_path.as_path(), content.cmd.as_bytes()),
+            (ps1_path.as_path(), content.ps1.as_bytes()),
+        ])
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
     Ok(())
