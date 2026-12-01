@@ -51,8 +51,10 @@ pub mod fast_path;
 mod legacy_lock;
 pub use legacy_lock::detect_lockfile_version;
 pub use fast_path::{
-    compute_input_fingerprint, compute_project_fingerprint, validate_hidden_lockfile,
-    validate_hidden_lockfile_simple,
+    compute_cli_flags_fingerprint, compute_input_fingerprint, compute_project_fingerprint,
+    try_pre_config_hot_noop_sync, try_pre_installer_hot_noop_sync, validate_hidden_lockfile,
+    validate_hidden_lockfile_simple, write_fast_path_stamp, PreConfigHotNoopHit,
+    PreConfigNoopQuery, FAST_PATH_STAMP_FILE, FAST_PATH_STAMP_REL_PATH,
 };
 
 pub mod timing;
@@ -607,14 +609,20 @@ async fn flush_pending_packument_writes(
 }
 
 /// npm never creates node_modules when nothing is reified, so drop one that
-/// holds nothing but the hidden lockfile.
+/// holds nothing but the hidden lockfile / fast-path stamp.
 fn remove_node_modules_if_empty(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
-    if names.iter().all(|n| n == ".package-lock.json") {
+    if names.iter().all(|n| {
+        n == ".package-lock.json"
+            || n == crate::fast_path::FAST_PATH_STAMP_FILE
+            || n == ".rnpm-fastpath.stamp"
+    }) {
         let _ = std::fs::remove_file(dir.join(".package-lock.json"));
+        let _ = std::fs::remove_file(dir.join(crate::fast_path::FAST_PATH_STAMP_FILE));
+        let _ = std::fs::remove_file(dir.join(".rnpm-fastpath.stamp"));
         let _ = std::fs::remove_dir(dir);
     }
 }
@@ -2576,6 +2584,8 @@ pub struct InstallOptions {
     pub min_release_age_exclude: Vec<String>,
     /// Override for resolved config (e.g. inherited from outer install during git dependency prepare).
     pub config_override: Option<rnpm_config::Config>,
+    /// Pre-config raw CLI flags fingerprint for pre-`Config::load` sidecar matching.
+    pub cli_flags_fingerprint: Option<[u8; 32]>,
 }
 
 impl InstallOptions {
@@ -2711,6 +2721,7 @@ impl Default for InstallOptions {
             before_cutoff: None,
             min_release_age_exclude: Vec::new(),
             config_override: None,
+            cli_flags_fingerprint: None,
         }
     }
 }
@@ -3518,9 +3529,79 @@ pub struct Installer {
     manifest_rollback: Vec<(PathBuf, Vec<u8>)>,
 }
 
+/// Apply config-layer defaults (strategy, peer deps, offline/prefer flags, lockfile version,
+/// release-age cutoff, registry URL, source policy) onto `InstallOptions` without creating
+/// `Cache`, `PackStore`, or `RegistryClient`.
+pub fn normalize_install_options_with_config(
+    options: &mut InstallOptions,
+    config: &Config,
+) -> Result<()> {
+    if options.lockfile_version.is_none() {
+        options.lockfile_version = config
+            .get("lockfile-version")
+            .and_then(|v| v.parse().ok());
+    }
+    if options.format_package_lock.is_none() {
+        options.format_package_lock = config.get_bool("format-package-lock");
+    }
+    options.save_bundle |= config.get_bool("save-bundle").unwrap_or(false);
+    // Peer handling is config, whichever command or source sets it.
+    options.legacy_peer_deps |= config.get_bool("legacy-peer-deps").unwrap_or(false);
+    options.strict_peer_deps |= config.get_bool("strict-peer-deps").unwrap_or(false);
+    if !options.force_non_root_policy {
+        if options.before_cutoff.is_none() {
+            options.before_cutoff = config.before_cutoff();
+        }
+        if options.min_release_age_exclude.is_empty() {
+            options.min_release_age_exclude = config.min_release_age_exclude();
+        }
+    }
+    options.offline |= config.get_bool("offline").unwrap_or(false);
+    options.prefer_offline |= config.get_bool("prefer-offline").unwrap_or(false);
+    options.prefer_online |= config.get_bool("prefer-online").unwrap_or(false);
+    options.prefer_dedupe |= config.get_bool("prefer-dedupe").unwrap_or(false);
+    options.install_links |= config.get_bool("install-links").unwrap_or(false);
+
+    if options.install_strategy == InstallStrategy::Hoisted {
+        if let Some(strat_str) = config
+            .get("install-strategy")
+            .or_else(|| config.get("install_strategy"))
+        {
+            if let Ok(strat) = strat_str.parse::<InstallStrategy>() {
+                options.install_strategy = strat;
+            }
+        } else if config.get_bool("legacy-bundling").unwrap_or(false)
+            || config.get_bool("legacy_bundling").unwrap_or(false)
+        {
+            options.install_strategy = InstallStrategy::Nested;
+        } else if config.get_bool("global-style").unwrap_or(false)
+            || config.get_bool("global_style").unwrap_or(false)
+        {
+            options.install_strategy = InstallStrategy::Shallow;
+        }
+    }
+
+    let registry_url = if let Some(ref reg_str) = options.registry_url {
+        Url::parse(reg_str).context("Invalid registry URL")?
+    } else {
+        config.npmrc.registry.clone()
+    };
+    options.registry_url = Some(registry_url.to_string());
+
+    if options.source_policy_override.is_none() {
+        options.source_policy_override = Some(policy::SourcePolicy::from_config(config));
+    }
+
+    Ok(())
+}
+
 impl Installer {
     pub fn new(options: InstallOptions) -> Result<Self> {
         let mut options = options;
+        if options.cli_flags_fingerprint.is_none() {
+            options.cli_flags_fingerprint =
+                Some(fast_path::cli_flags_fingerprint_from_options(&options));
+        }
         let root_dir = &options.project_dir;
         if options.is_global && !root_dir.join("package.json").exists() {
             let _ = std::fs::create_dir_all(root_dir);
@@ -3537,58 +3618,15 @@ impl Installer {
             Config::load(Some(root_dir)).unwrap_or_default()
         };
         options.config_override = Some(config.clone());
-        if options.lockfile_version.is_none() {
-            options.lockfile_version = config
-                .get("lockfile-version")
-                .and_then(|v| v.parse().ok());
-        }
-        if options.format_package_lock.is_none() {
-            options.format_package_lock = config.get_bool("format-package-lock");
-        }
+        normalize_install_options_with_config(&mut options, &config)?;
         rnpm_lockfile::set_format_package_lock(options.effective_format_package_lock());
-        options.save_bundle |= config.get_bool("save-bundle").unwrap_or(false);
-        // Peer handling is config, whichever command or source sets it.
-        options.legacy_peer_deps |= config.get_bool("legacy-peer-deps").unwrap_or(false);
-        options.strict_peer_deps |= config.get_bool("strict-peer-deps").unwrap_or(false);
-        if !options.force_non_root_policy {
-            if options.before_cutoff.is_none() {
-                options.before_cutoff = config.before_cutoff();
-            }
-            if options.min_release_age_exclude.is_empty() {
-                options.min_release_age_exclude = config.min_release_age_exclude();
-            }
-        }
-        options.offline |= config.get_bool("offline").unwrap_or(false);
-        options.prefer_offline |= config.get_bool("prefer-offline").unwrap_or(false);
-        options.prefer_online |= config.get_bool("prefer-online").unwrap_or(false);
-        options.prefer_dedupe |= config.get_bool("prefer-dedupe").unwrap_or(false);
-        options.install_links |= config.get_bool("install-links").unwrap_or(false);
-
-        if options.install_strategy == InstallStrategy::Hoisted {
-            if let Some(strat_str) = config
-                .get("install-strategy")
-                .or_else(|| config.get("install_strategy"))
-            {
-                if let Ok(strat) = strat_str.parse::<InstallStrategy>() {
-                    options.install_strategy = strat;
-                }
-            } else if config.get_bool("legacy-bundling").unwrap_or(false)
-                || config.get_bool("legacy_bundling").unwrap_or(false)
-            {
-                options.install_strategy = InstallStrategy::Nested;
-            } else if config.get_bool("global-style").unwrap_or(false)
-                || config.get_bool("global_style").unwrap_or(false)
-            {
-                options.install_strategy = InstallStrategy::Shallow;
-            }
-        }
-
-        let registry_url = if let Some(ref reg_str) = options.registry_url {
-            Url::parse(reg_str).context("Invalid registry URL")?
-        } else {
-            config.npmrc.registry.clone()
-        };
-        options.registry_url = Some(registry_url.to_string());
+        let registry_url = Url::parse(
+            options
+                .registry_url
+                .as_deref()
+                .expect("registry_url set by normalize_install_options_with_config"),
+        )
+        .context("Invalid registry URL")?;
 
         let cache_path = options.cache_dir.clone().unwrap_or_else(|| {
             if let Some(user_cache) = config.npmrc.settings.get("cache") {
@@ -3706,12 +3744,10 @@ impl Installer {
                         .collect()
                 }),
         );
-        let source_policy = if let Some(ref override_policy) = options.source_policy_override {
-            override_policy.clone()
-        } else {
-            policy::SourcePolicy::from_config(&config)
-        };
-        options.source_policy_override = Some(source_policy.clone());
+        let source_policy = options
+            .source_policy_override
+            .clone()
+            .expect("source_policy_override set by normalize_install_options_with_config");
         let script_policy = policy::ScriptPolicy::load(
             &options.project_dir,
             &config,
@@ -4440,6 +4476,18 @@ impl Installer {
             );
         }
 
+        if !self.options.dry_run && !self.options.package_lock_only && !self.options.is_global {
+            let _ = fast_path::write_fast_path_stamp(
+                &self.options.project_dir,
+                &self.options,
+                Some((&pkg_json_bytes, parsed_root)),
+                Some(&actual),
+                cached_funding,
+                None,
+                Some(false),
+            );
+        }
+
         let inventory = actual.packages.len() + usize::from(!actual.packages.contains_key(""));
         if let Some(proj_lock) = loaded_project_lock {
             self.last_lockfile = Some(proj_lock);
@@ -4560,6 +4608,21 @@ impl Installer {
                                         )
                                         .await;
                                 }
+                            }
+                            if !self.options.dry_run
+                                && !self.options.package_lock_only
+                                && !self.options.is_global
+                                && peer_warnings.is_empty()
+                            {
+                                let _ = fast_path::write_fast_path_stamp(
+                                    &self.options.project_dir,
+                                    &self.options,
+                                    None,
+                                    Some(&actual),
+                                    cached_funding,
+                                    None,
+                                    Some(false),
+                                );
                             }
                             if let Some(proj_lock) = loaded_project_lock {
                                 self.last_lockfile = Some(proj_lock);
@@ -7785,6 +7848,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
         let pending_pack_tasks = deferred_pack_tasks.take();
 
+        let mut stamped_hidden_lock: Option<LockfileV3> = None;
         {
             let _lock_guard = collector.enter_phase(Phase::Lockfile);
             let mut lockfile_guard = FileRollbackGuard::new();
@@ -7860,9 +7924,14 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         },
                     )
                     .context("Failed to save hidden package-lock.json")?;
+                stamped_hidden_lock = Some(actual_lockfile);
             } else {
                 if hidden_path.exists() {
                     let _ = std::fs::remove_file(&hidden_path);
+                }
+                let stamp_path = loc_base_dir.join(fast_path::FAST_PATH_STAMP_REL_PATH);
+                if stamp_path.exists() {
+                    let _ = std::fs::remove_file(&stamp_path);
                 }
                 let nm_dir = loc_base_dir.join("node_modules");
                 remove_node_modules_if_empty(&nm_dir);
@@ -7931,6 +8000,20 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 let _ = self
                     .cache()
                     .set_project_fingerprint(&self.options.project_dir, &stored);
+            }
+            let has_peer_warnings = reify_report
+                .as_ref()
+                .is_some_and(|r| !r.peer_warnings.is_empty());
+            if !has_peer_warnings && stamped_hidden_lock.is_some() {
+                let _ = fast_path::write_fast_path_stamp(
+                    &self.options.project_dir,
+                    &self.options,
+                    None,
+                    stamped_hidden_lock.as_ref(),
+                    computed_funding_count,
+                    None,
+                    Some(false),
+                );
             }
         }
 
@@ -11626,6 +11709,20 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 let _ = self
                     .cache()
                     .set_project_fingerprint(&self.options.project_dir, &stored);
+            }
+            let has_peer_warnings = reify_report
+                .as_ref()
+                .is_some_and(|r| !r.peer_warnings.is_empty());
+            if !has_peer_warnings && !self.options.is_global {
+                let _ = fast_path::write_fast_path_stamp(
+                    &self.options.project_dir,
+                    &self.options,
+                    None,
+                    None,
+                    computed_funding_count,
+                    None,
+                    Some(false),
+                );
             }
         }
 
