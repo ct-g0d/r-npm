@@ -8127,21 +8127,22 @@ fn test_stage11_link_tree_bins_shared_crlf_script_and_case_collision_precedence(
     }
     top_bins.push(("SharedTool".to_string(), "bin/shared.js".to_string()));
 
-    // Nested package trying to claim lowercase "sharedtool"
-    let nested_loc = "node_modules/top-multi/node_modules/nested-case".to_string();
-    let nested_dir = top_dir.join("node_modules/nested-case");
-    fs::create_dir_all(nested_dir.join("bin")).unwrap();
+    // Second top-level package (sorts after "top-multi") trying to claim lowercase "sharedtool"
+    // in the SAME root `node_modules/.bin` directory.
+    let second_loc = "node_modules/zzz-case".to_string();
+    let second_dir = nm.join("zzz-case");
+    fs::create_dir_all(second_dir.join("bin")).unwrap();
     fs::write(
-        nested_dir.join("bin/nested.js"),
-        b"#!/usr/bin/env node\r\nconsole.log('nested');\r\n",
+        second_dir.join("bin/second.js"),
+        b"#!/usr/bin/env node\r\nconsole.log('second');\r\n",
     )
     .unwrap();
 
     let known_bins = std::collections::HashMap::from([
         (top_loc.clone(), top_bins),
         (
-            nested_loc.clone(),
-            vec![("sharedtool".to_string(), "bin/nested.js".to_string())],
+            second_loc.clone(),
+            vec![("sharedtool".to_string(), "bin/second.js".to_string())],
         ),
     ]);
 
@@ -8150,7 +8151,7 @@ fn test_stage11_link_tree_bins_shared_crlf_script_and_case_collision_precedence(
     fs::write(bin_dir.join("sharedtool"), b"stale").unwrap();
 
     crate::link_tree_bins(
-        vec![nested_loc, top_loc],
+        vec![second_loc, top_loc],
         Some(&known_bins),
         root,
         &bin_dir,
@@ -8173,7 +8174,7 @@ fn test_stage11_link_tree_bins_shared_crlf_script_and_case_collision_precedence(
         let cmd = fs::read_to_string(bin_dir.join("SharedTool.cmd")).unwrap();
         assert!(
             cmd.contains("top-multi\\bin\\shared.js"),
-            "shallower SharedTool must win on case-insensitive Windows/macOS without racing nested sharedtool: {cmd}"
+            "earlier top-level SharedTool must win on case-insensitive Windows/macOS without racing zzz-case sharedtool: {cmd}"
         );
     }
     #[cfg(any(windows, target_os = "macos"))]
@@ -8187,8 +8188,8 @@ fn test_stage11_link_tree_bins_shared_crlf_script_and_case_collision_precedence(
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let top_target = fs::read_link(bin_dir.join("SharedTool")).unwrap();
-        let nested_target = fs::read_link(bin_dir.join("sharedtool")).unwrap();
+        let second_target = fs::read_link(bin_dir.join("sharedtool")).unwrap();
         assert!(top_target.to_string_lossy().contains("top-multi"));
-        assert!(nested_target.to_string_lossy().contains("nested-case"));
+        assert!(second_target.to_string_lossy().contains("zzz-case"));
     }
 }
