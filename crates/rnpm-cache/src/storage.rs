@@ -3,7 +3,7 @@ use crate::index::{
     encode_hex_lower, legacy_index_path_from_npm, npm_index_path_from_hash, sha256_hex_stack,
     IndexEntry,
 };
-use crate::lock::CacheLock;
+use crate::lock::{CacheLock, CachedMaintenanceLock, MaintenanceLockGuard};
 use data_encoding::{BASE64, HEXLOWER};
 use rnpm_core::{Algorithm, Integrity, IntegrityError};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{sleep, yield_now};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,6 +24,9 @@ use tracing::{debug, warn};
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 static PROCESS_START_NANOS: OnceLock<u128> = OnceLock::new();
 const LOCK_SHARD_COUNT: usize = 64;
+const LEGACY_BLOBS_UNKNOWN: u8 = 0;
+const LEGACY_BLOBS_ABSENT: u8 = 1;
+const LEGACY_BLOBS_PRESENT: u8 = 2;
 
 #[inline]
 fn sha512_digest(data: &[u8]) -> [u8; 64] {
@@ -75,6 +78,13 @@ fn clear_prefix_bitset(bits: &[AtomicU64; 1024]) {
     }
 }
 
+#[inline]
+fn prefix_bitset_clear(bits: &[AtomicU64; 1024], hex: &str) {
+    if let Some((word, mask)) = prefix_index_and_mask(hex) {
+        bits[word].fetch_and(!mask, Ordering::Relaxed);
+    }
+}
+
 #[cfg(windows)]
 #[inline]
 fn p1_index_and_mask(hex: &str) -> Option<(usize, u64)> {
@@ -108,6 +118,25 @@ fn clear_p1_bitset(bits: &[AtomicU64; 4]) {
     for slot in bits {
         slot.store(0, Ordering::Relaxed);
     }
+}
+
+#[cfg(windows)]
+fn clear_p1_and_p12_for_hex(p1_bits: &[AtomicU64; 4], p12_bits: &[AtomicU64; 1024], hex: &str) {
+    if let Some((word, mask)) = p1_index_and_mask(hex) {
+        p1_bits[word].fetch_and(!mask, Ordering::Relaxed);
+    }
+    let b = hex.as_bytes();
+    if b.len() >= 2 {
+        if let (Some(h0), Some(h1)) = (hex_nibble(b[0]), hex_nibble(b[1])) {
+            let p1_byte = ((h0 as usize) << 4) | (h1 as usize);
+            let base_word = p1_byte << 2;
+            for slot in &p12_bits[base_word..base_word + 4] {
+                slot.store(0, Ordering::Relaxed);
+            }
+            return;
+        }
+    }
+    prefix_bitset_clear(p12_bits, hex);
 }
 
 #[inline]
@@ -938,11 +967,97 @@ fn rename_handle_win32(
 /// Fast-path cold write: creates a brand-new file directly with `CREATE_NEW` and exclusive
 /// share mode (`0`), avoiding sibling temp file + `SetFileInformationByHandle(FileRenameInfoEx)`
 /// NTFS rename journal overhead on pristine caches. Callers must fall back to
+#[cfg(windows)]
+fn write_win32_handle_parts(handle: *mut std::ffi::c_void, parts: &[&[u8]]) -> std::io::Result<()> {
+    extern "system" {
+        fn WriteFile(
+            hFile: *mut std::ffi::c_void,
+            lpBuffer: *const std::ffi::c_void,
+            nNumberOfBytesToWrite: u32,
+            lpNumberOfBytesWritten: *mut u32,
+            lpOverlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let write_slice = |data: &[u8]| -> std::io::Result<()> {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let chunk = ((data.len() - offset).min(u32::MAX as usize)) as u32;
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    data[offset..].as_ptr() as *const _,
+                    chunk,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::from_raw_os_error(
+                    unsafe { GetLastError() } as i32,
+                ));
+            }
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "WriteFile returned 0 bytes written",
+                ));
+            }
+            offset += written as usize;
+        }
+        Ok(())
+    };
+
+    if parts.len() <= 2 {
+        for &data in parts {
+            write_slice(data)?;
+        }
+        return Ok(());
+    }
+
+    // Coalesce many small slices (e.g. streamed file payloads + 4 KiB padding) into
+    // bounded 64 KiB writes without allocating a full-pack contiguous buffer.
+    const STAGE_CAP: usize = 64 * 1024;
+    let mut stage = Vec::with_capacity(STAGE_CAP);
+    for &data in parts {
+        if data.is_empty() {
+            continue;
+        }
+        if data.len() >= STAGE_CAP {
+            if !stage.is_empty() {
+                write_slice(&stage)?;
+                stage.clear();
+            }
+            write_slice(data)?;
+            continue;
+        }
+        if stage.len() + data.len() > STAGE_CAP {
+            write_slice(&stage)?;
+            stage.clear();
+        }
+        stage.extend_from_slice(data);
+    }
+    if !stage.is_empty() {
+        write_slice(&stage)?;
+    }
+    Ok(())
+}
+
 /// `write_and_rename_atomic_wide` on any error (including `ERROR_FILE_EXISTS`).
 #[cfg(windows)]
 pub(crate) fn write_create_new_wide_set_mtime(
     wide_target_null: &[u16],
     data: &[u8],
+    set_mtime_nanos: Option<u64>,
+) -> std::io::Result<()> {
+    write_create_new_wide_set_mtime_parts(wide_target_null, &[data], set_mtime_nanos)
+}
+
+#[cfg(windows)]
+pub(crate) fn write_create_new_wide_set_mtime_parts(
+    wide_target_null: &[u16],
+    parts: &[&[u8]],
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<()> {
     #[repr(C)]
@@ -961,13 +1076,6 @@ pub(crate) fn write_create_new_wide_set_mtime(
             dwFlagsAndAttributes: u32,
             hTemplateFile: *mut std::ffi::c_void,
         ) -> *mut std::ffi::c_void;
-        fn WriteFile(
-            hFile: *mut std::ffi::c_void,
-            lpBuffer: *const std::ffi::c_void,
-            nNumberOfBytesToWrite: u32,
-            lpNumberOfBytesWritten: *mut u32,
-            lpOverlapped: *mut std::ffi::c_void,
-        ) -> i32;
         fn SetFileTime(
             hFile: *mut std::ffi::c_void,
             lpCreationTime: *const FileTimeRaw,
@@ -1012,32 +1120,9 @@ pub(crate) fn write_create_new_wide_set_mtime(
         CloseHandle(h);
     };
 
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let chunk = ((data.len() - offset).min(u32::MAX as usize)) as u32;
-        let mut written = 0u32;
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                data[offset..].as_ptr() as *const _,
-                chunk,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            cleanup_and_close(handle);
-            return Err(std::io::Error::from_raw_os_error(err as i32));
-        }
-        if written == 0 {
-            cleanup_and_close(handle);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "WriteFile returned 0 bytes written",
-            ));
-        }
-        offset += written as usize;
+    if let Err(err) = write_win32_handle_parts(handle, parts) {
+        cleanup_and_close(handle);
+        return Err(err);
     }
 
     if let Some(ns) = set_mtime_nanos {
@@ -1070,7 +1155,7 @@ pub(crate) fn write_and_rename_atomic_wide(
         wide_target_null,
         tmp_hint,
         target_hint,
-        data,
+        &[data],
         false,
         None,
     )
@@ -1078,12 +1163,12 @@ pub(crate) fn write_and_rename_atomic_wide(
 }
 
 #[cfg(windows)]
-pub(crate) fn write_and_rename_atomic_wide_set_mtime(
+pub(crate) fn write_and_rename_atomic_wide_set_mtime_parts(
     wide_tmp_null: &[u16],
     wide_target_null: &[u16],
     tmp_hint: Option<&Path>,
     target_hint: &Path,
-    data: &[u8],
+    parts: &[&[u8]],
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<()> {
     write_and_rename_atomic_wide_impl(
@@ -1091,7 +1176,7 @@ pub(crate) fn write_and_rename_atomic_wide_set_mtime(
         wide_target_null,
         tmp_hint,
         target_hint,
-        data,
+        parts,
         false,
         set_mtime_nanos,
     )
@@ -1111,7 +1196,7 @@ pub(crate) fn write_and_rename_atomic_wide_with_mtime(
         wide_target_null,
         Some(tmp_hint),
         target_hint,
-        data,
+        &[data],
         true,
         None,
     )
@@ -1123,7 +1208,7 @@ fn write_and_rename_atomic_wide_impl(
     wide_target_null: &[u16],
     tmp_hint: Option<&Path>,
     target_hint: &Path,
-    data: &[u8],
+    parts: &[&[u8]],
     capture_mtime: bool,
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<Option<u64>> {
@@ -1146,13 +1231,6 @@ fn write_and_rename_atomic_wide_impl(
         fn CreateDirectoryW(
             lpPathName: *const u16,
             lpSecurityAttributes: *mut std::ffi::c_void,
-        ) -> i32;
-        fn WriteFile(
-            hFile: *mut std::ffi::c_void,
-            lpBuffer: *const std::ffi::c_void,
-            nNumberOfBytesToWrite: u32,
-            lpNumberOfBytesWritten: *mut u32,
-            lpOverlapped: *mut std::ffi::c_void,
         ) -> i32;
         fn GetFileTime(
             hFile: *mut std::ffi::c_void,
@@ -1250,32 +1328,9 @@ fn write_and_rename_atomic_wide_impl(
         CloseHandle(h);
     };
 
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let chunk = ((data.len() - offset).min(u32::MAX as usize)) as u32;
-        let mut written = 0u32;
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                data[offset..].as_ptr() as *const _,
-                chunk,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            cleanup_and_close(handle);
-            return Err(std::io::Error::from_raw_os_error(err as i32));
-        }
-        if written == 0 {
-            cleanup_and_close(handle);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "WriteFile returned 0 bytes written",
-            ));
-        }
-        offset += written as usize;
+    if let Err(err) = write_win32_handle_parts(handle, parts) {
+        cleanup_and_close(handle);
+        return Err(err);
     }
 
     if let Some(ns) = set_mtime_nanos {
@@ -1322,14 +1377,14 @@ pub(crate) fn write_and_rename_atomic(
     target_path: &Path,
     data: &[u8],
 ) -> std::io::Result<()> {
-    write_and_rename_atomic_with_set_mtime(temp_path, target_path, data, None)
+    write_and_rename_atomic_parts_with_set_mtime(temp_path, target_path, &[data], None)
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn write_and_rename_atomic_with_set_mtime(
+pub(crate) fn write_and_rename_atomic_parts_with_set_mtime(
     temp_path: &Path,
     target_path: &Path,
-    data: &[u8],
+    parts: &[&[u8]],
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -1341,7 +1396,7 @@ pub(crate) fn write_and_rename_atomic_with_set_mtime(
                     wide_target,
                     Some(temp_path),
                     target_path,
-                    data,
+                    parts,
                     false,
                     set_mtime_nanos,
                 )
@@ -1361,7 +1416,16 @@ pub(crate) fn write_and_rename_atomic_with_set_mtime(
             }
             Err(e) => return Err(e),
         };
-        if let Err(e) = file.write_all(data) {
+        let write_res = if parts.len() <= 2 {
+            parts.iter().try_for_each(|&part| file.write_all(part))
+        } else {
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
+            parts
+                .iter()
+                .try_for_each(|&part| writer.write_all(part))
+                .and_then(|()| writer.flush())
+        };
+        if let Err(e) = write_res {
             drop(file);
             let _ = fs::remove_file(temp_path);
             return Err(e);
@@ -1795,6 +1859,8 @@ pub struct Cache {
     index_prefix_dirs: Arc<[AtomicU64; 1024]>,
     #[cfg(windows)]
     known_empty_blobs: Arc<std::sync::atomic::AtomicBool>,
+    legacy_blob_state: Arc<AtomicU8>,
+    maintenance_lock: CachedMaintenanceLock,
     lock_shards: Arc<[Mutex<()>; LOCK_SHARD_COUNT]>,
     canonical_dirs: Arc<Mutex<std::collections::HashMap<PathBuf, PathBuf>>>,
 }
@@ -1805,12 +1871,18 @@ impl Cache {
         let root = root.as_ref().to_path_buf();
         let locks_dir = root.join("locks");
         let fresh_cache = !locks_dir.is_dir();
+        let legacy_state = if fresh_cache && !root.join("content-v2").join("sha512").is_dir() {
+            LEGACY_BLOBS_ABSENT
+        } else {
+            LEGACY_BLOBS_UNKNOWN
+        };
         if fresh_cache {
             fs::create_dir_all(root.join("content-v2").join("sha512"))?;
             fs::create_dir_all(root.join("index-v5"))?;
             fs::create_dir_all(root.join("tmp"))?;
             fs::create_dir_all(&locks_dir)?;
         }
+        let maintenance_lock = CachedMaintenanceLock::new(root.join(".maintenance.lock"));
         Ok(Self {
             root,
             lock_timeout: CacheLock::DEFAULT_TIMEOUT,
@@ -1823,9 +1895,45 @@ impl Cache {
             index_prefix_dirs: Arc::new([const { AtomicU64::new(0) }; 1024]),
             #[cfg(windows)]
             known_empty_blobs: Arc::new(std::sync::atomic::AtomicBool::new(fresh_cache)),
+            legacy_blob_state: Arc::new(AtomicU8::new(legacy_state)),
+            maintenance_lock,
             lock_shards: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
             canonical_dirs: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
+    }
+
+    #[cfg(test)]
+    fn maintenance_lock_path(&self) -> &Path {
+        self.maintenance_lock.path()
+    }
+
+    /// Acquire an exclusive cross-process maintenance lock for this cache root.
+    pub fn acquire_maintenance_exclusive(&self) -> Result<MaintenanceLockGuard, CacheError> {
+        self.maintenance_lock
+            .acquire_exclusive_timeout(self.lock_timeout)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    CacheError::LockFailed(self.maintenance_lock.path().display().to_string())
+                } else {
+                    CacheError::Io(e)
+                }
+            })
+    }
+
+    /// Acquire a shared cross-process maintenance lease for this cache root.
+    ///
+    /// Callers performing batched cache operations can hold a single guard across the batch
+    /// to amortize OS lock syscalls down to fast same-thread reentrancy checks.
+    pub fn acquire_maintenance_shared(&self) -> Result<MaintenanceLockGuard, CacheError> {
+        self.maintenance_lock
+            .acquire_shared_timeout(self.lock_timeout)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    CacheError::LockFailed(self.maintenance_lock.path().display().to_string())
+                } else {
+                    CacheError::Io(e)
+                }
+            })
     }
 
     /// Configure custom lock acquisition timeout.
@@ -2083,6 +2191,7 @@ impl Cache {
 
     /// Store a pre-verified blob atomically by its known SHA-512 hex digest.
     pub fn put_blob_direct(&self, data: &[u8], sha512_hex: &str) -> Result<(), CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let npm_path = self.npm_blob_path_for_algo(Algorithm::Sha512, sha512_hex);
 
         #[cfg(windows)]
@@ -2148,31 +2257,51 @@ impl Cache {
                         if !path_not_found {
                             p1_bitset_set(&self.blob_p1_dirs, sha512_hex);
                             prefix_bitset_set(&self.blob_prefix_dirs, sha512_hex);
-                            let legacy_path =
-                                Self::legacy_blob_path_from_npm(&npm_path, sha512_hex);
-                            let legacy_match = with_verbatim_wide_stack(&legacy_path, |wide_leg| {
-                                match query_win_attr_wide(wide_leg) {
-                                    WinAttrStat::Dir => Err(CacheError::Io(std::io::Error::new(
-                                        std::io::ErrorKind::AlreadyExists,
-                                        format!(
-                                            "Blob path is a directory: {}",
-                                            legacy_path.display()
-                                        ),
-                                    ))),
-                                    WinAttrStat::File { size, .. } if size == data.len() as u64 => {
-                                        Ok(read_file_win32_once_wide(wide_leg)
-                                            .is_ok_and(|existing| existing.as_slice() == data))
+                            let legacy_state = self.legacy_blob_state.load(Ordering::Relaxed);
+                            if legacy_state != LEGACY_BLOBS_ABSENT {
+                                let legacy_path =
+                                    Self::legacy_blob_path_from_npm(&npm_path, sha512_hex);
+                                let mut found_legacy_file = false;
+                                let legacy_match = with_verbatim_wide_stack(&legacy_path, |wide_leg| {
+                                    match query_win_attr_wide(wide_leg) {
+                                        WinAttrStat::Dir => {
+                                            found_legacy_file = true;
+                                            Err(CacheError::Io(std::io::Error::new(
+                                                std::io::ErrorKind::AlreadyExists,
+                                                format!(
+                                                    "Blob path is a directory: {}",
+                                                    legacy_path.display()
+                                                ),
+                                            )))
+                                        }
+                                        WinAttrStat::File { size, .. } => {
+                                            found_legacy_file = true;
+                                            if size == data.len() as u64 {
+                                                Ok(read_file_win32_once_wide(wide_leg)
+                                                    .is_ok_and(|existing| existing.as_slice() == data))
+                                            } else {
+                                                Ok(false)
+                                            }
+                                        }
+                                        _ => Ok(false),
                                     }
-                                    _ => Ok(false),
+                                })?;
+                                if found_legacy_file {
+                                    self.legacy_blob_state
+                                        .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
                                 }
-                            })?;
-                            if legacy_match {
-                                return Ok(Some(()));
+                                if legacy_match {
+                                    return Ok(Some(()));
+                                }
                             }
                         } else {
-                            // `GetFileAttributesExW` reported `ERROR_PATH_NOT_FOUND`, so pass `None`
-                            // for cached bitsets to bypass any stale directory-existence bits and
-                            // recreate `<p1>/<p2>` before staging the temp file.
+                            // `GetFileAttributesExW` reported `ERROR_PATH_NOT_FOUND`, so clear any
+                            // stale directory-existence bits and recreate `<p1>/<p2>` before staging.
+                            clear_p1_and_p12_for_hex(
+                                &self.blob_p1_dirs,
+                                &self.blob_prefix_dirs,
+                                sha512_hex,
+                            );
                             ensure_sharded_parent_win32_cached(
                                 wide_target,
                                 &npm_path,
@@ -2237,18 +2366,27 @@ impl Cache {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     npm_definitely_missing = true;
                     if !is_path_not_found(&e) {
-                        let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, sha512_hex);
-                        if let Ok(meta) = fs::metadata(&legacy_path) {
-                            if meta.is_dir() {
-                                return Err(CacheError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::AlreadyExists,
-                                    format!("Blob path is a directory: {}", legacy_path.display()),
-                                )));
-                            }
-                            if meta.len() == data.len() as u64 {
-                                if let Ok(existing) = read_file_with_retries(&legacy_path) {
-                                    if existing.as_slice() == data {
-                                        return Ok(());
+                        let legacy_state = self.legacy_blob_state.load(Ordering::Relaxed);
+                        if legacy_state != LEGACY_BLOBS_ABSENT {
+                            let legacy_path =
+                                Self::legacy_blob_path_from_npm(&npm_path, sha512_hex);
+                            if let Ok(meta) = fs::metadata(&legacy_path) {
+                                self.legacy_blob_state
+                                    .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
+                                if meta.is_dir() {
+                                    return Err(CacheError::Io(std::io::Error::new(
+                                        std::io::ErrorKind::AlreadyExists,
+                                        format!(
+                                            "Blob path is a directory: {}",
+                                            legacy_path.display()
+                                        ),
+                                    )));
+                                }
+                                if meta.len() == data.len() as u64 {
+                                    if let Ok(existing) = read_file_with_retries(&legacy_path) {
+                                        if existing.as_slice() == data {
+                                            return Ok(());
+                                        }
                                     }
                                 }
                             }
@@ -2324,9 +2462,11 @@ impl Cache {
                 }
             }
             let _ = remove_file_with_retries(&npm_path);
-        } else {
+        } else if self.legacy_blob_state.load(Ordering::Relaxed) != LEGACY_BLOBS_ABSENT {
             let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, sha512_hex);
             if legacy_path.is_file() {
+                self.legacy_blob_state
+                    .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
                 let _ = remove_file_with_retries(&legacy_path);
             }
         }
@@ -2342,6 +2482,7 @@ impl Cache {
     }
 
     fn read_and_verify_sha512(&self, sha512_hex: &str) -> Result<VerifiedBlobResult, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let npm_path = self.npm_blob_path_for_algo(Algorithm::Sha512, sha512_hex);
         let (bytes, used_path) = match read_file_with_retries(&npm_path) {
             Ok(b) => (b, npm_path),
@@ -2351,7 +2492,11 @@ impl Cache {
                 }
                 let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, sha512_hex);
                 match read_file_with_retries(&legacy_path) {
-                    Ok(b) => (b, legacy_path),
+                    Ok(b) => {
+                        self.legacy_blob_state
+                            .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
+                        (b, legacy_path)
+                    }
                     Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                     Err(e2) => {
                         warn!(
@@ -2471,6 +2616,7 @@ impl Cache {
         &self,
         key: &str,
     ) -> Result<Option<(IndexEntry, ParsedIntegrity)>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let mut hex_buf = [0u8; 64];
         let hash = sha256_hex_stack(key.as_bytes(), &mut hex_buf);
         let npm_path = npm_index_path_from_hash(&self.root, hash);
@@ -2524,6 +2670,7 @@ impl Cache {
         integrity: &str,
         sha512_hex: &str,
     ) -> Result<(), CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         self.put_blob_direct(data, sha512_hex)?;
         let entry = IndexEntry::new(
             key.to_string(),
@@ -2536,6 +2683,7 @@ impl Cache {
     }
 
     fn write_index_entry(&self, key: &str, entry: &IndexEntry) -> Result<(), CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let mut hex_buf = [0u8; 64];
         let hash = sha256_hex_stack(key.as_bytes(), &mut hex_buf);
         let npm_path = npm_index_path_from_hash(&self.root, hash);
@@ -2562,11 +2710,52 @@ impl Cache {
                     Some(&self.index_prefix_dirs),
                     hash,
                 )?;
-                let ok = write_create_new_wide_set_mtime(wide_target, &buf, None).is_ok()
-                    || with_sibling_temp_wide_stack(wide_target, "i", |wide_tmp, tmp_hint| {
-                        write_and_rename_atomic_wide(wide_tmp, wide_target, tmp_hint, &npm_path, &buf)
+                let ok = match write_create_new_wide_set_mtime(wide_target, &buf, None) {
+                    Ok(()) => true,
+                    Err(e) if is_path_not_found(&e) => {
+                        clear_p1_and_p12_for_hex(
+                            &self.index_p1_dirs,
+                            &self.index_prefix_dirs,
+                            hash,
+                        );
+                        ensure_sharded_parent_win32_cached(
+                            wide_target,
+                            &npm_path,
+                            None,
+                            None,
+                            hash,
+                        )?;
+                        p1_bitset_set(&self.index_p1_dirs, hash);
+                        prefix_bitset_set(&self.index_prefix_dirs, hash);
+                        write_create_new_wide_set_mtime(wide_target, &buf, None).is_ok()
+                            || with_sibling_temp_wide_stack(
+                                wide_target,
+                                "i",
+                                |wide_tmp, tmp_hint| {
+                                    write_and_rename_atomic_wide(
+                                        wide_tmp,
+                                        wide_target,
+                                        tmp_hint,
+                                        &npm_path,
+                                        &buf,
+                                    )
+                                    .is_ok()
+                                },
+                            )
+                    }
+                    Err(_) => {
+                        with_sibling_temp_wide_stack(wide_target, "i", |wide_tmp, tmp_hint| {
+                            write_and_rename_atomic_wide(
+                                wide_tmp,
+                                wide_target,
+                                tmp_hint,
+                                &npm_path,
+                                &buf,
+                            )
                             .is_ok()
-                    });
+                        })
+                    }
+                };
                 Ok(ok)
             });
             if res? {
@@ -2583,8 +2772,20 @@ impl Cache {
                 }
                 prefix_bitset_set(&self.index_prefix_dirs, hash);
             }
-            if write_and_rename_atomic(&temp_path, &npm_path, &buf).is_ok() {
-                return Ok(());
+            match write_and_rename_atomic(&temp_path, &npm_path, &buf) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    prefix_bitset_clear(&self.index_prefix_dirs, hash);
+                    if let Some(parent) = npm_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    prefix_bitset_set(&self.index_prefix_dirs, hash);
+                    let retry_tmp = self.create_temp_path("index");
+                    if write_and_rename_atomic(&retry_tmp, &npm_path, &buf).is_ok() {
+                        return Ok(());
+                    }
+                }
+                Err(_) => {}
             }
         }
 
@@ -2612,6 +2813,7 @@ impl Cache {
         expected_integrity: Option<&Integrity>,
         metadata: Option<&[u8]>,
     ) -> Result<IndexEntry, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let (sha512_bytes, integrity) = if let Some(expected) = expected_integrity {
             let bytes = verify_sha512_and_integrity(data, expected, key)?;
             (bytes, expected.to_string())
@@ -2645,6 +2847,7 @@ impl Cache {
         data: &[u8],
         metadata: Option<serde_json::Value>,
     ) -> Result<IndexEntry, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let sha512_bytes = sha512_digest(data);
         let mut hex_buf = [0u8; 128];
         let sha512_hex = encode_hex_lower(&sha512_bytes, &mut hex_buf).to_string();
@@ -2769,6 +2972,8 @@ impl Cache {
             }
             let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, &entry.sha512_hex);
             if legacy_path.exists() {
+                self.legacy_blob_state
+                    .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
                 return Ok(Some((entry, legacy_path)));
             }
         }
@@ -2789,6 +2994,8 @@ impl Cache {
             }
             let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, &hex);
             if legacy_path.exists() {
+                self.legacy_blob_state
+                    .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
                 return Ok(Some((entry, legacy_path)));
             }
         }
@@ -2807,6 +3014,7 @@ impl Cache {
     ) -> Result<IndexEntry, CacheError> {
         use std::io::Read;
 
+        let _maint = self.acquire_maintenance_shared()?;
         let mut src_file = fs::File::open(source_path).map_err(CacheError::Io)?;
         let temp_blob = self.create_temp_path("blob");
         let mut dst_file = match OpenOptions::new()
@@ -2986,6 +3194,7 @@ impl Cache {
     /// Retrieve a blob by its SSRI Integrity descriptor.
     /// If corrupted, auto-purges the corrupt blob, logs a diagnostic, and returns `Ok(None)` for clean re-fetching.
     pub fn get_by_integrity(&self, integrity: &Integrity) -> Result<Option<Vec<u8>>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         if integrity.entries.len() == 1 {
             let entry = &integrity.entries[0];
             if entry.algorithm == Algorithm::Sha512 {
@@ -3005,7 +3214,11 @@ impl Cache {
                     }
                     let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, &hex);
                     match read_file_with_retries(&legacy_path) {
-                        Ok(b) => (b, legacy_path),
+                        Ok(b) => {
+                            self.legacy_blob_state
+                                .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
+                            (b, legacy_path)
+                        }
                         Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                         Err(e2) => {
                             warn!(
@@ -3048,7 +3261,11 @@ impl Cache {
                     }
                     let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, &hex);
                     match read_file_with_retries(&legacy_path) {
-                        Ok(b) => (b, legacy_path),
+                        Ok(b) => {
+                            self.legacy_blob_state
+                                .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
+                            (b, legacy_path)
+                        }
                         Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(e2) => {
                             warn!(
@@ -3081,6 +3298,7 @@ impl Cache {
 
     /// Remove the URL index entry. Other URLs can still reference its blob.
     pub fn purge_key(&self, key: &str) -> Result<(), CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let _key_lock = self.lock_key(key)?;
         self.purge_key_index_files(key)?;
         Ok(())
@@ -3260,6 +3478,7 @@ impl Cache {
 
     /// Clean up any orphaned temporary files in `<cache_root>/tmp` older than `max_age`.
     pub fn clean_stale_temp_files(&self, max_age: Duration) -> Result<usize, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let mut count = 0;
         let clean_entry = |path: &Path, now: SystemTime| -> bool {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -3308,8 +3527,11 @@ impl Cache {
     }
 
     /// Purge known cache subdirectories (`_cacache`, `content-v2`, `index-v5`, `tmp`, `_tmp`, `locks`, `_locks`, `_fingerprints`, `packs`, `cas`)
-    /// cleanly handling Windows file attributes without touching unrelated files in `self.root`.
+    /// cleanly handling Windows file attributes without touching unrelated files in `self.root`
+    /// or `.maintenance.lock`.
     pub fn clean(&self) -> Result<(), CacheError> {
+        // `Cache` and `PackStore` share `<root>/.maintenance.lock` when their roots coincide.
+        let _maint = self.acquire_maintenance_exclusive()?;
         let targets = [
             self.root.join("_cacache"),
             self.root.join("content-v2"),
@@ -3338,9 +3560,12 @@ impl Cache {
         {
             clear_p1_bitset(&self.blob_p1_dirs);
             clear_p1_bitset(&self.index_p1_dirs);
+            self.known_empty_blobs.store(true, Ordering::Relaxed);
         }
         clear_prefix_bitset(&self.blob_prefix_dirs);
         clear_prefix_bitset(&self.index_prefix_dirs);
+        self.legacy_blob_state
+            .store(LEGACY_BLOBS_ABSENT, Ordering::Relaxed);
         fs::create_dir_all(self.root.join("content-v2").join("sha512"))?;
         fs::create_dir_all(self.root.join("index-v5"))?;
         fs::create_dir_all(self.root.join("tmp"))?;
@@ -3504,7 +3729,12 @@ impl Cache {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_path_not_found(&e) => {
                     let legacy_path =
                         Self::legacy_blob_path_from_npm(&npm_path, &entry.sha512_hex);
-                    digest_file_with_retries(&legacy_path)
+                    let res = digest_file_with_retries(&legacy_path);
+                    if res.is_ok() {
+                        self.legacy_blob_state
+                            .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
+                    }
+                    res
                 }
                 Err(e) => Err(e),
             };
@@ -3528,6 +3758,7 @@ impl Cache {
     /// scan `index-v5` entries, purge corrupted indices or orphaned indices pointing to missing blobs,
     /// clean stale temporary files in `tmp`, and return a detailed `VerifyReport`.
     pub fn verify(&self) -> Result<VerifyReport, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let mut report = VerifyReport::default();
         let mut valid_blobs: HashSet<[u8; 64]> = HashSet::new();
 
@@ -3641,6 +3872,7 @@ impl Cache {
     /// Audit and purge all corrupted entries in the cache (blobs and index entries).
     /// Returns the number of purged corrupted files.
     pub fn purge_corrupted(&self) -> Result<usize, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let mut purged = 0;
 
         // 1. Audit content blobs
@@ -3771,6 +4003,7 @@ impl Cache {
         project_dir: &Path,
         fingerprint: &str,
     ) -> Result<(), CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let canonical = self.canonical_project_dir(project_dir);
         let target_path = self.fingerprint_path_from_canonical(&canonical);
         let record = serde_json::json!({
@@ -3998,5 +4231,77 @@ mod atomic_win_tests {
             cache.get(key).unwrap().is_none(),
             "truncated tail after tombstone must not resurrect earlier index entry"
         );
+    }
+
+    #[test]
+    fn write_index_entry_heals_stale_bitsets_after_external_shard_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path()).unwrap();
+        let key = "https://registry.npmjs.org/heal-index/-/heal-index-1.0.0.tgz";
+        let payload = b"heal index payload";
+        cache.put(key, payload, None).unwrap();
+
+        let mut hex_buf = [0u8; 64];
+        let hash = sha256_hex_stack(key.as_bytes(), &mut hex_buf);
+        let idx_path = npm_index_path_from_hash(cache.root(), hash);
+        let p2_dir = idx_path.parent().unwrap().to_path_buf();
+        let p1_dir = p2_dir.parent().unwrap().to_path_buf();
+        assert!(idx_path.is_file());
+
+        // Delete `<p1>` externally while `index_p1_dirs` / `index_prefix_dirs` still have bits set.
+        fs::remove_dir_all(&p1_dir).unwrap();
+        assert!(!p1_dir.exists());
+        assert!(prefix_bitset_has(&cache.index_prefix_dirs, hash));
+
+        // Re-putting must heal the stale bitsets, recreate `<p1>/<p2>`, and persist cleanly.
+        cache.put(key, payload, None).unwrap();
+        assert!(idx_path.is_file());
+        assert!(prefix_bitset_has(&cache.index_prefix_dirs, hash));
+        let (_, got) = cache.get(key).unwrap().unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[test]
+    fn legacy_blob_state_detects_existing_legacy_blobs_and_skips_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path()).unwrap();
+        assert_eq!(
+            cache.legacy_blob_state.load(Ordering::Relaxed),
+            LEGACY_BLOBS_ABSENT
+        );
+
+        let data1 = b"modern blob one";
+        let sha1 = cache.put_blob(data1, None).unwrap();
+        assert_eq!(
+            cache.legacy_blob_state.load(Ordering::Relaxed),
+            LEGACY_BLOBS_ABSENT
+        );
+
+        // Move one blob to its legacy 128-hex filename and reopen Cache on the existing directory.
+        let npm_path = cache.npm_blob_path_for_algo(Algorithm::Sha512, &sha1);
+        let legacy_path = Cache::legacy_blob_path_from_npm(&npm_path, &sha1);
+        fs::rename(&npm_path, &legacy_path).unwrap();
+
+        let reopened = Cache::new(dir.path()).unwrap();
+        assert_eq!(
+            reopened.legacy_blob_state.load(Ordering::Relaxed),
+            LEGACY_BLOBS_UNKNOWN
+        );
+        // Putting the same blob again probes legacy_path, sees the 128-hex file, and reuses it.
+        reopened.put_blob_direct(data1, &sha1).unwrap();
+        assert_eq!(
+            reopened.legacy_blob_state.load(Ordering::Relaxed),
+            LEGACY_BLOBS_PRESENT
+        );
+        assert!(!npm_path.exists());
+        assert_eq!(reopened.get_by_sha512(&sha1).unwrap().as_deref(), Some(&data1[..]));
+
+        // After clean(), legacy_blob_state resets to ABSENT and .maintenance.lock survives.
+        reopened.clean().unwrap();
+        assert_eq!(
+            reopened.legacy_blob_state.load(Ordering::Relaxed),
+            LEGACY_BLOBS_ABSENT
+        );
+        assert!(reopened.maintenance_lock_path().is_file());
     }
 }

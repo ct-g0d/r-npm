@@ -18,6 +18,7 @@
 use crate::error::CacheError;
 pub use crate::error::PackError;
 use crate::index::encode_hex_lower;
+use crate::lock::{CacheLock, CachedMaintenanceLock, MaintenanceLockGuard};
 use data_encoding::{BASE64, HEXLOWER};
 use flate2::bufread::GzDecoder;
 use memmap2::Mmap;
@@ -38,10 +39,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{sleep, yield_now};
 use std::time::Duration;
 use tracing::warn;
@@ -383,6 +382,17 @@ fn check_case_dir_collision(
 /// 4 KiB byte alignment for every file payload inside a `.pack` file.
 pub const PACK_ALIGNMENT: usize = 4096;
 
+const CAS_FILES_UNKNOWN: u8 = 0;
+const CAS_FILES_EMPTY: u8 = 1;
+const CAS_FILES_NONEMPTY: u8 = 2;
+
+static EMPTY_MATERIALIZE_DATA: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+
+#[inline]
+fn empty_materialize_data() -> Arc<Vec<u8>> {
+    Arc::clone(EMPTY_MATERIALIZE_DATA.get_or_init(|| Arc::new(Vec::new())))
+}
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub static TIME_GZ_PARSE: AtomicU64 = AtomicU64::new(0);
 pub static TIME_CAS_WRITE: AtomicU64 = AtomicU64::new(0);
@@ -393,12 +403,17 @@ pub static TIME_EXTRACT_LINK: AtomicU64 = AtomicU64::new(0);
 pub static COUNT_LINK_OK: AtomicU64 = AtomicU64::new(0);
 pub static COUNT_LINK_FAIL: AtomicU64 = AtomicU64::new(0);
 
+static ZERO_PACK_PAD: [u8; PACK_ALIGNMENT] = [0u8; PACK_ALIGNMENT];
+
 /// Decoded in-memory package files and directories ready for global parallel materialization.
 #[derive(Debug, Default)]
 pub struct DecodedPackage {
     pub files: Vec<rnpm_fs::MaterializeFile>,
     pub dirs: Vec<PathBuf>,
     pub symlinks: Vec<(PathBuf, PathBuf)>,
+    /// Pre-normalized, deduplicated relative paths matching `files` 1:1 so `put_decoded_package*`
+    /// can stream `.pack` files directly from `files` without retaining a duplicate payload buffer.
+    pub rel_paths: Vec<String>,
 }
 
 /// Extracts the modified timestamp (nanoseconds since UNIX epoch) from file metadata.
@@ -1782,11 +1797,13 @@ impl BoundedMmapCache {
 pub struct PackStore {
     root: PathBuf,
     mmap_cache: Arc<RwLock<BoundedMmapCache>>,
+    mmap_cache_entries: Arc<AtomicUsize>,
     block_clone_cache: Arc<RwLock<HashMap<PathBuf, bool>>>,
     #[cfg(windows)]
     block_clone_drive_cache: Arc<[AtomicU8; 26]>,
     cas_stamp_cache: Arc<RwLock<HashMap<PathBuf, (u64, u64)>>>,
-    has_cas_files: Arc<AtomicBool>,
+    has_cas_files: Arc<AtomicU8>,
+    maintenance_lock: CachedMaintenanceLock,
     created_prefixes: Arc<RwLock<std::collections::HashSet<String>>>,
     pack_prefix_dirs: Arc<[AtomicU64; 4]>,
     cas_prefix_dirs: Arc<[AtomicU64; 4]>,
@@ -1794,19 +1811,20 @@ pub struct PackStore {
 
 impl PackStore {
     /// Initialize a PackStore rooted at `root` directory.
-    /// Uses lazy on-demand creation for pack and CAS prefix directories instead of eager 256-dir loops.
+    /// Uses lazy on-demand creation for pack and CAS prefix directories instead of eager 256-dir loops,
+    /// and defers checking `cas/` emptiness until first CAS-aware pack lookup or write.
     pub fn new(root: impl AsRef<Path>) -> Result<Self, CacheError> {
         let root = root.as_ref().to_path_buf();
         let cas_dir = root.join("cas");
-        let has_cas = match fs::read_dir(&cas_dir) {
-            Ok(mut it) => it.next().is_some(),
-            Err(_) => {
-                fs::create_dir_all(root.join("packs"))?;
-                fs::create_dir_all(root.join("tmp"))?;
-                fs::create_dir_all(&cas_dir)?;
-                false
-            }
+        let initial_cas_state = if !cas_dir.is_dir() {
+            fs::create_dir_all(root.join("packs"))?;
+            fs::create_dir_all(root.join("tmp"))?;
+            fs::create_dir_all(&cas_dir)?;
+            CAS_FILES_EMPTY
+        } else {
+            CAS_FILES_UNKNOWN
         };
+        let maintenance_lock = CachedMaintenanceLock::new(Self::maintenance_lock_path_for(&root));
 
         Ok(Self {
             root,
@@ -1814,15 +1832,73 @@ impl PackStore {
                 DEFAULT_MMAP_CACHE_MAX_PACKS,
                 DEFAULT_MMAP_CACHE_MAX_BYTES,
             ))),
+            mmap_cache_entries: Arc::new(AtomicUsize::new(0)),
             block_clone_cache: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(windows)]
             block_clone_drive_cache: Arc::new([const { AtomicU8::new(0) }; 26]),
             cas_stamp_cache: Arc::new(RwLock::new(HashMap::new())),
-            has_cas_files: Arc::new(AtomicBool::new(has_cas)),
+            has_cas_files: Arc::new(AtomicU8::new(initial_cas_state)),
+            maintenance_lock,
             created_prefixes: Arc::new(RwLock::new(std::collections::HashSet::new())),
             pack_prefix_dirs: Arc::new([const { AtomicU64::new(0) }; 4]),
             cas_prefix_dirs: Arc::new([const { AtomicU64::new(0) }; 4]),
         })
+    }
+
+    pub(crate) fn maintenance_lock_path_for(root: &Path) -> PathBuf {
+        let abs = if root.is_absolute() {
+            root.to_path_buf()
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(root)
+        } else {
+            root.to_path_buf()
+        };
+        // Keep `.maintenance.lock` strictly inside the writable store boundary so
+        // pre-created stores under read-only parent directories never require parent write
+        // access, and stores coinciding with `Cache` roots automatically share one lease.
+        clean(abs).join(".maintenance.lock")
+    }
+
+    /// Acquire a shared cross-process maintenance lease for this pack store.
+    ///
+    /// Callers performing batched pack operations can hold a single guard across the batch
+    /// to amortize OS lock syscalls down to fast same-thread reentrancy checks.
+    pub fn acquire_maintenance_shared(&self) -> Result<MaintenanceLockGuard, CacheError> {
+        self.maintenance_lock
+            .acquire_shared_timeout(CacheLock::DEFAULT_TIMEOUT)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    CacheError::LockFailed(self.maintenance_lock.path().display().to_string())
+                } else {
+                    CacheError::Io(e)
+                }
+            })
+    }
+
+    #[inline]
+    fn check_has_cas_files(&self) -> bool {
+        match self.has_cas_files.load(Ordering::Relaxed) {
+            CAS_FILES_EMPTY => false,
+            CAS_FILES_NONEMPTY => true,
+            _ => {
+                let has = fs::read_dir(self.cas_dir())
+                    .ok()
+                    .and_then(|mut it| it.next())
+                    .is_some();
+                let detected = if has {
+                    CAS_FILES_NONEMPTY
+                } else {
+                    CAS_FILES_EMPTY
+                };
+                let _ = self.has_cas_files.compare_exchange(
+                    CAS_FILES_UNKNOWN,
+                    detected,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                self.has_cas_files.load(Ordering::Relaxed) == CAS_FILES_NONEMPTY
+            }
+        }
     }
 
     /// Ensures that the prefix directory under `packs/<prefix>` exists, using lock-free bitset memoization.
@@ -1902,21 +1978,36 @@ impl PackStore {
     /// Remove reusable package content without following linked dependencies
     /// outside the store or deleting unrelated files in a custom directory.
     pub fn clean_at(root: &Path) -> Result<(), CacheError> {
+        if fs::symlink_metadata(root).is_err() {
+            return Ok(());
+        }
+        let lock_path = Self::maintenance_lock_path_for(root);
+        let _maint = MaintenanceLockGuard::acquire_exclusive_timeout(
+            &lock_path,
+            CacheLock::DEFAULT_TIMEOUT,
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                CacheError::LockFailed(lock_path.display().to_string())
+            } else {
+                CacheError::Io(e)
+            }
+        })?;
         for name in ["packs", "cas", "tmp", "linked"] {
             rnpm_fs::remove_dir_all_safe(&root.join(name))?;
         }
-        match fs::remove_dir(root) {
-            Ok(()) => Ok(()),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error.into()),
+        let only_maint_lock = fs::read_dir(root)
+            .ok()
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .all(|e| e.file_name() == ".maintenance.lock")
+            })
+            .unwrap_or(false);
+        if only_maint_lock {
+            _maint.release_exclusive_and_try_remove_root(&lock_path, root)?;
         }
+        Ok(())
     }
 
     /// Root directory of the pack store.
@@ -2135,6 +2226,9 @@ impl PackStore {
         if files.is_empty() {
             return;
         }
+        let Ok(_maint) = self.acquire_maintenance_shared() else {
+            return;
+        };
         let mut unique_map = std::collections::HashMap::with_capacity(files.len());
         for (cas_path, data) in files {
             unique_map.entry(*cas_path).or_insert(*data);
@@ -2155,6 +2249,7 @@ impl PackStore {
                 });
             }
         });
+        self.has_cas_files.store(CAS_FILES_NONEMPTY, Ordering::Relaxed);
     }
 
     /// Fills the CAS by copying already-installed files from node_modules into CAS
@@ -2166,6 +2261,9 @@ impl PackStore {
         if files.is_empty() {
             return;
         }
+        let Ok(_maint) = self.acquire_maintenance_shared() else {
+            return;
+        };
         let mut parents = std::collections::HashSet::new();
         for (_, cas_path) in files {
             if let Some(parent) = cas_path.parent() {
@@ -2210,7 +2308,8 @@ impl PackStore {
                 });
             }
         });
-        self.has_cas_files.store(true, Ordering::Relaxed);
+        self.has_cas_files
+            .store(CAS_FILES_NONEMPTY, Ordering::Relaxed);
     }
 
     /// Returns the (pack_path, idx_path) tuple for an integrity hash.
@@ -2234,6 +2333,7 @@ impl PackStore {
 
     /// Purge a package pack and its index from disk and in-memory cache.
     pub fn purge(&self, integrity: &str) -> Result<(), CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let (prefix, safe_stem, sha512_hex, canon) = Self::integrity_key_parts_with_canon(integrity);
 
         // 1. Remove from in-memory cache
@@ -2246,6 +2346,8 @@ impl PackStore {
             if let Some(ref canon_key) = canon {
                 guard.remove_key(canon_key);
             }
+            self.mmap_cache_entries
+                .store(guard.entries.len(), Ordering::Relaxed);
         }
 
         // 2. Remove files on disk (clearing readonly on Windows if set)
@@ -2267,8 +2369,9 @@ impl PackStore {
 
     /// Checks if a complete package pack (`.pack` v2 or legacy `.pack` + `.idx`) exists in the store.
     pub fn has_package_pack(&self, integrity: &str) -> bool {
+        let has_mem_entries = self.mmap_cache_entries.load(Ordering::Relaxed) > 0;
         // Fast path: check raw key before parsing integrity
-        {
+        if has_mem_entries {
             let guard = self.mmap_cache.read().unwrap();
             if guard.contains_key(integrity) {
                 return true;
@@ -2278,7 +2381,7 @@ impl PackStore {
         let (prefix, safe_stem, sha512_hex, canon) =
             Self::integrity_key_parts_with_canon(integrity);
 
-        {
+        if has_mem_entries {
             let guard = self.mmap_cache.read().unwrap();
             if guard.contains_key(&safe_stem)
                 || guard.contains_key(&sha512_hex)
@@ -2292,21 +2395,19 @@ impl PackStore {
             use std::io::{Read, Seek, SeekFrom};
             let pack_path = prefix_dir.join(format!("{stem}.pack"));
             let mut file = fs::File::open(&pack_path)?;
+            // Fast v2 check: seek directly to the 24-byte footer without an extra metadata() stat.
+            if let Ok(footer_pos) = file.seek(SeekFrom::End(-(PACK_V2_FOOTER_LEN as i64))) {
+                let mut footer = [0u8; PACK_V2_FOOTER_LEN];
+                if file.read_exact(&mut footer).is_ok() && &footer[16..24] == PACK_V2_MAGIC {
+                    let idx_len = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+                    return Ok(idx_len <= footer_pos);
+                }
+            }
             let meta = file.metadata()?;
             if !meta.is_file() {
                 return Ok(false);
             }
-            let len = meta.len();
-            if len >= PACK_V2_FOOTER_LEN as u64
-                && file.seek(SeekFrom::End(-(PACK_V2_FOOTER_LEN as i64))).is_ok()
-            {
-                let mut footer = [0u8; PACK_V2_FOOTER_LEN];
-                if file.read_exact(&mut footer).is_ok() && &footer[16..24] == PACK_V2_MAGIC {
-                    let idx_len = u64::from_le_bytes(footer[0..8].try_into().unwrap());
-                    return Ok(idx_len <= len - PACK_V2_FOOTER_LEN as u64);
-                }
-            }
-            if len > 0 {
+            if meta.len() > 0 {
                 let idx_path = prefix_dir.join(format!("{stem}.idx"));
                 if idx_path.metadata().is_ok_and(|m| m.is_file()) {
                     return Ok(true);
@@ -2379,9 +2480,9 @@ impl PackStore {
         self.get_package_pack_arc_inner(integrity, verify_cas, true)
     }
 
-    /// Retrieve a `PackagePack` directly from disk (checking `mmap_cache` only if non-empty,
-    /// and never acquiring the global `mmap_cache` write lock on load). Ideal for one-shot
-    /// parallel warm/CI materialization where each pack is read once.
+    /// Retrieve a `PackagePack` directly from disk, bypassing `mmap_cache` so removals
+    /// from `clean_at` are observed immediately without acquiring the cache write lock.
+    /// Ideal for one-shot parallel warm/CI materialization where each pack is read once.
     pub fn get_package_pack_uncached(
         &self,
         integrity: &str,
@@ -2396,15 +2497,17 @@ impl PackStore {
         verify_cas: bool,
         cache_in_mem: bool,
     ) -> Result<Option<Arc<PackagePack>>, CacheError> {
-        let need_cas = verify_cas && self.has_cas_files.load(Ordering::Relaxed);
+        let need_cas = verify_cas && self.check_has_cas_files();
         let cas_ready = |pack: &PackagePack| -> bool {
             !need_cas
                 || pack.index.files.is_empty()
                 || pack.index.files.iter().all(|f| f.cas_path.is_some())
         };
 
-        // 1. Check in-memory cache by exact string before parsing integrity
-        let (prefix, safe_stem, sha512_hex, canon) = if cache_in_mem {
+        // 1. Check in-memory cache only for cached lookups; uncached lookups stay disk-backed
+        // so `clean_at` removals are immediately observed.
+        let has_mem_entries = cache_in_mem && self.mmap_cache_entries.load(Ordering::Relaxed) > 0;
+        let (prefix, safe_stem, sha512_hex, canon) = if has_mem_entries {
             {
                 let guard = self.mmap_cache.read().unwrap_or_else(|e| e.into_inner());
                 if let Some(pack) = guard.get(integrity) {
@@ -2431,6 +2534,8 @@ impl PackStore {
         } else {
             Self::integrity_key_parts_with_canon(integrity)
         };
+
+        let _maint = self.acquire_maintenance_shared()?;
 
         // 2. Open .pack once (single-file v2 embeds index trailer; legacy v1 reads sibling .idx).
         const DIRECT_READ_THRESHOLD: u64 = 4 * 1024 * 1024;
@@ -2848,6 +2953,8 @@ impl PackStore {
             }
             let mut guard = self.mmap_cache.write().unwrap_or_else(|e| e.into_inner());
             guard.insert(aliases, Arc::clone(&pack));
+            self.mmap_cache_entries
+                .store(guard.entries.len(), Ordering::Relaxed);
         }
 
         Ok(Some(pack))
@@ -2905,8 +3012,9 @@ impl PackStore {
     }
 
     /// Persist both regular payloads and validated link metadata from one decode
+    /// Persist both regular payloads and validated link metadata from one decode
     /// without inserting into the in-process `mmap_cache` (avoids global write-lock
-    /// contention and `PackagePack` cloning during background cold-install persistence).
+    /// contention and full-pack buffer allocation during background cold-install persistence).
     pub fn put_decoded_package_uncached(
         &self,
         integrity: &str,
@@ -2914,42 +3022,8 @@ impl PackStore {
         decoded: &DecodedPackage,
         populate_cas: bool,
     ) -> Result<(), CacheError> {
-        let base = rnpm_fs::to_verbatim_path(pkg_target);
-        let mut input_files = Vec::with_capacity(decoded.files.len());
-        for file in &decoded.files {
-            let relative = file.path.strip_prefix(&base).map_err(|_| {
-                CacheError::InvalidPack(format!("File escapes package: {}", file.path.display()))
-            })?;
-            input_files.push(PackInputFile {
-                path: relative.to_string_lossy().replace('\\', "/"),
-                mode: file.mode,
-                data: file.data.as_slice(),
-            });
-        }
-        let mut links = Vec::with_capacity(decoded.symlinks.len());
-        for (link, target) in &decoded.symlinks {
-            let relative_link = link
-                .strip_prefix(&base)
-                .map_err(|_| CacheError::InvalidPack("Link escapes package".into()))?;
-            let relative_target = target
-                .strip_prefix(&base)
-                .map_err(|_| CacheError::InvalidPack("Link target escapes package".into()))?;
-            rnpm_fs::validate_entry_path(relative_link).map_err(CacheError::Fs)?;
-            rnpm_fs::validate_entry_path(relative_target).map_err(CacheError::Fs)?;
-            links.push((
-                relative_link.to_string_lossy().replace('\\', "/"),
-                relative_target.to_string_lossy().replace('\\', "/"),
-            ));
-        }
-        self.put_package_pack_with_cas_opt_cache(
-            integrity,
-            &input_files,
-            populate_cas,
-            true,
-            false,
-            &links,
-        )
-        .map(|_| ())
+        self.put_decoded_package_inner(integrity, pkg_target, decoded, populate_cas, false)
+            .map(|_| ())
     }
 
     /// Persist both regular payloads and validated link metadata from one decode.
@@ -2960,18 +3034,30 @@ impl PackStore {
         decoded: &DecodedPackage,
         populate_cas: bool,
     ) -> Result<PackIndex, CacheError> {
+        self.put_decoded_package_inner(integrity, pkg_target, decoded, populate_cas, true)
+    }
+
+    /// Persist an owned `DecodedPackage` and cache the resulting `PackagePack` in memory.
+    pub fn put_decoded_package_owned(
+        &self,
+        integrity: &str,
+        pkg_target: &Path,
+        decoded: DecodedPackage,
+        populate_cas: bool,
+    ) -> Result<PackIndex, CacheError> {
+        self.put_decoded_package_inner(integrity, pkg_target, &decoded, populate_cas, true)
+    }
+
+    fn put_decoded_package_inner(
+        &self,
+        integrity: &str,
+        pkg_target: &Path,
+        decoded: &DecodedPackage,
+        populate_cas: bool,
+        cache_in_mem: bool,
+    ) -> Result<PackIndex, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let base = rnpm_fs::to_verbatim_path(pkg_target);
-        let mut input_files = Vec::with_capacity(decoded.files.len());
-        for file in &decoded.files {
-            let relative = file.path.strip_prefix(&base).map_err(|_| {
-                CacheError::InvalidPack(format!("File escapes package: {}", file.path.display()))
-            })?;
-            input_files.push(PackInputFile {
-                path: relative.to_string_lossy().replace('\\', "/"),
-                mode: file.mode,
-                data: file.data.as_slice(),
-            });
-        }
         let mut links = Vec::with_capacity(decoded.symlinks.len());
         for (link, target) in &decoded.symlinks {
             let relative_link = link
@@ -2987,8 +3073,229 @@ impl PackStore {
                 relative_target.to_string_lossy().replace('\\', "/"),
             ));
         }
-        self.put_package_pack_with_cas_inner(integrity, &input_files, populate_cas, true, &links)
-            .map(|(pack, _)| pack.index)
+
+        if decoded.rel_paths.len() == decoded.files.len() {
+            let limits = rnpm_fs::TarLimits::default();
+            if decoded.files.len() > limits.max_entries {
+                return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                    limit_type: "entry count".to_string(),
+                    detail: format!(
+                        "Pack exceeds maximum allowed entries: {}",
+                        limits.max_entries
+                    ),
+                }));
+            }
+
+            let cas_dir = populate_cas.then(|| self.cas_dir());
+            let mut index_files = Vec::with_capacity(decoded.files.len());
+            let mut total_uncompressed: u64 = 0;
+            let mut curr_offset: usize = 0;
+
+            if !cache_in_mem {
+                // Stream directly from `decoded.files` via `write_pack_parts_to_disk` without
+                // allocating a duplicate contiguous pack buffer in memory.
+                let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+                let mut parts: Vec<&[u8]> = Vec::with_capacity(decoded.files.len() * 2 + 1);
+
+                for (file, rel_path) in decoded.files.iter().zip(decoded.rel_paths.iter()) {
+                    fast_validate_entry_path(rel_path).map_err(CacheError::Fs)?;
+                    let data = file.data.as_slice();
+                    let len = data.len();
+                    if len as u64 > limits.max_single_entry_size {
+                        return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                            limit_type: "entry size".to_string(),
+                            detail: format!(
+                                "File payload '{rel_path}' exceeds single file limit"
+                            ),
+                        }));
+                    }
+                    total_uncompressed = total_uncompressed.saturating_add(len as u64);
+                    if total_uncompressed > limits.max_uncompressed_size {
+                        return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                            limit_type: "uncompressed size".to_string(),
+                            detail: format!(
+                                "Total pack size {} exceeded maximum allowed {}",
+                                total_uncompressed, limits.max_uncompressed_size
+                            ),
+                        }));
+                    }
+
+                    let offset = curr_offset;
+                    if len > 0 {
+                        hasher.update(data);
+                        parts.push(data);
+                        curr_offset = curr_offset.checked_add(len).ok_or_else(|| {
+                            CacheError::InvalidPack(format!("Pack offset overflow at '{rel_path}'"))
+                        })?;
+                        let pad = (PACK_ALIGNMENT - (curr_offset & (PACK_ALIGNMENT - 1)))
+                            & (PACK_ALIGNMENT - 1);
+                        if pad > 0 {
+                            hasher.update(&ZERO_PACK_PAD[..pad]);
+                            parts.push(&ZERO_PACK_PAD[..pad]);
+                            curr_offset = curr_offset.checked_add(pad).ok_or_else(|| {
+                                CacheError::InvalidPack(format!(
+                                    "Pack padding overflow at '{rel_path}'"
+                                ))
+                            })?;
+                        }
+                    }
+
+                    let (sha, cas_path) = if populate_cas {
+                        let s = sha256_hex_string(data);
+                        let p = cas_dir.as_ref().map(|d| {
+                            let prefix = if s.len() >= 2 { &s[0..2] } else { "00" };
+                            d.join(prefix).join(&s)
+                        });
+                        if let Some(ref cp) = p {
+                            let _ = self.write_cas_file(cp, data);
+                        }
+                        (Some(s), p)
+                    } else {
+                        (None, None)
+                    };
+
+                    index_files.push(PackFileEntry {
+                        path: rel_path.clone(),
+                        mode: file.mode,
+                        size: len as u64,
+                        offset: offset as u64,
+                        aligned_offset: offset as u64,
+                        sha256: sha,
+                        cas_path,
+                        cas_verified: false,
+                        cas_mtime: None,
+                    });
+                }
+
+                let digest = hasher.finish();
+                let mut hex_buf = [0u8; 64];
+                let pack_checksum = encode_hex_lower(digest.as_ref(), &mut hex_buf).to_string();
+                let (prefix, safe_stem, sha512_hex, _) =
+                    Self::integrity_key_parts_with_canon(integrity);
+                let target_mtime_nanos = current_mtime_nanos_100ns();
+                let mut index = PackIndex::with_checksum(
+                    integrity.to_string(),
+                    sha512_hex,
+                    curr_offset as u64,
+                    pack_checksum,
+                    index_files,
+                );
+                index.pack_mtime = Some(target_mtime_nanos);
+                index.symlinks = links;
+
+                let prefix_dir = self.ensure_pack_prefix_dir(&prefix).map_err(|e| {
+                    CacheError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "Failed to create pack prefix directory '{}': {e}",
+                            self.packs_dir().join(&prefix).display()
+                        ),
+                    ))
+                })?;
+                let final_pack = prefix_dir.join(format!("{safe_stem}.pack"));
+                let mut trailer = Vec::with_capacity(2048);
+                encode_pack_index_v2(&index, &mut trailer);
+                parts.push(&trailer);
+                self.write_pack_parts_to_disk(&prefix, &final_pack, &parts, target_mtime_nanos)?;
+                return Ok(index);
+            }
+
+            // `cache_in_mem == true`: assemble the aligned buffer once directly from `decoded.files`.
+            let mut estimated_padded = 0usize;
+            for file in &decoded.files {
+                let len = file.data.len();
+                if len > 0 {
+                    let aligned = (len + (PACK_ALIGNMENT - 1)) & !(PACK_ALIGNMENT - 1);
+                    estimated_padded = estimated_padded.saturating_add(aligned);
+                }
+            }
+            let mut pack_bytes = Vec::with_capacity(estimated_padded.saturating_add(4096));
+            for (file, rel_path) in decoded.files.iter().zip(decoded.rel_paths.iter()) {
+                fast_validate_entry_path(rel_path).map_err(CacheError::Fs)?;
+                let data = file.data.as_slice();
+                let len = data.len();
+                if len as u64 > limits.max_single_entry_size {
+                    return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                        limit_type: "entry size".to_string(),
+                        detail: format!("File payload '{rel_path}' exceeds single file limit"),
+                    }));
+                }
+                total_uncompressed = total_uncompressed.saturating_add(len as u64);
+                if total_uncompressed > limits.max_uncompressed_size {
+                    return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                        limit_type: "uncompressed size".to_string(),
+                        detail: format!(
+                            "Total pack size {} exceeded maximum allowed {}",
+                            total_uncompressed, limits.max_uncompressed_size
+                        ),
+                    }));
+                }
+
+                let offset = pack_bytes.len();
+                if len > 0 {
+                    pack_bytes.extend_from_slice(data);
+                    let pad = (PACK_ALIGNMENT - (pack_bytes.len() & (PACK_ALIGNMENT - 1)))
+                        & (PACK_ALIGNMENT - 1);
+                    if pad > 0 {
+                        pack_bytes.resize(pack_bytes.len() + pad, 0u8);
+                    }
+                }
+                let (sha, cas_path) = if populate_cas {
+                    let s = sha256_hex_string(data);
+                    let p = cas_dir.as_ref().map(|d| {
+                        let prefix = if s.len() >= 2 { &s[0..2] } else { "00" };
+                        d.join(prefix).join(&s)
+                    });
+                    (Some(s), p)
+                } else {
+                    (None, None)
+                };
+                index_files.push(PackFileEntry {
+                    path: rel_path.clone(),
+                    mode: file.mode,
+                    size: len as u64,
+                    offset: offset as u64,
+                    aligned_offset: offset as u64,
+                    sha256: sha,
+                    cas_path,
+                    cas_verified: false,
+                    cas_mtime: None,
+                });
+            }
+
+            return self
+                .finalize_pack_and_write(
+                    integrity,
+                    pack_bytes,
+                    index_files,
+                    links,
+                    populate_cas,
+                    true,
+                    true,
+                )
+                .map(|(pack, _)| pack.index);
+        }
+
+        let mut input_files = Vec::with_capacity(decoded.files.len());
+        for file in &decoded.files {
+            let relative = file.path.strip_prefix(&base).map_err(|_| {
+                CacheError::InvalidPack(format!("File escapes package: {}", file.path.display()))
+            })?;
+            input_files.push(PackInputFile {
+                path: relative.to_string_lossy().replace('\\', "/"),
+                mode: file.mode,
+                data: file.data.as_slice(),
+            });
+        }
+        self.put_package_pack_with_cas_opt_cache(
+            integrity,
+            &input_files,
+            populate_cas,
+            true,
+            cache_in_mem,
+            &links,
+        )
+        .map(|(pack, _)| pack.index)
     }
 
     /// Builds a pack/index from decoded in-memory files and returns the serialized .pack and .idx
@@ -3054,6 +3361,7 @@ impl PackStore {
         cache_in_mem: bool,
         links: &[(String, String)],
     ) -> Result<(PackagePack, DeferredPackPayloads), CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let limits = rnpm_fs::TarLimits::default();
         if files.len() > limits.max_entries {
             return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
@@ -3192,6 +3500,73 @@ impl PackStore {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn write_pack_parts_to_disk(
+        &self,
+        prefix: &str,
+        final_pack: &Path,
+        parts: &[&[u8]],
+        target_mtime_nanos: u64,
+    ) -> Result<(), CacheError> {
+        #[cfg(windows)]
+        {
+            crate::storage::with_verbatim_wide_stack(final_pack, |wide_final| {
+                match crate::storage::write_create_new_wide_set_mtime_parts(
+                    wide_final,
+                    parts,
+                    Some(target_mtime_nanos),
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.raw_os_error() == Some(3) => {
+                        if prefix.len() == 2 {
+                            if let Some(b) = hex2_byte(prefix) {
+                                let w = (b >> 6) as usize;
+                                let m = 1u64 << (b & 63);
+                                self.pack_prefix_dirs[w].fetch_and(!m, Ordering::Relaxed);
+                            }
+                        }
+                        let _ = self.ensure_pack_prefix_dir(prefix);
+                        if crate::storage::write_create_new_wide_set_mtime_parts(
+                            wide_final,
+                            parts,
+                            Some(target_mtime_nanos),
+                        )
+                        .is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    Err(_) => {}
+                }
+                crate::storage::with_sibling_temp_wide_stack(wide_final, "p", |wide_tmp, tmp_hint| {
+                    crate::storage::write_and_rename_atomic_wide_set_mtime_parts(
+                        wide_tmp,
+                        wide_final,
+                        tmp_hint,
+                        final_pack,
+                        parts,
+                        Some(target_mtime_nanos),
+                    )
+                })
+            })?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = prefix;
+            let tmp_dir = self.tmp_dir();
+            let count = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let tmp_pack = tmp_dir.join(format!("pack_{pid}_{count}.tmp"));
+            crate::storage::write_and_rename_atomic_parts_with_set_mtime(
+                &tmp_pack,
+                final_pack,
+                parts,
+                Some(target_mtime_nanos),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finalize_pack_and_write(
         &self,
         integrity: &str,
@@ -3216,13 +3591,11 @@ impl PackStore {
         if padded_len > unpadded_len {
             pack_bytes.resize(padded_len, 0u8);
         }
-
         if populate_cas && !index_files.is_empty() {
             let t_cas = std::time::Instant::now();
             self.populate_cas_parallel(&mut index_files, &pack_bytes);
             TIME_CAS_WRITE.fetch_add(t_cas.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-
         let pack_checksum = sha256_hex_string(&pack_bytes);
 
         let target_mtime_nanos = current_mtime_nanos_100ns();
@@ -3249,53 +3622,20 @@ impl PackStore {
         let final_pack = prefix_dir.join(format!("{safe_stem}.pack"));
         let final_idx = prefix_dir.join(format!("{safe_stem}.idx"));
 
-        // Embed compact binary v2 index + 24-byte footer at the end of `pack_bytes`
+        // Embed compact binary v2 index + 24-byte footer at the end of `.pack`
         // so single-file `.pack` is self-contained with zero sibling `.idx` I/O.
         encode_pack_index_v2(&index, &mut pack_bytes);
-
         let idx_bytes = if write_files {
-            #[cfg(windows)]
-            {
-                crate::storage::with_verbatim_wide_stack(&final_pack, |wide_final| {
-                    if crate::storage::write_create_new_wide_set_mtime(
-                        wide_final,
-                        &pack_bytes,
-                        Some(target_mtime_nanos),
-                    )
-                    .is_ok()
-                    {
-                        return Ok(());
-                    }
-                    crate::storage::with_sibling_temp_wide_stack(wide_final, "p", |wide_tmp, tmp_hint| {
-                        crate::storage::write_and_rename_atomic_wide_set_mtime(
-                            wide_tmp,
-                            wide_final,
-                            tmp_hint,
-                            &final_pack,
-                            &pack_bytes,
-                            Some(target_mtime_nanos),
-                        )
-                    })
-                })?;
-            }
-            #[cfg(not(windows))]
-            {
-                let tmp_dir = self.tmp_dir();
-                let count = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let pid = std::process::id();
-                let tmp_pack = tmp_dir.join(format!("pack_{pid}_{count}.tmp"));
-                crate::storage::write_and_rename_atomic_with_set_mtime(
-                    &tmp_pack,
-                    &final_pack,
-                    &pack_bytes,
-                    Some(target_mtime_nanos),
-                )?;
-            }
+            self.write_pack_parts_to_disk(
+                &prefix,
+                &final_pack,
+                &[&pack_bytes],
+                target_mtime_nanos,
+            )?;
             Vec::new()
         } else {
             index.to_bytes().map_err(CacheError::Json)?
         };
-
         let pack_bytes_arc = Arc::new(pack_bytes);
         let idx_bytes_arc = Arc::new(idx_bytes);
 
@@ -3321,6 +3661,8 @@ impl PackStore {
             }
             let mut guard = self.mmap_cache.write().unwrap_or_else(|e| e.into_inner());
             guard.insert(aliases, Arc::clone(&pack));
+            self.mmap_cache_entries
+                .store(guard.entries.len(), Ordering::Relaxed);
         }
 
         let pack_out = if cache_in_mem {
@@ -3435,7 +3777,7 @@ impl PackStore {
             }
         }
 
-        let cas_may_exist = self.has_cas_files.load(Ordering::Relaxed);
+        let cas_may_exist = self.check_has_cas_files();
         let mtimes: Vec<AtomicU64> = (0..unique_jobs.len()).map(|_| AtomicU64::new(0)).collect();
         let ok_flags: Vec<AtomicBool> = (0..unique_jobs.len())
             .map(|_| AtomicBool::new(false))
@@ -3489,7 +3831,8 @@ impl PackStore {
             }
         }
         if any_ok {
-            self.has_cas_files.store(true, Ordering::Relaxed);
+            self.has_cas_files
+                .store(CAS_FILES_NONEMPTY, Ordering::Relaxed);
         }
     }
 
@@ -3569,6 +3912,7 @@ impl PackStore {
         verify_integrity: bool,
         target_dir: Option<&Path>,
     ) -> Result<PackagePack, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let trimmed = integrity.trim();
         if verify_integrity && !trimmed.is_empty() {
             let mut verified_fast = false;
@@ -4140,9 +4484,10 @@ impl PackStore {
 
         let mut directories: Vec<PathBuf> = Vec::with_capacity(16);
         let mut files: Vec<Option<rnpm_fs::MaterializeFile>> = Vec::with_capacity(32);
+        let mut rel_paths: Vec<Option<String>> = Vec::with_capacity(32);
         let mut file_indices: HashMap<String, usize> = HashMap::with_capacity(32);
         let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut hardlinks: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         let mut saw_npmignores: HashSet<String> = HashSet::new();
 
         let pkg_id = Some(pkg_key.to_string());
@@ -4470,9 +4815,10 @@ impl PackStore {
                         symlink_paths.insert(norm_rel);
                         if let Some(idx) = file_indices.remove(&norm_exact) {
                             files[idx] = None;
+                            rel_paths[idx] = None;
                         }
                         symlinks.retain(|(p, _)| p != &target_path);
-                        hardlinks.retain(|(p, _)| p != &target_path);
+                        hardlinks.retain(|(p, _, _)| p != &target_path);
                         symlinks.push((target_path, cleaned_rel));
                     } else if entry_type.is_hard_link() {
                         if normalized_target.is_absolute() || normalized_target.has_root() {
@@ -4538,10 +4884,11 @@ impl PackStore {
                         extracted_regular_files.insert(norm_rel);
                         if let Some(idx) = file_indices.remove(&norm_exact) {
                             files[idx] = None;
+                            rel_paths[idx] = None;
                         }
                         symlinks.retain(|(p, _)| p != &target_path);
-                        hardlinks.retain(|(p, _)| p != &target_path);
-                        hardlinks.push((target_path, clean_source));
+                        hardlinks.retain(|(p, _, _)| p != &target_path);
+                        hardlinks.push((target_path, clean_source, norm_exact));
                     }
                 }
                 continue;
@@ -4574,10 +4921,37 @@ impl PackStore {
                     .header()
                     .mode()
                     .unwrap_or(rnpm_fs::NPM_DEFAULT_FILE_MODE);
-                let mut file_buf = Vec::with_capacity((entry_size as usize).min(4 * 1024 * 1024));
-                entry.read_to_end(&mut file_buf).map_err(CacheError::Io)?;
 
-                total_uncompressed = total_uncompressed.saturating_add(file_buf.len() as u64);
+                let data_arc = if entry_size == 0 {
+                    empty_materialize_data()
+                } else if entry_size <= 4 * 1024 * 1024 {
+                    let mut buf = vec![0u8; entry_size as usize];
+                    entry.read_exact(&mut buf).map_err(CacheError::Io)?;
+                    Arc::new(buf)
+                } else {
+                    let mut buf = Vec::with_capacity((entry_size as usize).min(16 * 1024 * 1024));
+                    let mut take_reader =
+                        (&mut entry).take(limits.max_single_entry_size.saturating_add(1));
+                    take_reader.read_to_end(&mut buf).map_err(CacheError::Io)?;
+                    if buf.is_empty() {
+                        empty_materialize_data()
+                    } else {
+                        Arc::new(buf)
+                    }
+                };
+
+                let actual_len = data_arc.len();
+                if actual_len as u64 > limits.max_single_entry_size {
+                    return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
+                        limit_type: "entry size".to_string(),
+                        detail: format!(
+                            "Entry size {} exceeded single file limit of {} bytes",
+                            actual_len, limits.max_single_entry_size
+                        ),
+                    }));
+                }
+
+                total_uncompressed = total_uncompressed.saturating_add(actual_len as u64);
                 if total_uncompressed > limits.max_uncompressed_size {
                     return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
                         limit_type: "uncompressed size".to_string(),
@@ -4620,22 +4994,24 @@ impl PackStore {
                     symlinks.retain(|(p, _)| p != &target_path);
                 }
                 if !hardlinks.is_empty() {
-                    hardlinks.retain(|(p, _)| p != &target_path);
+                    hardlinks.retain(|(p, _, _)| p != &target_path);
                 }
 
                 let mat_file = rnpm_fs::MaterializeFile {
                     path: target_path,
-                    data: Arc::new(file_buf),
+                    data: data_arc,
                     mode: file_mode,
                     package_id: pkg_id.clone(),
                 };
 
                 if let Some(&idx) = file_indices.get(&norm_exact) {
                     files[idx] = Some(mat_file);
+                    rel_paths[idx] = Some(norm_exact);
                 } else {
                     let idx = files.len();
-                    file_indices.insert(norm_exact, idx);
+                    file_indices.insert(norm_exact.clone(), idx);
                     files.push(Some(mat_file));
+                    rel_paths.push(Some(norm_exact));
                 }
             }
         }
@@ -4657,7 +5033,16 @@ impl PackStore {
             }
         }
 
-        let mut files: Vec<rnpm_fs::MaterializeFile> = files.into_iter().flatten().collect();
+        let mut compacted_files = Vec::with_capacity(files.len());
+        let mut compacted_rel_paths = Vec::with_capacity(rel_paths.len());
+        for (f_opt, p_opt) in files.into_iter().zip(rel_paths) {
+            if let (Some(f), Some(p)) = (f_opt, p_opt) {
+                compacted_files.push(f);
+                compacted_rel_paths.push(p);
+            }
+        }
+        let mut files = compacted_files;
+        let mut rel_paths = compacted_rel_paths;
 
         if !hardlinks.is_empty() {
             let mut positions: HashMap<PathBuf, usize> = files
@@ -4665,7 +5050,7 @@ impl PackStore {
                 .enumerate()
                 .map(|(i, file)| (file.path.clone(), i))
                 .collect();
-            for (link, target) in hardlinks {
+            for (link, target, link_rel_path) in hardlinks {
                 let source = positions.get(&target).copied().ok_or_else(|| {
                     CacheError::InvalidPack(format!(
                         "Hardlink target missing: {}",
@@ -4676,6 +5061,7 @@ impl PackStore {
                 file.path = link.clone();
                 positions.insert(link, files.len());
                 files.push(file);
+                rel_paths.push(link_rel_path);
             }
         }
 
@@ -4706,6 +5092,7 @@ impl PackStore {
             files,
             dirs: directories,
             symlinks: resolved_symlinks,
+            rel_paths,
         })
     }
 
@@ -4793,6 +5180,7 @@ impl PackStore {
         writer_config: Option<&ParallelWriterConfig>,
         dirs_precreated: bool,
     ) -> Result<ExtractionSummary, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let can_block_clone = self.is_block_cloning_eligible(target_dir);
         let pack = self
             .get_package_pack_arc(integrity)?
@@ -4818,15 +5206,16 @@ impl PackStore {
     /// Clear in-memory cached memory maps.
     pub fn clear_mmap_cache(&self) {
         self.mmap_cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mmap_cache_entries.store(0, Ordering::Relaxed);
     }
 
     /// Configure the maximum number of cached packs and cached bytes retained in `mmap_cache`.
     #[doc(hidden)]
     pub fn set_mmap_cache_limits(&self, max_packs: usize, max_bytes: usize) {
-        self.mmap_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_limits(max_packs, max_bytes);
+        let mut guard = self.mmap_cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.set_limits(max_packs, max_bytes);
+        self.mmap_cache_entries
+            .store(guard.entries.len(), Ordering::Relaxed);
     }
 
     /// Return `(cached_pack_count, cached_bytes)` currently retained in `mmap_cache`.
@@ -7018,5 +7407,310 @@ mod tests {
         store.set_mmap_cache_limits(16, 10_000);
         let (_, tight_bytes) = store.mmap_cache_stats();
         assert!(tight_bytes <= 10_000);
+    }
+
+    #[test]
+    fn test_lazy_has_cas_files_resolves_without_eager_startup_scan() {
+        let dir = tempdir().unwrap();
+        let store_fresh = PackStore::new(dir.path()).unwrap();
+        assert_eq!(
+            store_fresh.has_cas_files.load(Ordering::Relaxed),
+            CAS_FILES_EMPTY
+        );
+        assert!(!store_fresh.check_has_cas_files());
+
+        // Populate CAS on disk externally and reopen PackStore
+        let cas_sub = store_fresh.cas_dir().join("ab");
+        fs::create_dir_all(&cas_sub).unwrap();
+        fs::write(cas_sub.join("abcdef"), b"cas bytes").unwrap();
+
+        let store_reopened = PackStore::new(dir.path()).unwrap();
+        assert_eq!(
+            store_reopened.has_cas_files.load(Ordering::Relaxed),
+            CAS_FILES_UNKNOWN
+        );
+        assert!(store_reopened.check_has_cas_files());
+        assert_eq!(
+            store_reopened.has_cas_files.load(Ordering::Relaxed),
+            CAS_FILES_NONEMPTY
+        );
+    }
+
+    #[test]
+    fn test_slab_decode_pack_parity_and_owned_zero_copy() {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut append_file = |path: &str, data: &[u8], mode: u32| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(mode);
+            h.set_cksum();
+            tar.append_data(&mut h, path, data).unwrap();
+        };
+        append_file("package/package.json", b"{\"name\":\"slab-test\"}", 0o644);
+        append_file("package/empty.txt", b"", 0o644);
+        append_file("package/lib/dup.js", b"old version", 0o644);
+        append_file("package/lib/dup.js", b"newer version wins!", 0o755);
+        append_file("package/bin/cli.js", b"console.log(42);\n", 0o755);
+
+        let mut hard = tar::Header::new_gnu();
+        hard.set_entry_type(tar::EntryType::Link);
+        hard.set_size(0);
+        hard.set_mode(0o755);
+        tar.append_link(&mut hard, "package/bin/cli-alias.js", "package/bin/cli.js")
+            .unwrap();
+
+        let mut sym = tar::Header::new_gnu();
+        sym.set_entry_type(tar::EntryType::Symlink);
+        sym.set_size(0);
+        sym.set_mode(0o777);
+        tar.append_link(&mut sym, "package/current.js", "lib/dup.js")
+            .unwrap();
+
+        let tar_bytes = tar.into_inner().unwrap();
+
+        let dir_slab = tempdir().unwrap();
+        let store_slab = PackStore::new(dir_slab.path()).unwrap();
+        let target_slab = tempdir().unwrap();
+        let decoded =
+            PackStore::decode_package_tarball(&tar_bytes, target_slab.path(), "slab-test").unwrap();
+        assert_eq!(decoded.rel_paths.len(), decoded.files.len());
+
+        let slab_integ = "sha512-slabparitytestowned01==";
+        let idx_slab = store_slab
+            .put_decoded_package_owned(slab_integ, target_slab.path(), decoded, false)
+            .unwrap();
+
+        // Compare against manual PackInputFile assembly
+        let dir_ref = tempdir().unwrap();
+        let store_ref = PackStore::new(dir_ref.path()).unwrap();
+        let target_ref = tempdir().unwrap();
+        let decoded_ref =
+            PackStore::decode_package_tarball(&tar_bytes, target_ref.path(), "slab-test").unwrap();
+        let inputs = vec![
+            PackInputFile::new("package.json", 0o644, b"{\"name\":\"slab-test\"}"),
+            PackInputFile::new("empty.txt", 0o644, b""),
+            PackInputFile::new("lib/dup.js", 0o755, b"newer version wins!"),
+            PackInputFile::new("bin/cli.js", 0o755, b"console.log(42);\n"),
+            PackInputFile::new("bin/cli-alias.js", 0o755, b"console.log(42);\n"),
+        ];
+        let idx_ref = store_ref
+            .put_package_pack_deferred("sha512-slabparitytestref02==", &inputs)
+            .unwrap();
+        assert_eq!(decoded_ref.files.len(), 5);
+
+        // Also test shared &DecodedPackage via put_decoded_package and streaming put_decoded_package_uncached
+        let decoded_shared =
+            PackStore::decode_package_tarball(&tar_bytes, target_ref.path(), "slab-test").unwrap();
+        let shared_integ = "sha512-slabparityshared03==";
+        let idx_shared = store_ref
+            .put_decoded_package(shared_integ, target_ref.path(), &decoded_shared, false)
+            .unwrap();
+        let uncached_integ = "sha512-slabparityuncached04==";
+        store_ref
+            .put_decoded_package_uncached(uncached_integ, target_ref.path(), &decoded_shared, false)
+            .unwrap();
+
+        store_slab.clear_mmap_cache();
+        assert!(store_slab
+            .get_package_pack_uncached("sha512-missing==", false)
+            .unwrap()
+            .is_none());
+        let loaded_slab = store_slab
+            .get_package_pack_arc_opt(slab_integ, false)
+            .unwrap()
+            .unwrap();
+        // Verify cached lookup reuses already-mapped in-memory pack when mmap_cache_entries > 0
+        let loaded_cached_reuse = store_slab
+            .get_package_pack_arc_opt(slab_integ, false)
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&loaded_slab, &loaded_cached_reuse));
+
+        // Verify in-memory shared pack is present in cache
+        let loaded_shared_mem = store_ref
+            .get_package_pack_arc_opt(shared_integ, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_shared_mem.data(), loaded_slab.data());
+
+        // Reload shared & uncached packs from disk and verify full parity with reference
+        store_ref.clear_mmap_cache();
+        let loaded_ref = store_ref
+            .get_package_pack_uncached("sha512-slabparitytestref02==", false)
+            .unwrap()
+            .unwrap();
+        let loaded_shared_disk = store_ref
+            .get_package_pack_uncached(shared_integ, false)
+            .unwrap()
+            .unwrap();
+        let loaded_uncached_disk = store_ref
+            .get_package_pack_uncached(uncached_integ, false)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(idx_slab.files.len(), idx_ref.files.len());
+        assert_eq!(idx_shared.files.len(), idx_ref.files.len());
+        assert_eq!(idx_slab.pack_checksum, idx_shared.pack_checksum);
+        assert_eq!(loaded_shared_disk.data(), loaded_slab.data());
+        assert_eq!(loaded_uncached_disk.data(), loaded_slab.data());
+        for (a, b) in idx_slab.files.iter().zip(idx_ref.files.iter()) {
+            assert_eq!(a.path, b.path);
+            assert_eq!(a.mode, b.mode);
+            assert_eq!(a.size, b.size);
+            assert_eq!(a.aligned_offset % PACK_ALIGNMENT as u64, 0);
+            assert_eq!(
+                loaded_slab.get_file_slice(&a.path).unwrap(),
+                loaded_ref.get_file_slice(&b.path).unwrap()
+            );
+        }
+
+        assert_eq!(idx_slab.files.len(), 5);
+        assert_eq!(
+            loaded_slab.get_file_slice("package.json").unwrap(),
+            b"{\"name\":\"slab-test\"}"
+        );
+        assert_eq!(loaded_slab.get_file_slice("empty.txt").unwrap(), b"");
+        assert_eq!(
+            loaded_slab.get_file_slice("lib/dup.js").unwrap(),
+            b"newer version wins!"
+        );
+        assert_eq!(
+            loaded_slab.get_file_slice("bin/cli.js").unwrap(),
+            b"console.log(42);\n"
+        );
+        assert_eq!(
+            loaded_slab.get_file_slice("bin/cli-alias.js").unwrap(),
+            b"console.log(42);\n"
+        );
+        assert_eq!(loaded_slab.index.symlinks.len(), 1);
+
+        let mat_slab = tempdir().unwrap();
+        store_slab
+            .materialize_pack(slab_integ, mat_slab.path(), None)
+            .unwrap();
+        assert_eq!(
+            fs::read(mat_slab.path().join("lib/dup.js")).unwrap(),
+            b"newer version wins!"
+        );
+        assert_eq!(
+            fs::read(mat_slab.path().join("bin/cli-alias.js")).unwrap(),
+            b"console.log(42);\n"
+        );
+        assert_eq!(fs::read(mat_slab.path().join("empty.txt")).unwrap(), b"");
+    }
+
+    #[test]
+    fn test_concurrent_pack_store_clean_at_and_writers_no_enoent() {
+        let dir = tempdir().unwrap();
+        let store_root = dir.path().join("store-v1");
+        let store = Arc::new(PackStore::new(&store_root).unwrap());
+
+        let mut tar = tar::Builder::new(Vec::new());
+        let payload = b"{\"name\":\"concurrent-pack\",\"version\":\"1.0.0\"}";
+        let mut h = tar::Header::new_gnu();
+        h.set_size(payload.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        tar.append_data(&mut h, "package/package.json", &payload[..])
+            .unwrap();
+        let tar_bytes = Arc::new(tar.into_inner().unwrap());
+
+        let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        for w in 0..4 {
+            let st = Arc::clone(&store);
+            let tb = Arc::clone(&tar_bytes);
+            let fail = Arc::clone(&failures);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..10 {
+                    let integ = format!("sha512-concurrentcleanw{w}i{iter}==");
+                    if let Err(e) = st.put_package_from_verified_tarball_deferred(&integ, &tb) {
+                        eprintln!("Writer {w} iter {iter} failed: {e}");
+                        fail.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+
+        let cleaner_root = store_root.clone();
+        let cleaner_fail = Arc::clone(&failures);
+        let cleaner_stop = Arc::clone(&stop);
+        let cleaner = std::thread::spawn(move || {
+            for _ in 0..4 {
+                if cleaner_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Err(e) = PackStore::clean_at(&cleaner_root) {
+                    eprintln!("PackStore::clean_at failed: {e}");
+                    cleaner_fail.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        cleaner.join().unwrap();
+
+        assert_eq!(
+            failures.load(Ordering::SeqCst),
+            0,
+            "Concurrent PackStore::clean_at and writers must not fail with ENOENT"
+        );
+
+        // Final clean + fresh write & materialize must work cleanly
+        drop(store);
+        PackStore::clean_at(&store_root).unwrap();
+        assert!(!store_root.exists());
+        let fresh = PackStore::new(&store_root).unwrap();
+        let integ = "sha512-postcleanpackok==";
+        fresh
+            .put_package_from_verified_tarball_deferred(integ, &tar_bytes)
+            .unwrap();
+        let mat = tempdir().unwrap();
+        fresh.materialize_pack(integ, mat.path(), None).unwrap();
+        assert_eq!(fs::read(mat.path().join("package.json")).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_pack_store_maintenance_lock_stays_inside_store_root() {
+        let dir = tempdir().unwrap();
+        let store_root = dir.path().join("nested-store");
+        fs::create_dir_all(&store_root).unwrap();
+        let lock_path = PackStore::maintenance_lock_path_for(&store_root);
+        assert!(
+            lock_path.starts_with(&store_root),
+            "maintenance lock '{}' must remain inside store root '{}'",
+            lock_path.display(),
+            store_root.display()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = fs::metadata(dir.path()).unwrap().permissions().mode();
+            let mut ro_perms = fs::metadata(dir.path()).unwrap().permissions();
+            ro_perms.set_mode(0o555);
+            fs::set_permissions(dir.path(), ro_perms).unwrap();
+
+            let res = (|| -> Result<(), CacheError> {
+                let store = PackStore::new(&store_root)?;
+                let files = [PackInputFile::new("package.json", 0o644, b"{}")];
+                let integ = "sha512-roparentstoretest01==";
+                store.put_package_pack(integ, &files)?;
+                let loaded = store.get_package_pack_uncached(integ, false)?;
+                assert!(loaded.is_some());
+                Ok(())
+            })();
+
+            let mut restore = fs::metadata(dir.path()).unwrap().permissions();
+            restore.set_mode(orig_mode);
+            let _ = fs::set_permissions(dir.path(), restore);
+            res.expect("PackStore operations must succeed under a read-only parent directory");
+        }
     }
 }
