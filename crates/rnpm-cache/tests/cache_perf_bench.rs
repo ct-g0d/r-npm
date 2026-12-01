@@ -361,3 +361,80 @@ fn bench_rnpm_cache_hot_paths() {
     println!("| [micro] raw_gunzip_5x40_pkgs | {raw_gunzip_ms:.2} |");
     assert_ne!(dummy, 255);
 }
+
+#[test]
+#[ignore]
+fn bench_stage5_slab_startup_and_lookup() {
+    let tarball_payloads: Vec<(Vec<u8>, String)> = (0..40)
+        .map(|i| {
+            let tgz = build_realistic_tarball(i, 35, 2048);
+            let integ_str = Integrity::from_bytes(&tgz, Algorithm::Sha512).to_string();
+            (tgz, integ_str)
+        })
+        .collect();
+
+    // 1. Warm PackStore::new startup on store with existing CAS directories
+    let warm_dir = tempdir().unwrap();
+    let warm_store = PackStore::new(warm_dir.path()).unwrap();
+    for b in 0..=255u8 {
+        let dir = warm_store.cas_dir().join(format!("{b:02x}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dummy"), b"x").unwrap();
+    }
+    drop(warm_store);
+    let t0 = Instant::now();
+    for _ in 0..100 {
+        let st = PackStore::new(warm_dir.path()).unwrap();
+        std::hint::black_box(st);
+    }
+    let startup_100x_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Decode + put_decoded_package_owned (zero-copy slab ownership)
+    let store_owned_dir = tempdir().unwrap();
+    let store_owned = PackStore::new(store_owned_dir.path()).unwrap();
+    let extract_base = tempdir().unwrap();
+    let t0 = Instant::now();
+    for (i, (tgz, integ_str)) in tarball_payloads.iter().enumerate() {
+        let target = extract_base.path().join(format!("owned-{i}"));
+        let decoded = PackStore::decode_package_tarball(tgz, &target, &format!("pkg-{i}")).unwrap();
+        store_owned
+            .put_decoded_package_owned(integ_str, &target, decoded, false)
+            .unwrap();
+    }
+    let decode_and_put_owned_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 3. Double-open (has_package_pack + get_package_pack_uncached) vs Single-open (get_package_pack_if_present)
+    store_owned.clear_mmap_cache();
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        for (_, integ_str) in &tarball_payloads {
+            assert!(store_owned.has_package_pack(integ_str));
+            let p = store_owned
+                .get_package_pack_uncached(integ_str, false)
+                .unwrap()
+                .unwrap();
+            assert!(!p.data().is_empty());
+        }
+    }
+    let double_open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t0 = Instant::now();
+    for _ in 0..3 {
+        for (_, integ_str) in &tarball_payloads {
+            let p = store_owned
+                .get_package_pack_if_present(integ_str, false, false)
+                .unwrap()
+                .unwrap();
+            assert!(!p.data().is_empty());
+        }
+    }
+    let single_open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    println!("\n=== Stage 5 Micro-Benchmark ===");
+    println!("| Metric | Duration (ms) |");
+    println!("|---|---:|");
+    println!("| pack_store_new_warm_cas_100x | {startup_100x_ms:.2} |");
+    println!("| pack_decode_and_put_owned (40 pkgs) | {decode_and_put_owned_ms:.2} |");
+    println!("| pack_lookup_double_open (3x40 pkgs) | {double_open_ms:.2} |");
+    println!("| pack_lookup_single_open (3x40 pkgs) | {single_open_ms:.2} |");
+}

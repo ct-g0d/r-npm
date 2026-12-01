@@ -1,7 +1,12 @@
 use fs4::fs_std::FileExt;
+use path_clean::clean;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
@@ -304,6 +309,537 @@ impl Drop for CacheLock {
     }
 }
 
+#[derive(Debug, Default)]
+struct MaintenanceLockState {
+    shared_holders: usize,
+    excl_held: bool,
+    pending_excl: usize,
+    file: Option<File>,
+}
+
+#[derive(Debug, Default)]
+struct ProcessMaintenanceLock {
+    state: Mutex<MaintenanceLockState>,
+    condvar: Condvar,
+}
+
+static MAINTENANCE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<ProcessMaintenanceLock>>>> =
+    OnceLock::new();
+
+thread_local! {
+    // Per-thread `(shared_depth, excl_depth)` keyed by normalized lock path for reentrancy.
+    static THREAD_MAINT_DEPTHS: RefCell<HashMap<PathBuf, (u32, u32)>> = RefCell::new(HashMap::new());
+}
+
+fn normalize_maintenance_lock_key(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let cleaned = clean(abs);
+    let canonical = match (cleaned.parent(), cleaned.file_name()) {
+        (Some(parent), Some(name)) => match std::fs::canonicalize(parent) {
+            Ok(canon_parent) => canon_parent.join(name),
+            Err(_) => cleaned,
+        },
+        _ => cleaned,
+    };
+    #[cfg(windows)]
+    {
+        let s = canonical.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        canonical
+    }
+}
+
+fn get_process_maintenance_lock(key: &Path) -> Arc<ProcessMaintenanceLock> {
+    let map = MAINTENANCE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key.to_path_buf())
+            .or_insert_with(|| Arc::new(ProcessMaintenanceLock::default())),
+    )
+}
+
+fn open_maintenance_lock_file(path: &Path, clear_readonly: bool) -> Result<File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+
+    let mut res = opts.open(path);
+    if let Err(ref e) = res {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            res = opts.open(path);
+        }
+    }
+    #[cfg(windows)]
+    if clear_readonly {
+        if let Err(ref e) = res {
+            if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(path, perms);
+                        res = opts.open(path);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = clear_readonly;
+
+    res
+}
+
+fn ensure_lock_parent_dir(path: &Path) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pre-resolved maintenance lock handle cached on `Cache` and `PackStore` so hot-path
+/// shared leases avoid per-call `canonicalize`, `create_dir_all`, and global map lookups.
+#[derive(Debug, Clone)]
+pub struct CachedMaintenanceLock {
+    path: PathBuf,
+    key: PathBuf,
+    entry: Arc<ProcessMaintenanceLock>,
+}
+
+impl CachedMaintenanceLock {
+    /// Resolve and bind to the process-wide coordinator for `path`.
+    pub fn new(path: PathBuf) -> Self {
+        let key = normalize_maintenance_lock_key(&path);
+        let entry = get_process_maintenance_lock(&key);
+        Self { path, key, entry }
+    }
+
+    /// Acquire a shared maintenance lease with a bounded timeout.
+    pub fn acquire_shared_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<MaintenanceLockGuard, std::io::Error> {
+        MaintenanceLockGuard::acquire_shared_with_entry(
+            &self.path,
+            &self.key,
+            &self.entry,
+            timeout,
+        )
+    }
+
+    /// Acquire an exclusive maintenance lock with a bounded timeout.
+    pub fn acquire_exclusive_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<MaintenanceLockGuard, std::io::Error> {
+        MaintenanceLockGuard::acquire_exclusive_with_entry(
+            &self.path,
+            &self.key,
+            &self.entry,
+            timeout,
+        )
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaintenanceGuardKind {
+    Shared,
+    Exclusive,
+    ReentrantShared,
+    ReentrantExclusive,
+}
+
+/// Two-tier (in-process + cross-process `fs4`) maintenance lock guard.
+///
+/// Coordinates cache/store writers and verifiers (shared leases) against `clean`/`clean_at`
+/// (exclusive lock) on a persistent `.maintenance.lock` file outside wiped subdirectories.
+/// Supports safe same-thread reentrancy and prevents Windows/Unix same-process handle deadlocks.
+#[derive(Debug)]
+pub struct MaintenanceLockGuard {
+    key: PathBuf,
+    entry: Option<Arc<ProcessMaintenanceLock>>,
+    kind: MaintenanceGuardKind,
+    // Keep guard `!Send` so thread-local reentrancy depth matches the dropping thread.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl MaintenanceLockGuard {
+    /// Acquire a shared maintenance lease with the default timeout.
+    pub fn acquire_shared(path: &Path) -> Result<Self, std::io::Error> {
+        Self::acquire_shared_timeout(path, CacheLock::DEFAULT_TIMEOUT)
+    }
+
+    /// Acquire a shared maintenance lease with a bounded timeout.
+    pub fn acquire_shared_timeout(path: &Path, timeout: Duration) -> Result<Self, std::io::Error> {
+        ensure_lock_parent_dir(path)?;
+        let key = normalize_maintenance_lock_key(path);
+        let entry = get_process_maintenance_lock(&key);
+        Self::acquire_shared_with_entry(path, &key, &entry, timeout)
+    }
+
+    fn acquire_shared_with_entry(
+        path: &Path,
+        key: &Path,
+        entry: &Arc<ProcessMaintenanceLock>,
+        timeout: Duration,
+    ) -> Result<Self, std::io::Error> {
+        let reentrant = THREAD_MAINT_DEPTHS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(depths) = map.get_mut(key) {
+                if depths.0 > 0 || depths.1 > 0 {
+                    depths.0 += 1;
+                    return true;
+                }
+            }
+            false
+        });
+        if reentrant {
+            return Ok(Self {
+                key: key.to_path_buf(),
+                entry: None,
+                kind: MaintenanceGuardKind::ReentrantShared,
+                _not_send: PhantomData,
+            });
+        }
+
+        let start = Instant::now();
+        let mut attempt = 0u64;
+        let mut delay = Duration::from_micros(300);
+        let pid_mix = (std::process::id() as u64).wrapping_mul(2654435761);
+
+        loop {
+            attempt += 1;
+            let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.excl_held || guard.pending_excl > 0 {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "Timed out waiting for shared maintenance lock on {} after {:?}",
+                            path.display(),
+                            elapsed
+                        ),
+                    ));
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                let (next_guard, _) = entry
+                    .condvar
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+            }
+
+            if guard.shared_holders > 0 {
+                guard.shared_holders += 1;
+                drop(guard);
+                THREAD_MAINT_DEPTHS.with(|cell| {
+                    let mut map = cell.borrow_mut();
+                    map.entry(key.to_path_buf()).or_insert((0, 0)).0 += 1;
+                });
+                return Ok(Self {
+                    key: key.to_path_buf(),
+                    entry: Some(Arc::clone(entry)),
+                    kind: MaintenanceGuardKind::Shared,
+                    _not_send: PhantomData,
+                });
+            }
+
+            // `shared_holders == 0 && !excl_held && pending_excl == 0`: try OS shared lock once.
+            let file_res = open_maintenance_lock_file(path, false).and_then(|f| {
+                f.try_lock_shared()?;
+                Ok(f)
+            });
+            match file_res {
+                Ok(file) => {
+                    guard.file = Some(file);
+                    guard.shared_holders = 1;
+                    drop(guard);
+                    THREAD_MAINT_DEPTHS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        map.entry(key.to_path_buf()).or_insert((0, 0)).0 += 1;
+                    });
+                    return Ok(Self {
+                        key: key.to_path_buf(),
+                        entry: Some(Arc::clone(entry)),
+                        kind: MaintenanceGuardKind::Shared,
+                        _not_send: PhantomData,
+                    });
+                }
+                Err(e) if is_would_block(&e) || is_transient_lock_error(&e) => {
+                    drop(guard);
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "Timed out acquiring shared maintenance lock on {} after {:?} ({attempt} attempts)",
+                                path.display(),
+                                elapsed
+                            ),
+                        ));
+                    }
+                    if attempt <= 2 {
+                        std::thread::yield_now();
+                    } else {
+                        let jitter_us = pid_mix.wrapping_add(attempt.wrapping_mul(97)) % 400;
+                        let remaining = timeout.saturating_sub(elapsed);
+                        let sleep_dur = (delay + Duration::from_micros(jitter_us)).min(remaining);
+                        sleep(sleep_dur);
+                        delay = delay.saturating_mul(2).min(Duration::from_millis(50));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Acquire an exclusive maintenance lock with the default timeout.
+    pub fn acquire_exclusive(path: &Path) -> Result<Self, std::io::Error> {
+        Self::acquire_exclusive_timeout(path, CacheLock::DEFAULT_TIMEOUT)
+    }
+
+    /// Acquire an exclusive maintenance lock with a bounded timeout.
+    pub fn acquire_exclusive_timeout(
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<Self, std::io::Error> {
+        ensure_lock_parent_dir(path)?;
+        let key = normalize_maintenance_lock_key(path);
+        let entry = get_process_maintenance_lock(&key);
+        Self::acquire_exclusive_with_entry(path, &key, &entry, timeout)
+    }
+
+    fn acquire_exclusive_with_entry(
+        path: &Path,
+        key: &Path,
+        entry: &Arc<ProcessMaintenanceLock>,
+        timeout: Duration,
+    ) -> Result<Self, std::io::Error> {
+        let reentrant_status = THREAD_MAINT_DEPTHS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let depths = map.entry(key.to_path_buf()).or_insert((0, 0));
+            if depths.1 > 0 {
+                depths.1 += 1;
+                Ok(true)
+            } else if depths.0 > 0 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "Cannot upgrade shared maintenance lock to exclusive on same thread for {}",
+                        path.display()
+                    ),
+                ))
+            } else {
+                Ok(false)
+            }
+        })?;
+        if reentrant_status {
+            return Ok(Self {
+                key: key.to_path_buf(),
+                entry: None,
+                kind: MaintenanceGuardKind::ReentrantExclusive,
+                _not_send: PhantomData,
+            });
+        }
+
+        struct PendingReset<'a> {
+            entry: &'a ProcessMaintenanceLock,
+            pending_armed: bool,
+            excl_armed: bool,
+        }
+        impl Drop for PendingReset<'_> {
+            fn drop(&mut self) {
+                if self.pending_armed || self.excl_armed {
+                    let mut guard = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.pending_armed {
+                        guard.pending_excl = guard.pending_excl.saturating_sub(1);
+                    }
+                    if self.excl_armed {
+                        if let Some(f) = guard.file.take() {
+                            let _ = f.unlock();
+                        }
+                        guard.excl_held = false;
+                    }
+                    self.entry.condvar.notify_all();
+                }
+            }
+        }
+
+        let start = Instant::now();
+        let mut reset = PendingReset {
+            entry,
+            pending_armed: false,
+            excl_armed: false,
+        };
+
+        {
+            let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_excl += 1;
+            reset.pending_armed = true;
+            while guard.shared_holders > 0 || guard.excl_held {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "Timed out waiting for in-process maintenance leases on {} after {:?}",
+                            path.display(),
+                            elapsed
+                        ),
+                    ));
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                let (next_guard, _) = entry
+                    .condvar
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+            }
+            guard.pending_excl = guard.pending_excl.saturating_sub(1);
+            reset.pending_armed = false;
+            guard.excl_held = true;
+            reset.excl_armed = true;
+        }
+
+        let mut attempt = 0u64;
+        let mut delay = Duration::from_micros(300);
+        let self_pid = std::process::id();
+        let pid_mix = (self_pid as u64).wrapping_mul(2654435761);
+
+        loop {
+            attempt += 1;
+            let file_res = open_maintenance_lock_file(path, true).and_then(|mut f| {
+                f.try_lock_exclusive()?;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut buf = [0u8; 64];
+                let mut cur = std::io::Cursor::new(&mut buf[..]);
+                if writeln!(cur, "pid={self_pid} time={now}").is_ok() {
+                    let len = cur.position() as usize;
+                    let _ = f.seek(SeekFrom::Start(0));
+                    let _ = f.write_all(&buf[..len]);
+                    let _ = f.set_len(len as u64);
+                }
+                Ok(f)
+            });
+
+            match file_res {
+                Ok(file) => {
+                    let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.file = Some(file);
+                    drop(guard);
+                    reset.excl_armed = false;
+                    THREAD_MAINT_DEPTHS.with(|cell| {
+                        let mut map = cell.borrow_mut();
+                        map.entry(key.to_path_buf()).or_insert((0, 0)).1 += 1;
+                    });
+                    return Ok(Self {
+                        key: key.to_path_buf(),
+                        entry: Some(Arc::clone(entry)),
+                        kind: MaintenanceGuardKind::Exclusive,
+                        _not_send: PhantomData,
+                    });
+                }
+                Err(e) if is_would_block(&e) || is_transient_lock_error(&e) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "Timed out acquiring exclusive maintenance lock on {} after {:?} ({attempt} attempts)",
+                                path.display(),
+                                elapsed
+                            ),
+                        ));
+                    }
+                    if attempt <= 2 {
+                        std::thread::yield_now();
+                    } else {
+                        let jitter_us = pid_mix.wrapping_add(attempt.wrapping_mul(97)) % 400;
+                        let remaining = timeout.saturating_sub(elapsed);
+                        let sleep_dur = (delay + Duration::from_micros(jitter_us)).min(remaining);
+                        sleep(sleep_dur);
+                        delay = delay.saturating_mul(2).min(Duration::from_millis(50));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for MaintenanceLockGuard {
+    fn drop(&mut self) {
+        THREAD_MAINT_DEPTHS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(depths) = map.get_mut(&self.key) {
+                match self.kind {
+                    MaintenanceGuardKind::Shared | MaintenanceGuardKind::ReentrantShared => {
+                        depths.0 = depths.0.saturating_sub(1);
+                    }
+                    MaintenanceGuardKind::Exclusive | MaintenanceGuardKind::ReentrantExclusive => {
+                        depths.1 = depths.1.saturating_sub(1);
+                    }
+                }
+                if depths.0 == 0 && depths.1 == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        });
+
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        match self.kind {
+            MaintenanceGuardKind::Shared => {
+                if guard.shared_holders <= 1 {
+                    if let Some(file) = guard.file.take() {
+                        let _ = file.unlock();
+                    }
+                    guard.shared_holders = 0;
+                    entry.condvar.notify_all();
+                } else {
+                    guard.shared_holders -= 1;
+                }
+            }
+            MaintenanceGuardKind::Exclusive => {
+                if let Some(file) = guard.file.take() {
+                    let _ = file.unlock();
+                }
+                guard.excl_held = false;
+                entry.condvar.notify_all();
+            }
+            MaintenanceGuardKind::ReentrantShared | MaintenanceGuardKind::ReentrantExclusive => {}
+        }
+    }
+}
+
 /// Inspects whether a process with the given PID is alive.
 #[cfg(windows)]
 pub fn is_process_alive(pid: u32) -> bool {
@@ -402,5 +938,64 @@ mod tests {
         let old_time = SystemTime::now() - Duration::from_secs(3600);
         file.set_modified(old_time).unwrap();
         assert!(CacheLock::is_lock_stale(&no_pid_path, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn maintenance_lock_reentrancy_and_upgrade_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".maintenance.lock");
+
+        // Shared -> nested shared succeeds, shared -> exclusive on same thread returns WouldBlock
+        {
+            let s1 = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            let s2 = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            let err = MaintenanceLockGuard::acquire_exclusive_timeout(
+                &lock_path,
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            drop(s2);
+            drop(s1);
+        }
+
+        // Exclusive -> nested exclusive & nested shared succeed without deadlock
+        {
+            let e1 = MaintenanceLockGuard::acquire_exclusive(&lock_path).unwrap();
+            let e2 = MaintenanceLockGuard::acquire_exclusive(&lock_path).unwrap();
+            let s_in_e = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            drop(s_in_e);
+            drop(e2);
+            drop(e1);
+        }
+
+        // Subsequent shared still works cleanly after exclusive release
+        let _s_after = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+    }
+
+    #[test]
+    fn maintenance_lock_coordinates_shared_and_exclusive_across_threads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".maintenance.lock");
+
+        let shared = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+        let excl_entered = Arc::new(AtomicBool::new(false));
+        let excl_entered_bg = Arc::clone(&excl_entered);
+        let lp = lock_path.clone();
+
+        let handle = std::thread::spawn(move || {
+            let _excl = MaintenanceLockGuard::acquire_exclusive(&lp).unwrap();
+            excl_entered_bg.store(true, Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !excl_entered.load(Ordering::SeqCst),
+            "Exclusive lock must wait for active shared holder"
+        );
+        drop(shared);
+        handle.join().unwrap();
+        assert!(excl_entered.load(Ordering::SeqCst));
     }
 }

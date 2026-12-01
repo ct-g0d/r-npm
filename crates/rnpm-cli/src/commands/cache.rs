@@ -62,6 +62,10 @@ pub(crate) fn run_sync_with_config(
                 eprintln!("npm error If you're sure you want to delete the entire cache, rerun this command with --force.");
                 std::process::exit(1);
             }
+            let _cache_maint = match cache.acquire_maintenance_exclusive() {
+                Ok(guard) => guard,
+                Err(e) => return Some(Err(e.into())),
+            };
             if let Err(e) = cache.clean() {
                 return Some(Err(e.into()));
             }

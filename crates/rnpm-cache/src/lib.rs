@@ -16,11 +16,11 @@ pub mod storage;
 
 pub use error::{CacheError, PackError};
 pub use index::IndexEntry;
-pub use lock::CacheLock;
+pub use lock::{CacheLock, MaintenanceLockGuard};
 pub use pack_store::{
-    CasWriteJob, DecodedPackage, PackFileEntry, PackIndex, PackInputFile, PackStore, PackagePack,
-    COUNT_LINK_FAIL, COUNT_LINK_OK, PACK_ALIGNMENT, TIME_CAS_WRITE, TIME_EXTRACT_CAS_WRITE,
-    TIME_EXTRACT_DIRS, TIME_EXTRACT_LINK, TIME_GZ_PARSE, TIME_PACK_WRITE,
+    CasWriteJob, DecodedPackage, PackFileEntry, PackIndex, PackInputFile, PackSlabEntry,
+    PackStore, PackagePack, COUNT_LINK_FAIL, COUNT_LINK_OK, PACK_ALIGNMENT, TIME_CAS_WRITE,
+    TIME_EXTRACT_CAS_WRITE, TIME_EXTRACT_DIRS, TIME_EXTRACT_LINK, TIME_GZ_PARSE, TIME_PACK_WRITE,
 };
 pub use storage::{packument_key, Cache, VerifyReport};
 
@@ -1648,5 +1648,76 @@ mod tests {
 
         assert!(cache.get(key).unwrap().is_none());
         assert!(cache.get_blob_path(key).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_concurrent_cache_clean_and_writers_no_enoent() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempdir().unwrap();
+        let cache_root = dir.path().to_path_buf();
+        let shared_cache = Arc::new(Cache::new(&cache_root).unwrap());
+        let failures = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut writers = Vec::new();
+        for w in 0..4 {
+            let root = cache_root.clone();
+            let c_shared = Arc::clone(&shared_cache);
+            let fail = Arc::clone(&failures);
+            writers.push(std::thread::spawn(move || {
+                // Mix shared Cache instance (stale bitsets test) and fresh Cache::new (cross-process sim)
+                let c_local = Cache::new(&root).unwrap();
+                for iter in 0..12 {
+                    let c = if iter % 2 == 0 { &*c_shared } else { &c_local };
+                    let key = format!("https://registry.npmjs.org/clean-race-{w}-{iter}/-/p.tgz");
+                    let data = format!("concurrent-clean-payload-{w}-{iter}").into_bytes();
+                    if let Err(e) = c.put(&key, &data, None) {
+                        eprintln!("Writer {w} iter {iter} failed: {e}");
+                        fail.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+
+        let clean_root = cache_root.clone();
+        let clean_fail = Arc::clone(&failures);
+        let clean_stop = Arc::clone(&stop);
+        let cleaner = std::thread::spawn(move || {
+            let c_cleaner = Cache::new(&clean_root).unwrap();
+            for _ in 0..4 {
+                if clean_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Err(e) = c_cleaner.clean() {
+                    eprintln!("Cache::clean failed: {e}");
+                    clean_fail.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        cleaner.join().unwrap();
+
+        assert_eq!(
+            failures.load(Ordering::SeqCst),
+            0,
+            "Concurrent Cache::clean and writers must never fail with ENOENT"
+        );
+        assert!(cache_root.join(".maintenance.lock").is_file());
+
+        // Final verify & put must succeed cleanly
+        let report = shared_cache.verify().unwrap();
+        assert!(report.is_clean());
+        shared_cache.put("post-clean-ok", b"ok", None).unwrap();
+        assert_eq!(
+            shared_cache.get("post-clean-ok").unwrap().unwrap().1,
+            b"ok"
+        );
     }
 }
