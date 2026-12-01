@@ -2282,4 +2282,104 @@ mod tests {
             "migrated v1 lockfile with shared direct+transitive prod dep must match CI manifest"
         );
     }
+
+    #[test]
+    fn lockfile_save_and_hidden_are_atomic_under_concurrent_readers() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let lock_path = project_dir.join("package-lock.json");
+
+        let mut lf1 = LockfileV3::new("atomic-lock", Some("1.0.0".to_string()));
+        for i in 0..60 {
+            lf1.insert_package(
+                &format!("node_modules/pkg-a-{i}"),
+                LockfilePackage {
+                    version: Some(format!("1.0.{i}")),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut lf2 = LockfileV3::new("atomic-lock", Some("2.0.0".to_string()));
+        for i in 0..90 {
+            lf2.insert_package(
+                &format!("node_modules/pkg-b-{i}"),
+                LockfilePackage {
+                    version: Some(format!("2.0.{i}")),
+                    ..Default::default()
+                },
+            );
+        }
+
+        lf1.save_to_file(&lock_path).unwrap();
+        lf1.save_hidden_with_root_metadata(project_dir, true).unwrap();
+        let hidden_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_reader = Arc::clone(&done);
+        let lock_reader_path = lock_path.clone();
+        let hidden_reader_path = hidden_path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !done_reader.load(Ordering::Relaxed) || reads < 20 {
+                let lock_text = std::fs::read_to_string(&lock_reader_path).unwrap();
+                assert!(!lock_text.is_empty(), "reader observed 0-byte package-lock.json");
+                let parsed = LockfileV3::from_json_str(&lock_text)
+                    .expect("reader observed truncated package-lock.json");
+                assert_eq!(parsed.name, "atomic-lock");
+
+                let hidden_text = std::fs::read_to_string(&hidden_reader_path).unwrap();
+                assert!(
+                    !hidden_text.is_empty(),
+                    "reader observed 0-byte hidden lockfile"
+                );
+                let parsed_hidden = LockfileV3::from_json_str(&hidden_text)
+                    .expect("reader observed truncated hidden lockfile");
+                assert_eq!(parsed_hidden.lockfile_version, 3);
+
+                reads += 1;
+                if done_reader.load(Ordering::Relaxed) && reads >= 20 {
+                    break;
+                }
+            }
+            reads
+        });
+
+        for round in 0..30 {
+            let target = if round % 2 == 0 { &lf2 } else { &lf1 };
+            target.save_to_file(&lock_path).unwrap();
+            target
+                .save_hidden_with_root_metadata(project_dir, round % 2 == 0)
+                .unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        assert!(reader.join().unwrap() >= 20);
+
+        // Read-only lockfile overwrite must fail cleanly without leaving temp files.
+        let orig_perms = std::fs::metadata(&lock_path).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&lock_path, ro_perms).unwrap();
+        let ro_res = lf1.save_to_file(&lock_path);
+        std::fs::set_permissions(&lock_path, orig_perms).unwrap();
+        assert!(ro_res.is_err(), "read-only lockfile must fail to save");
+
+        for dir in [project_dir, &project_dir.join("node_modules")] {
+            let leftovers: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "no leftover .tmp files in {}: {leftovers:?}",
+                dir.display()
+            );
+        }
+    }
 }

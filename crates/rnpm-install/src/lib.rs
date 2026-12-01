@@ -4115,7 +4115,7 @@ impl Installer {
         let rollback = std::mem::take(&mut self.manifest_rollback);
         if res.is_err() {
             for (path, bytes) in rollback {
-                let _ = std::fs::write(path, bytes);
+                let _ = rnpm_core::atomic_write_file(path, &bytes);
             }
         }
         if self.options.wait_for_trash || !self.options.detached_trash {

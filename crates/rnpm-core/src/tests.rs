@@ -2326,3 +2326,144 @@ fn test_overrides_deeper_chain_beats_shallower_rule_at_same_parent() {
         Some("2.0.0".to_string())
     );
 }
+
+#[test]
+fn atomic_write_file_cleans_up_temp_files_on_success_and_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("data.json");
+
+    crate::atomic_write_file(&target, b"{\"v\":1}\n").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":1}\n");
+
+    // Overwriting existing file preserves contents atomically and leaves no .tmp files.
+    crate::atomic_write_file(&target, b"{\"v\":2}\n").unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":2}\n");
+
+    // Overwriting a read-only file must fail cleanly without mutating or leaving temp files.
+    let orig_perms = std::fs::metadata(&target).unwrap().permissions();
+    let mut ro_perms = orig_perms.clone();
+    ro_perms.set_readonly(true);
+    std::fs::set_permissions(&target, ro_perms).unwrap();
+    let ro_err = crate::atomic_write_file(&target, b"{\"v\":3}\n");
+    std::fs::set_permissions(&target, orig_perms).unwrap();
+    assert!(ro_err.is_err(), "read-only destination must reject overwrite");
+    assert_eq!(std::fs::read(&target).unwrap(), b"{\"v\":2}\n");
+
+    // Overwriting a directory must fail cleanly without leaving temp files.
+    let sub_dir = dir.path().join("subdir");
+    std::fs::create_dir(&sub_dir).unwrap();
+    let dir_err = crate::atomic_write_file(&sub_dir, b"nope");
+    assert!(dir_err.is_err(), "directory destination must fail");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exec_target = dir.path().join("exec.sh");
+        crate::atomic_write_file_with_options(
+            &exec_target,
+            b"#!/bin/sh\necho 1\n",
+            crate::AtomicWriteOptions {
+                unix_mode: Some(0o755),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&exec_target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // Default overwrite preserves existing 0o755 mode on Unix.
+        crate::atomic_write_file(&exec_target, b"#!/bin/sh\necho 2\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&exec_target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    let leftover_tmp: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".tmp") || name.starts_with(".rnpm-")
+        })
+        .collect();
+    assert!(
+        leftover_tmp.is_empty(),
+        "no leftover temp files should remain: {leftover_tmp:?}"
+    );
+}
+
+#[test]
+fn manifest_save_to_file_is_atomic_under_concurrent_readers() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+
+    let mut m1 = Manifest {
+        name: Some("atomic-pkg".to_string()),
+        version: Some("1.0.0".to_string()),
+        ..Default::default()
+    };
+    for i in 0..80 {
+        m1.dependencies
+            .insert(format!("dep-a-{i}"), format!("^{i}.0.0"));
+    }
+
+    let mut m2 = Manifest {
+        name: Some("atomic-pkg".to_string()),
+        version: Some("2.0.0".to_string()),
+        ..Default::default()
+    };
+    for i in 0..120 {
+        m2.dependencies
+            .insert(format!("dep-b-{i}"), format!("^{i}.1.0"));
+    }
+
+    m1.save_to_file(&pkg_path).unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_path = pkg_path.clone();
+    let reader_done = Arc::clone(&done);
+    let reader = std::thread::spawn(move || {
+        let mut reads = 0usize;
+        while !reader_done.load(Ordering::Relaxed) || reads < 30 {
+            let text = std::fs::read_to_string(&reader_path).unwrap();
+            assert!(!text.is_empty(), "reader observed 0-byte package.json");
+            let parsed = Manifest::from_str(&text)
+                .expect("reader observed truncated or invalid package.json");
+            let ver = parsed.version.as_deref();
+            assert!(
+                ver == Some("1.0.0") || ver == Some("2.0.0"),
+                "unexpected manifest version: {ver:?}"
+            );
+            reads += 1;
+            if reader_done.load(Ordering::Relaxed) && reads >= 30 {
+                break;
+            }
+        }
+        reads
+    });
+
+    for round in 0..40 {
+        let target = if round % 2 == 0 { &m2 } else { &m1 };
+        target.save_to_file(&pkg_path).unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+
+    let reads = reader.join().unwrap();
+    assert!(reads >= 30);
+
+    let leftover_tmp: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmp.is_empty(),
+        "no leftover .tmp files after concurrent manifest saves: {leftover_tmp:?}"
+    );
+}

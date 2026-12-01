@@ -1,3 +1,5 @@
+pub use rnpm_core::{atomic_write_file, atomic_write_file_with_options, AtomicWriteOptions};
+
 use crate::error::FsError;
 use crate::tarball::{extract_tar_gz, ExtractionSummary, TarLimits};
 use std::fs;

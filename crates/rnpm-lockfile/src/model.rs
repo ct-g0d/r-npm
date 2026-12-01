@@ -3658,7 +3658,7 @@ impl LockfileV3 {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, content)?;
+        rnpm_core::atomic_write_file(path, content.as_bytes())?;
         Ok(())
     }
 
@@ -3964,7 +3964,7 @@ impl LockfileV3 {
         if let Some(parent) = hidden_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&hidden_path, content)?;
+        rnpm_core::atomic_write_file(&hidden_path, content.as_bytes())?;
         Ok(())
     }
 

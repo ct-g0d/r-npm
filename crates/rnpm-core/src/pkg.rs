@@ -884,7 +884,7 @@ pub fn pkg_set(manifest_path: &Path, assignments: &[String]) -> Result<()> {
 
     let formatted = Manifest::format_json_value(&root, &format)
         .map_err(|e| anyhow!("Failed to serialize manifest: {}", e))?;
-    std::fs::write(&resolved_path, formatted).map_err(|e| {
+    crate::atomic::atomic_write_file(&resolved_path, formatted.as_bytes()).map_err(|e| {
         anyhow!(
             "Failed to write manifest at '{}': {}",
             resolved_path.display(),
@@ -982,7 +982,7 @@ pub fn pkg_delete(manifest_path: &Path, fields: &[String]) -> Result<()> {
 
     let formatted = Manifest::format_json_value(&root, &format)
         .map_err(|e| anyhow!("Failed to serialize manifest: {}", e))?;
-    std::fs::write(&resolved_path, formatted).map_err(|e| {
+    crate::atomic::atomic_write_file(&resolved_path, formatted.as_bytes()).map_err(|e| {
         anyhow!(
             "Failed to write manifest at '{}': {}",
             resolved_path.display(),
@@ -1025,7 +1025,7 @@ pub fn pkg_fix(manifest_path: &Path) -> Result<()> {
     let formatted = Manifest::format_json_value(&root, &format)
         .map_err(|e| anyhow!("Failed to serialize manifest: {}", e))?;
 
-    std::fs::write(&resolved_path, formatted).with_context(|| {
+    crate::atomic::atomic_write_file(&resolved_path, formatted.as_bytes()).with_context(|| {
         format!(
             "Failed to write package manifest at '{}'",
             resolved_path.display()

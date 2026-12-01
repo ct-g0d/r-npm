@@ -1428,7 +1428,8 @@ pub fn create_shims_with_preloaded_header(
             }
             Err(_) => {}
         }
-        fs::write(path, data).with_context(|| format!("Failed to write shim {}", path.display()))
+        rnpm_core::atomic_write_file(path, data)
+            .with_context(|| format!("Failed to write shim {}", path.display()))
     };
 
     let write_shim_file_global =
@@ -1436,7 +1437,7 @@ pub fn create_shims_with_preloaded_header(
             if let Some(ref meta) = known_meta {
                 remove_reparse_or_prepare(path, meta)?;
             }
-            fs::write(path, data)
+            rnpm_core::atomic_write_file(path, data)
                 .with_context(|| format!("Failed to write shim {}", path.display()))
         };
 

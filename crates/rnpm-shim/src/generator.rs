@@ -7,7 +7,6 @@ use crate::{
     push_escaped_ps1_arg, sanitize_shebang_program,
 };
 use rnpm_core::manifest::{Manifest, PackageBin};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The string contents of the executable shim trio (sh, cmd, ps1).
@@ -258,22 +257,55 @@ exit $ret\r\n",
 }
 
 fn write_trio_shim_file(path: &Path, data: &[u8]) -> Result<(), ShimError> {
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        f.write_all(data).map_err(|e| ShimError::Io {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-        return Ok(());
-    }
     prepare_shim_destination(path);
-    std::fs::write(path, data).map_err(|e| ShimError::Io {
+    rnpm_core::atomic_write_file_with_options(
+        path,
+        data,
+        rnpm_core::AtomicWriteOptions {
+            unix_mode: Some(0o755),
+        },
+    )
+    .map_err(|e| ShimError::Io {
         path: path.to_path_buf(),
         source: e,
     })
+}
+
+enum ShimBackup {
+    Missing,
+    File {
+        bytes: Vec<u8>,
+        permissions: std::fs::Permissions,
+    },
+    NonFile,
+}
+
+fn snapshot_shim_target(path: &Path) -> ShimBackup {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => match std::fs::read(path) {
+            Ok(bytes) => ShimBackup::File {
+                bytes,
+                permissions: meta.permissions(),
+            },
+            Err(_) => ShimBackup::NonFile,
+        },
+        Ok(_) => ShimBackup::NonFile,
+        Err(_) => ShimBackup::Missing,
+    }
+}
+
+fn restore_shim_target(path: &Path, backup: &ShimBackup) {
+    match backup {
+        ShimBackup::Missing => {
+            let _ = std::fs::remove_file(path);
+        }
+        ShimBackup::File { bytes, permissions } => {
+            prepare_shim_destination(path);
+            let _ = rnpm_core::atomic_write_file(path, bytes);
+            let _ = std::fs::set_permissions(path, permissions.clone());
+        }
+        ShimBackup::NonFile => {}
+    }
 }
 
 /// Generates the standard executable shim trio into `bin_dir` for a target script file.
@@ -311,19 +343,30 @@ fn create_shim_trio_with_precreated_dir(
         })?;
     }
 
-    // 5. Write shims to disk
+    // 5. Write shims to disk atomically; roll back earlier files in the trio if any step fails.
     let sh_path = bin_dir.join(bin_name);
     let cmd_path = bin_dir.join(format!("{bin_name}.cmd"));
     let ps1_path = bin_dir.join(format!("{bin_name}.ps1"));
 
-    write_trio_shim_file(&sh_path, content.sh.as_bytes())?;
-    let _ = set_executable_mode(&sh_path);
+    let trio_targets = [
+        (&sh_path, content.sh.as_bytes()),
+        (&cmd_path, content.cmd.as_bytes()),
+        (&ps1_path, content.ps1.as_bytes()),
+    ];
+    let backups = [
+        snapshot_shim_target(trio_targets[0].0),
+        snapshot_shim_target(trio_targets[1].0),
+        snapshot_shim_target(trio_targets[2].0),
+    ];
 
-    write_trio_shim_file(&cmd_path, content.cmd.as_bytes())?;
-    let _ = set_executable_mode(&cmd_path);
-
-    write_trio_shim_file(&ps1_path, content.ps1.as_bytes())?;
-    let _ = set_executable_mode(&ps1_path);
+    for (idx, (path, data)) in trio_targets.iter().enumerate() {
+        if let Err(err) = write_trio_shim_file(path, data) {
+            for prev_idx in (0..idx).rev() {
+                restore_shim_target(trio_targets[prev_idx].0, &backups[prev_idx]);
+            }
+            return Err(err);
+        }
+    }
 
     Ok(ShimTrio {
         name: bin_name.to_string(),

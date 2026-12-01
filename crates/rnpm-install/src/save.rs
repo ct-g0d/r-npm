@@ -306,6 +306,190 @@ pub(crate) fn check_file_writable(path: &Path) -> Result<()> {
     Ok(())
 }
 
+enum ManifestBackup {
+    Missing,
+    Existed {
+        bytes: Vec<u8>,
+        permissions: std::fs::Permissions,
+    },
+}
+
+struct PreparedManifestWrite {
+    path: std::path::PathBuf,
+    content: String,
+    backup: ManifestBackup,
+    error_context: String,
+}
+
+fn check_parent_dir_writable(parent: &Path) -> Result<()> {
+    let meta = std::fs::metadata(parent).with_context(|| {
+        format!(
+            "Manifest parent directory is not accessible: {}",
+            parent.display()
+        )
+    })?;
+    if !meta.is_dir() {
+        anyhow::bail!(
+            "Manifest parent path is not a directory: {}",
+            parent.display()
+        );
+    }
+
+    static PREFLIGHT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = PREFLIGHT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe = parent.join(format!(".rnpm-preflight-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe);
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Cannot create files in manifest directory {}",
+                        parent.display()
+                    )
+                });
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "Cannot allocate preflight probe in manifest directory {}",
+        parent.display()
+    )
+}
+
+fn normalize_manifest_key(path: &Path) -> std::path::PathBuf {
+    use path_clean::PathClean;
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .clean()
+}
+
+fn rollback_manifest_writes(written: &[PreparedManifestWrite]) {
+    for item in written.iter().rev() {
+        match &item.backup {
+            ManifestBackup::Missing => {
+                let _ = std::fs::remove_file(&item.path);
+            }
+            ManifestBackup::Existed { bytes, permissions } => {
+                let _ = rnpm_core::atomic_write_file(&item.path, bytes);
+                let _ = std::fs::set_permissions(&item.path, permissions.clone());
+            }
+        }
+    }
+}
+
+pub(crate) fn save_manifests_with<F>(
+    project_dir: &Path,
+    manifest: &Manifest,
+    target_root: bool,
+    workspace_members: &[WorkspaceMember],
+    targeted_indices: &[usize],
+    mut write_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &[u8]) -> std::io::Result<()>,
+{
+    let mut targets: Vec<(std::path::PathBuf, &Manifest, String)> = Vec::new();
+    if target_root {
+        targets.push((
+            project_dir.join("package.json"),
+            manifest,
+            "Failed to save updated root package.json".to_string(),
+        ));
+    }
+    for &idx in targeted_indices {
+        let member = workspace_members
+            .get(idx)
+            .with_context(|| format!("Invalid targeted workspace index {idx}"))?;
+        let member_pkg_path = project_dir.join(&member.relative_path).join("package.json");
+        let err_ctx = format!("Failed to save {}", member_pkg_path.display());
+        targets.push((member_pkg_path, &member.manifest, err_ctx));
+    }
+
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let mut prepared: Vec<PreparedManifestWrite> = Vec::with_capacity(targets.len());
+    let mut index_by_key: std::collections::HashMap<std::path::PathBuf, usize> =
+        std::collections::HashMap::with_capacity(targets.len());
+    let mut verified_parents: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::with_capacity(targets.len());
+
+    // Preflight serialization, parent writability, and original file backups before writing any file.
+    for (path, target_manifest, error_context) in targets {
+        let content = target_manifest
+            .to_json_string()
+            .with_context(|| error_context.clone())?;
+        let key = normalize_manifest_key(&path);
+
+        if let Some(&existing_idx) = index_by_key.get(&key) {
+            prepared[existing_idx].content = content;
+            prepared[existing_idx].error_context = error_context;
+            continue;
+        }
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent_key = normalize_manifest_key(parent);
+        if verified_parents.insert(parent_key) {
+            check_parent_dir_writable(parent)?;
+        }
+
+        let backup = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    anyhow::bail!("Cannot overwrite directory {}", path.display());
+                }
+                check_file_writable(&path)?;
+                let bytes = std::fs::read(&path).with_context(|| {
+                    format!("Failed to read existing manifest {}", path.display())
+                })?;
+                ManifestBackup::Existed {
+                    bytes,
+                    permissions: meta.permissions(),
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => ManifestBackup::Missing,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to inspect manifest path {}", path.display())
+                });
+            }
+        };
+
+        index_by_key.insert(key, prepared.len());
+        prepared.push(PreparedManifestWrite {
+            path,
+            content,
+            backup,
+            error_context,
+        });
+    }
+
+    for (idx, item) in prepared.iter().enumerate() {
+        if let Err(err) = write_fn(&item.path, item.content.as_bytes()) {
+            rollback_manifest_writes(&prepared[..idx]);
+            return Err(err).with_context(|| item.error_context.clone());
+        }
+    }
+
+    Ok(())
+}
+
 /// Saves the root manifest and targeted workspace manifests to disk.
 pub fn save_manifests(
     project_dir: &Path,
@@ -314,20 +498,14 @@ pub fn save_manifests(
     workspace_members: &[WorkspaceMember],
     targeted_indices: &[usize],
 ) -> Result<()> {
-    if target_root {
-        manifest
-            .save_to_file(project_dir.join("package.json"))
-            .context("Failed to save updated root package.json")?;
-    }
-    for &idx in targeted_indices {
-        let member = &workspace_members[idx];
-        let member_pkg_path = project_dir.join(&member.relative_path).join("package.json");
-        member
-            .manifest
-            .save_to_file(&member_pkg_path)
-            .with_context(|| format!("Failed to save {}", member_pkg_path.display()))?;
-    }
-    Ok(())
+    save_manifests_with(
+        project_dir,
+        manifest,
+        target_root,
+        workspace_members,
+        targeted_indices,
+        |path, content| rnpm_core::atomic_write_file(path, content),
+    )
 }
 
 #[cfg(test)]
@@ -368,5 +546,200 @@ mod replacement_tests {
             resolve_targeted_workspaces(&members, &["a".into()], false, false),
             (vec![], false)
         );
+    }
+
+    fn make_manifest(name: &str, dep_ver: &str) -> Manifest {
+        let mut m = Manifest {
+            name: Some(name.to_string()),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        };
+        m.dependencies
+            .insert("lodash".to_string(), dep_ver.to_string());
+        m
+    }
+
+    fn assert_no_tmp_files(dir: &Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp") || name.starts_with(".rnpm-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected temp files in {}: {leftovers:?}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn save_manifests_preflight_rejects_readonly_workspace_without_touching_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path();
+        let ws_a_dir = root_dir.join("packages").join("a");
+        let ws_b_dir = root_dir.join("packages").join("b");
+        std::fs::create_dir_all(&ws_a_dir).unwrap();
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+        let root_orig = make_manifest("root", "^1.0.0");
+        let ws_a_orig = make_manifest("ws-a", "^1.0.0");
+        let ws_b_orig = make_manifest("ws-b", "^1.0.0");
+
+        let root_path = root_dir.join("package.json");
+        let ws_a_path = ws_a_dir.join("package.json");
+        let ws_b_path = ws_b_dir.join("package.json");
+        root_orig.save_to_file(&root_path).unwrap();
+        ws_a_orig.save_to_file(&ws_a_path).unwrap();
+        ws_b_orig.save_to_file(&ws_b_path).unwrap();
+
+        let root_before = std::fs::read(&root_path).unwrap();
+        let ws_a_before = std::fs::read(&ws_a_path).unwrap();
+        let ws_b_before = std::fs::read(&ws_b_path).unwrap();
+
+        // Mark workspace B's package.json read-only.
+        let orig_perms = std::fs::metadata(&ws_b_path).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&ws_b_path, ro_perms).unwrap();
+
+        let root_new = make_manifest("root", "^2.0.0");
+        let members = vec![
+            WorkspaceMember {
+                name: "ws-a".into(),
+                version: Some("1.0.0".into()),
+                path: ws_a_dir.clone(),
+                relative_path: "packages/a".into(),
+                manifest: make_manifest("ws-a", "^2.0.0"),
+            },
+            WorkspaceMember {
+                name: "ws-b".into(),
+                version: Some("1.0.0".into()),
+                path: ws_b_dir.clone(),
+                relative_path: "packages/b".into(),
+                manifest: make_manifest("ws-b", "^2.0.0"),
+            },
+        ];
+
+        let res = save_manifests(root_dir, &root_new, true, &members, &[0, 1]);
+        std::fs::set_permissions(&ws_b_path, orig_perms).unwrap();
+
+        assert!(res.is_err(), "read-only workspace manifest must fail");
+        assert_eq!(std::fs::read(&root_path).unwrap(), root_before);
+        assert_eq!(std::fs::read(&ws_a_path).unwrap(), ws_a_before);
+        assert_eq!(std::fs::read(&ws_b_path).unwrap(), ws_b_before);
+        assert_no_tmp_files(root_dir);
+        assert_no_tmp_files(&ws_a_dir);
+        assert_no_tmp_files(&ws_b_dir);
+    }
+
+    #[test]
+    fn save_manifests_preflight_rejects_inaccessible_parent_without_touching_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path();
+        let root_path = root_dir.join("package.json");
+        make_manifest("root", "^1.0.0")
+            .save_to_file(&root_path)
+            .unwrap();
+        let root_before = std::fs::read(&root_path).unwrap();
+
+        let members = vec![WorkspaceMember {
+            name: "missing-ws".into(),
+            version: Some("1.0.0".into()),
+            path: root_dir.join("packages").join("missing"),
+            relative_path: "packages/missing".into(),
+            manifest: make_manifest("missing-ws", "^2.0.0"),
+        }];
+
+        let res = save_manifests(
+            root_dir,
+            &make_manifest("root", "^2.0.0"),
+            true,
+            &members,
+            &[0],
+        );
+        assert!(res.is_err(), "missing workspace directory must fail preflight");
+        assert_eq!(std::fs::read(&root_path).unwrap(), root_before);
+        assert_no_tmp_files(root_dir);
+    }
+
+    #[test]
+    fn save_manifests_rolls_back_earlier_writes_on_mid_batch_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path();
+        let ws_a_dir = root_dir.join("packages").join("a");
+        let ws_b_dir = root_dir.join("packages").join("b");
+        std::fs::create_dir_all(&ws_a_dir).unwrap();
+        std::fs::create_dir_all(&ws_b_dir).unwrap();
+
+        let root_path = root_dir.join("package.json");
+        let ws_a_path = ws_a_dir.join("package.json");
+        let ws_b_path = ws_b_dir.join("package.json");
+
+        make_manifest("root", "^1.0.0")
+            .save_to_file(&root_path)
+            .unwrap();
+        make_manifest("ws-a", "^1.0.0")
+            .save_to_file(&ws_a_path)
+            .unwrap();
+        make_manifest("ws-b", "^1.0.0")
+            .save_to_file(&ws_b_path)
+            .unwrap();
+
+        let root_before = std::fs::read(&root_path).unwrap();
+        let ws_a_before = std::fs::read(&ws_a_path).unwrap();
+        let ws_b_before = std::fs::read(&ws_b_path).unwrap();
+
+        let members = vec![
+            WorkspaceMember {
+                name: "ws-a".into(),
+                version: Some("1.0.0".into()),
+                path: ws_a_dir.clone(),
+                relative_path: "packages/a".into(),
+                manifest: make_manifest("ws-a", "^2.0.0"),
+            },
+            WorkspaceMember {
+                name: "ws-b".into(),
+                version: Some("1.0.0".into()),
+                path: ws_b_dir.clone(),
+                relative_path: "packages/b".into(),
+                manifest: make_manifest("ws-b", "^2.0.0"),
+            },
+        ];
+
+        let mut writes_seen = 0usize;
+        let res = save_manifests_with(
+            root_dir,
+            &make_manifest("root", "^2.0.0"),
+            true,
+            &members,
+            &[0, 1],
+            |path, content| {
+                writes_seen += 1;
+                if writes_seen == 3 {
+                    return Err(std::io::Error::other("injected mid-batch failure"));
+                }
+                rnpm_core::atomic_write_file(path, content)
+            },
+        );
+
+        assert!(res.is_err(), "injected mid-batch failure must error");
+        assert_eq!(writes_seen, 3);
+        assert_eq!(
+            std::fs::read(&root_path).unwrap(),
+            root_before,
+            "root package.json must be rolled back"
+        );
+        assert_eq!(
+            std::fs::read(&ws_a_path).unwrap(),
+            ws_a_before,
+            "earlier workspace package.json must be rolled back"
+        );
+        assert_eq!(std::fs::read(&ws_b_path).unwrap(), ws_b_before);
+        assert_no_tmp_files(root_dir);
+        assert_no_tmp_files(&ws_a_dir);
+        assert_no_tmp_files(&ws_b_dir);
     }
 }
