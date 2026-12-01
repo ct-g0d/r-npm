@@ -6,7 +6,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
@@ -282,10 +283,7 @@ fn is_would_block(err: &std::io::Error) -> bool {
 fn is_transient_lock_error(err: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     match err.kind() {
-        ErrorKind::PermissionDenied
-        | ErrorKind::WouldBlock
-        | ErrorKind::Interrupted
-        | ErrorKind::ResourceBusy => true,
+        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ResourceBusy => true,
         _ => {
             #[cfg(windows)]
             if let Some(code) = err.raw_os_error() {
@@ -309,26 +307,95 @@ impl Drop for CacheLock {
     }
 }
 
-#[derive(Debug, Default)]
-struct MaintenanceLockState {
-    shared_holders: usize,
-    excl_held: bool,
-    pending_excl: usize,
-    file: Option<File>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum OsLockMode {
+    #[default]
+    None,
+    Shared,
+    Exclusive,
 }
 
 #[derive(Debug, Default)]
+struct MaintenanceLockState {
+    shared_leases: usize,
+    excl_leases: usize,
+    pending_excl: usize,
+    os_mode: OsLockMode,
+    file: Option<File>,
+}
+
+static NEXT_MAINT_LOCK_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
 struct ProcessMaintenanceLock {
+    id: u64,
     state: Mutex<MaintenanceLockState>,
     condvar: Condvar,
 }
 
-static MAINTENANCE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<ProcessMaintenanceLock>>>> =
+impl ProcessMaintenanceLock {
+    fn new() -> Self {
+        Self {
+            id: NEXT_MAINT_LOCK_ID.fetch_add(1, Ordering::Relaxed),
+            state: Mutex::new(MaintenanceLockState::default()),
+            condvar: Condvar::new(),
+        }
+    }
+}
+
+static MAINTENANCE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<ProcessMaintenanceLock>>>> =
     OnceLock::new();
 
 thread_local! {
-    // Per-thread `(shared_depth, excl_depth)` keyed by normalized lock path for reentrancy.
-    static THREAD_MAINT_DEPTHS: RefCell<HashMap<PathBuf, (u32, u32)>> = RefCell::new(HashMap::new());
+    // Per-thread `(lock_id, shared_depth, excl_depth)` list for zero-alloc reentrancy checks.
+    static THREAD_MAINT_DEPTHS: RefCell<Vec<(u64, u32, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn thread_depths_get(lock_id: u64) -> (u32, u32) {
+    THREAD_MAINT_DEPTHS.with(|cell| {
+        let depths = cell.borrow();
+        depths
+            .iter()
+            .find(|(id, _, _)| *id == lock_id)
+            .map(|(_, s, e)| (*s, *e))
+            .unwrap_or((0, 0))
+    })
+}
+
+#[inline]
+fn thread_depths_inc(lock_id: u64, is_exclusive: bool) {
+    THREAD_MAINT_DEPTHS.with(|cell| {
+        let mut depths = cell.borrow_mut();
+        if let Some((_, s, e)) = depths.iter_mut().find(|(id, _, _)| *id == lock_id) {
+            if is_exclusive {
+                *e += 1;
+            } else {
+                *s += 1;
+            }
+        } else if is_exclusive {
+            depths.push((lock_id, 0, 1));
+        } else {
+            depths.push((lock_id, 1, 0));
+        }
+    });
+}
+
+#[inline]
+fn thread_depths_dec(lock_id: u64, is_exclusive: bool) {
+    THREAD_MAINT_DEPTHS.with(|cell| {
+        let mut depths = cell.borrow_mut();
+        if let Some(pos) = depths.iter().position(|(id, _, _)| *id == lock_id) {
+            if is_exclusive {
+                depths[pos].2 = depths[pos].2.saturating_sub(1);
+            } else {
+                depths[pos].1 = depths[pos].1.saturating_sub(1);
+            }
+            if depths[pos].1 == 0 && depths[pos].2 == 0 {
+                depths.swap_remove(pos);
+            }
+        }
+    });
 }
 
 fn normalize_maintenance_lock_key(path: &Path) -> PathBuf {
@@ -362,16 +429,24 @@ fn normalize_maintenance_lock_key(path: &Path) -> PathBuf {
 fn get_process_maintenance_lock(key: &Path) -> Arc<ProcessMaintenanceLock> {
     let map = MAINTENANCE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(
-        guard
-            .entry(key.to_path_buf())
-            .or_insert_with(|| Arc::new(ProcessMaintenanceLock::default())),
-    )
+    if let Some(existing) = guard.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let created = Arc::new(ProcessMaintenanceLock::new());
+    guard.insert(key.to_path_buf(), Arc::downgrade(&created));
+    created
 }
 
 fn open_maintenance_lock_file(path: &Path, clear_readonly: bool) -> Result<File, std::io::Error> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow delete-sharing so external cleanup is never blocked on Windows handles.
+        opts.share_mode(0x1 | 0x2 | 0x4);
+    }
 
     let mut res = opts.open(path);
     if let Err(ref e) = res {
@@ -405,6 +480,26 @@ fn open_maintenance_lock_file(path: &Path, clear_readonly: bool) -> Result<File,
     res
 }
 
+#[inline]
+fn maintenance_file_matches_path(path: &Path, file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(path_meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        let Ok(file_meta) = file.metadata() else {
+            return false;
+        };
+        path_meta.dev() == file_meta.dev() && path_meta.ino() == file_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        true
+    }
+}
+
 fn ensure_lock_parent_dir(path: &Path) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -415,11 +510,10 @@ fn ensure_lock_parent_dir(path: &Path) -> Result<(), std::io::Error> {
 }
 
 /// Pre-resolved maintenance lock handle cached on `Cache` and `PackStore` so hot-path
-/// shared leases avoid per-call `canonicalize`, `create_dir_all`, and global map lookups.
+/// shared leases reuse the normalized coordinator entry and cached `.maintenance.lock` handle.
 #[derive(Debug, Clone)]
 pub struct CachedMaintenanceLock {
     path: PathBuf,
-    key: PathBuf,
     entry: Arc<ProcessMaintenanceLock>,
 }
 
@@ -428,7 +522,7 @@ impl CachedMaintenanceLock {
     pub fn new(path: PathBuf) -> Self {
         let key = normalize_maintenance_lock_key(&path);
         let entry = get_process_maintenance_lock(&key);
-        Self { path, key, entry }
+        Self { path, entry }
     }
 
     /// Acquire a shared maintenance lease with a bounded timeout.
@@ -436,12 +530,7 @@ impl CachedMaintenanceLock {
         &self,
         timeout: Duration,
     ) -> Result<MaintenanceLockGuard, std::io::Error> {
-        MaintenanceLockGuard::acquire_shared_with_entry(
-            &self.path,
-            &self.key,
-            &self.entry,
-            timeout,
-        )
+        MaintenanceLockGuard::acquire_shared_with_entry(&self.path, &self.entry, timeout)
     }
 
     /// Acquire an exclusive maintenance lock with a bounded timeout.
@@ -449,12 +538,7 @@ impl CachedMaintenanceLock {
         &self,
         timeout: Duration,
     ) -> Result<MaintenanceLockGuard, std::io::Error> {
-        MaintenanceLockGuard::acquire_exclusive_with_entry(
-            &self.path,
-            &self.key,
-            &self.entry,
-            timeout,
-        )
+        MaintenanceLockGuard::acquire_exclusive_with_entry(&self.path, &self.entry, timeout)
     }
 
     pub fn path(&self) -> &Path {
@@ -462,24 +546,17 @@ impl CachedMaintenanceLock {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MaintenanceGuardKind {
-    Shared,
-    Exclusive,
-    ReentrantShared,
-    ReentrantExclusive,
-}
-
 /// Two-tier (in-process + cross-process `fs4`) maintenance lock guard.
 ///
 /// Coordinates cache/store writers and verifiers (shared leases) against `clean`/`clean_at`
 /// (exclusive lock) on a persistent `.maintenance.lock` file outside wiped subdirectories.
-/// Supports safe same-thread reentrancy and prevents Windows/Unix same-process handle deadlocks.
+/// Supports arbitrary-drop-order same-thread reentrancy and prevents Windows/Unix same-process
+/// handle deadlocks.
 #[derive(Debug)]
 pub struct MaintenanceLockGuard {
-    key: PathBuf,
-    entry: Option<Arc<ProcessMaintenanceLock>>,
-    kind: MaintenanceGuardKind,
+    lock_id: u64,
+    entry: Arc<ProcessMaintenanceLock>,
+    is_exclusive: bool,
     // Keep guard `!Send` so thread-local reentrancy depth matches the dropping thread.
     _not_send: PhantomData<*const ()>,
 }
@@ -495,30 +572,25 @@ impl MaintenanceLockGuard {
         ensure_lock_parent_dir(path)?;
         let key = normalize_maintenance_lock_key(path);
         let entry = get_process_maintenance_lock(&key);
-        Self::acquire_shared_with_entry(path, &key, &entry, timeout)
+        Self::acquire_shared_with_entry(path, &entry, timeout)
     }
 
     fn acquire_shared_with_entry(
         path: &Path,
-        key: &Path,
         entry: &Arc<ProcessMaintenanceLock>,
         timeout: Duration,
     ) -> Result<Self, std::io::Error> {
-        let reentrant = THREAD_MAINT_DEPTHS.with(|cell| {
-            let mut map = cell.borrow_mut();
-            if let Some(depths) = map.get_mut(key) {
-                if depths.0 > 0 || depths.1 > 0 {
-                    depths.0 += 1;
-                    return true;
-                }
-            }
-            false
-        });
-        if reentrant {
+        let lock_id = entry.id;
+        let (thread_shared, thread_excl) = thread_depths_get(lock_id);
+        if thread_shared > 0 || thread_excl > 0 {
+            let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shared_leases += 1;
+            drop(guard);
+            thread_depths_inc(lock_id, false);
             return Ok(Self {
-                key: key.to_path_buf(),
-                entry: None,
-                kind: MaintenanceGuardKind::ReentrantShared,
+                lock_id,
+                entry: Arc::clone(entry),
+                is_exclusive: false,
                 _not_send: PhantomData,
             });
         }
@@ -531,7 +603,7 @@ impl MaintenanceLockGuard {
         loop {
             attempt += 1;
             let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.excl_held || guard.pending_excl > 0 {
+            while guard.excl_leases > 0 || guard.pending_excl > 0 {
                 let elapsed = start.elapsed();
                 if elapsed >= timeout {
                     return Err(std::io::Error::new(
@@ -551,39 +623,56 @@ impl MaintenanceLockGuard {
                 guard = next_guard;
             }
 
-            if guard.shared_holders > 0 {
-                guard.shared_holders += 1;
+            if guard.shared_leases > 0 {
+                guard.shared_leases += 1;
                 drop(guard);
-                THREAD_MAINT_DEPTHS.with(|cell| {
-                    let mut map = cell.borrow_mut();
-                    map.entry(key.to_path_buf()).or_insert((0, 0)).0 += 1;
-                });
+                thread_depths_inc(lock_id, false);
                 return Ok(Self {
-                    key: key.to_path_buf(),
-                    entry: Some(Arc::clone(entry)),
-                    kind: MaintenanceGuardKind::Shared,
+                    lock_id,
+                    entry: Arc::clone(entry),
+                    is_exclusive: false,
                     _not_send: PhantomData,
                 });
             }
 
-            // `shared_holders == 0 && !excl_held && pending_excl == 0`: try OS shared lock once.
-            let file_res = open_maintenance_lock_file(path, false).and_then(|f| {
-                f.try_lock_shared()?;
-                Ok(f)
-            });
-            match file_res {
-                Ok(file) => {
-                    guard.file = Some(file);
-                    guard.shared_holders = 1;
+            // `shared_leases == 0 && excl_leases == 0 && pending_excl == 0`:
+            // acquire the OS shared lock, reusing the cached handle when valid.
+            if let Some(ref file) = guard.file {
+                if !maintenance_file_matches_path(path, file) {
+                    guard.file = None;
+                }
+            }
+            let lock_res = if let Some(ref file) = guard.file {
+                match FileExt::try_lock_shared(file) {
+                    Ok(()) => Ok(()),
+                    Err(e) if is_would_block(&e) => Err(e),
+                    Err(_) => {
+                        guard.file = None;
+                        open_maintenance_lock_file(path, true).and_then(|f| {
+                            FileExt::try_lock_shared(&f)?;
+                            guard.file = Some(f);
+                            Ok(())
+                        })
+                    }
+                }
+            } else {
+                open_maintenance_lock_file(path, true).and_then(|f| {
+                    FileExt::try_lock_shared(&f)?;
+                    guard.file = Some(f);
+                    Ok(())
+                })
+            };
+
+            match lock_res {
+                Ok(()) => {
+                    guard.os_mode = OsLockMode::Shared;
+                    guard.shared_leases = 1;
                     drop(guard);
-                    THREAD_MAINT_DEPTHS.with(|cell| {
-                        let mut map = cell.borrow_mut();
-                        map.entry(key.to_path_buf()).or_insert((0, 0)).0 += 1;
-                    });
+                    thread_depths_inc(lock_id, false);
                     return Ok(Self {
-                        key: key.to_path_buf(),
-                        entry: Some(Arc::clone(entry)),
-                        kind: MaintenanceGuardKind::Shared,
+                        lock_id,
+                        entry: Arc::clone(entry),
+                        is_exclusive: false,
                         _not_send: PhantomData,
                     });
                 }
@@ -628,40 +717,36 @@ impl MaintenanceLockGuard {
         ensure_lock_parent_dir(path)?;
         let key = normalize_maintenance_lock_key(path);
         let entry = get_process_maintenance_lock(&key);
-        Self::acquire_exclusive_with_entry(path, &key, &entry, timeout)
+        Self::acquire_exclusive_with_entry(path, &entry, timeout)
     }
 
     fn acquire_exclusive_with_entry(
         path: &Path,
-        key: &Path,
         entry: &Arc<ProcessMaintenanceLock>,
         timeout: Duration,
     ) -> Result<Self, std::io::Error> {
-        let reentrant_status = THREAD_MAINT_DEPTHS.with(|cell| {
-            let mut map = cell.borrow_mut();
-            let depths = map.entry(key.to_path_buf()).or_insert((0, 0));
-            if depths.1 > 0 {
-                depths.1 += 1;
-                Ok(true)
-            } else if depths.0 > 0 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!(
-                        "Cannot upgrade shared maintenance lock to exclusive on same thread for {}",
-                        path.display()
-                    ),
-                ))
-            } else {
-                Ok(false)
-            }
-        })?;
-        if reentrant_status {
+        let lock_id = entry.id;
+        let (thread_shared, thread_excl) = thread_depths_get(lock_id);
+        if thread_excl > 0 {
+            let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.excl_leases += 1;
+            drop(guard);
+            thread_depths_inc(lock_id, true);
             return Ok(Self {
-                key: key.to_path_buf(),
-                entry: None,
-                kind: MaintenanceGuardKind::ReentrantExclusive,
+                lock_id,
+                entry: Arc::clone(entry),
+                is_exclusive: true,
                 _not_send: PhantomData,
             });
+        }
+        if thread_shared > 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!(
+                    "Cannot upgrade shared maintenance lock to exclusive on same thread for {}",
+                    path.display()
+                ),
+            ));
         }
 
         struct PendingReset<'a> {
@@ -677,10 +762,16 @@ impl MaintenanceLockGuard {
                         guard.pending_excl = guard.pending_excl.saturating_sub(1);
                     }
                     if self.excl_armed {
-                        if let Some(f) = guard.file.take() {
-                            let _ = f.unlock();
+                        guard.excl_leases = guard.excl_leases.saturating_sub(1);
+                        if guard.excl_leases == 0
+                            && guard.shared_leases == 0
+                            && guard.os_mode != OsLockMode::None
+                        {
+                            if let Some(ref f) = guard.file {
+                                let _ = FileExt::unlock(f);
+                            }
+                            guard.os_mode = OsLockMode::None;
                         }
-                        guard.excl_held = false;
                     }
                     self.entry.condvar.notify_all();
                 }
@@ -698,7 +789,7 @@ impl MaintenanceLockGuard {
             let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_excl += 1;
             reset.pending_armed = true;
-            while guard.shared_holders > 0 || guard.excl_held {
+            while guard.shared_leases > 0 || guard.excl_leases > 0 {
                 let elapsed = start.elapsed();
                 if elapsed >= timeout {
                     return Err(std::io::Error::new(
@@ -719,7 +810,7 @@ impl MaintenanceLockGuard {
             }
             guard.pending_excl = guard.pending_excl.saturating_sub(1);
             reset.pending_armed = false;
-            guard.excl_held = true;
+            guard.excl_leases = 1;
             reset.excl_armed = true;
         }
 
@@ -728,39 +819,68 @@ impl MaintenanceLockGuard {
         let self_pid = std::process::id();
         let pid_mix = (self_pid as u64).wrapping_mul(2654435761);
 
+        let write_pid_header = |f: &mut File| {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut buf = [0u8; 64];
+            let mut cur = std::io::Cursor::new(&mut buf[..]);
+            if writeln!(cur, "pid={self_pid} time={now}").is_ok() {
+                let len = cur.position() as usize;
+                let _ = f.seek(SeekFrom::Start(0));
+                let _ = f.write_all(&buf[..len]);
+                let _ = f.set_len(len as u64);
+            }
+        };
+
         loop {
             attempt += 1;
-            let file_res = open_maintenance_lock_file(path, true).and_then(|mut f| {
-                f.try_lock_exclusive()?;
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let mut buf = [0u8; 64];
-                let mut cur = std::io::Cursor::new(&mut buf[..]);
-                if writeln!(cur, "pid={self_pid} time={now}").is_ok() {
-                    let len = cur.position() as usize;
-                    let _ = f.seek(SeekFrom::Start(0));
-                    let _ = f.write_all(&buf[..len]);
-                    let _ = f.set_len(len as u64);
+            let lock_res = {
+                let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref file) = guard.file {
+                    if !maintenance_file_matches_path(path, file) {
+                        guard.file = None;
+                    }
                 }
-                Ok(f)
-            });
+                if let Some(ref mut file) = guard.file {
+                    match file.try_lock_exclusive() {
+                        Ok(()) => {
+                            write_pid_header(file);
+                            guard.os_mode = OsLockMode::Exclusive;
+                            Ok(())
+                        }
+                        Err(e) if is_would_block(&e) => Err(e),
+                        Err(_) => {
+                            guard.file = None;
+                            open_maintenance_lock_file(path, true).and_then(|mut f| {
+                                f.try_lock_exclusive()?;
+                                write_pid_header(&mut f);
+                                guard.file = Some(f);
+                                guard.os_mode = OsLockMode::Exclusive;
+                                Ok(())
+                            })
+                        }
+                    }
+                } else {
+                    open_maintenance_lock_file(path, true).and_then(|mut f| {
+                        f.try_lock_exclusive()?;
+                        write_pid_header(&mut f);
+                        guard.file = Some(f);
+                        guard.os_mode = OsLockMode::Exclusive;
+                        Ok(())
+                    })
+                }
+            };
 
-            match file_res {
-                Ok(file) => {
-                    let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.file = Some(file);
-                    drop(guard);
+            match lock_res {
+                Ok(()) => {
                     reset.excl_armed = false;
-                    THREAD_MAINT_DEPTHS.with(|cell| {
-                        let mut map = cell.borrow_mut();
-                        map.entry(key.to_path_buf()).or_insert((0, 0)).1 += 1;
-                    });
+                    thread_depths_inc(lock_id, true);
                     return Ok(Self {
-                        key: key.to_path_buf(),
-                        entry: Some(Arc::clone(entry)),
-                        kind: MaintenanceGuardKind::Exclusive,
+                        lock_id,
+                        entry: Arc::clone(entry),
+                        is_exclusive: true,
                         _not_send: PhantomData,
                     });
                 }
@@ -794,48 +914,31 @@ impl MaintenanceLockGuard {
 
 impl Drop for MaintenanceLockGuard {
     fn drop(&mut self) {
-        THREAD_MAINT_DEPTHS.with(|cell| {
-            let mut map = cell.borrow_mut();
-            if let Some(depths) = map.get_mut(&self.key) {
-                match self.kind {
-                    MaintenanceGuardKind::Shared | MaintenanceGuardKind::ReentrantShared => {
-                        depths.0 = depths.0.saturating_sub(1);
-                    }
-                    MaintenanceGuardKind::Exclusive | MaintenanceGuardKind::ReentrantExclusive => {
-                        depths.1 = depths.1.saturating_sub(1);
-                    }
-                }
-                if depths.0 == 0 && depths.1 == 0 {
-                    map.remove(&self.key);
-                }
-            }
-        });
+        thread_depths_dec(self.lock_id, self.is_exclusive);
 
-        let Some(entry) = self.entry.take() else {
-            return;
-        };
-
-        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        match self.kind {
-            MaintenanceGuardKind::Shared => {
-                if guard.shared_holders <= 1 {
-                    if let Some(file) = guard.file.take() {
+        let mut guard = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_exclusive {
+            guard.excl_leases = guard.excl_leases.saturating_sub(1);
+            if guard.excl_leases == 0 {
+                if guard.shared_leases == 0 && guard.os_mode != OsLockMode::None {
+                    if let Some(ref file) = guard.file {
                         let _ = file.unlock();
                     }
-                    guard.shared_holders = 0;
-                    entry.condvar.notify_all();
-                } else {
-                    guard.shared_holders -= 1;
+                    guard.os_mode = OsLockMode::None;
                 }
+                self.entry.condvar.notify_all();
             }
-            MaintenanceGuardKind::Exclusive => {
-                if let Some(file) = guard.file.take() {
-                    let _ = file.unlock();
+        } else {
+            guard.shared_leases = guard.shared_leases.saturating_sub(1);
+            if guard.shared_leases == 0 && guard.excl_leases == 0 {
+                if guard.os_mode != OsLockMode::None {
+                    if let Some(ref file) = guard.file {
+                        let _ = FileExt::unlock(file);
+                    }
+                    guard.os_mode = OsLockMode::None;
                 }
-                guard.excl_held = false;
-                entry.condvar.notify_all();
+                self.entry.condvar.notify_all();
             }
-            MaintenanceGuardKind::ReentrantShared | MaintenanceGuardKind::ReentrantExclusive => {}
         }
     }
 }
@@ -997,5 +1100,100 @@ mod tests {
         drop(shared);
         handle.join().unwrap();
         assert!(excl_entered.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn maintenance_lock_non_lifo_drop_keeps_lease_until_last_guard_drops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".maintenance.lock");
+
+        // 1. Drop outer shared before inner shared
+        {
+            let s1 = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            let s2 = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            drop(s1);
+
+            let excl_entered = Arc::new(AtomicBool::new(false));
+            let excl_bg = Arc::clone(&excl_entered);
+            let lp = lock_path.clone();
+            let h = std::thread::spawn(move || {
+                let _e = MaintenanceLockGuard::acquire_exclusive(&lp).unwrap();
+                excl_bg.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(
+                !excl_entered.load(Ordering::SeqCst),
+                "Exclusive must still block while inner shared guard s2 is alive"
+            );
+            drop(s2);
+            h.join().unwrap();
+            assert!(excl_entered.load(Ordering::SeqCst));
+        }
+
+        // 2. Drop outer exclusive before inner exclusive & inner shared
+        {
+            let e1 = MaintenanceLockGuard::acquire_exclusive(&lock_path).unwrap();
+            let e2 = MaintenanceLockGuard::acquire_exclusive(&lock_path).unwrap();
+            let s_in_e = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            drop(e1);
+
+            let excl_entered = Arc::new(AtomicBool::new(false));
+            let excl_bg = Arc::clone(&excl_entered);
+            let lp = lock_path.clone();
+            let h = std::thread::spawn(move || {
+                let _e = MaintenanceLockGuard::acquire_exclusive(&lp).unwrap();
+                excl_bg.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(
+                !excl_entered.load(Ordering::SeqCst),
+                "Other thread must still block while inner e2/s_in_e are alive"
+            );
+            drop(e2);
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(
+                !excl_entered.load(Ordering::SeqCst),
+                "Other exclusive must still block while inner s_in_e is alive"
+            );
+            drop(s_in_e);
+            h.join().unwrap();
+            assert!(excl_entered.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn maintenance_lock_shared_handles_readonly_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".maintenance.lock");
+        let file = std::fs::File::create(&lock_path).unwrap();
+        drop(file);
+        let mut perms = std::fs::metadata(&lock_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&lock_path, perms).unwrap();
+
+        #[cfg(windows)]
+        {
+            // On Windows, shared acquisition clears the readonly attribute instead of stalling 30s.
+            let g = MaintenanceLockGuard::acquire_shared_timeout(
+                &lock_path,
+                Duration::from_millis(500),
+            )
+            .unwrap();
+            drop(g);
+        }
+        #[cfg(not(windows))]
+        {
+            // On Unix, permission errors must fail fast rather than timing out after 30s.
+            let start = std::time::Instant::now();
+            let res = MaintenanceLockGuard::acquire_shared_timeout(
+                &lock_path,
+                Duration::from_secs(5),
+            );
+            if let Err(err) = res {
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert!(start.elapsed() < Duration::from_secs(1));
+            }
+        }
     }
 }

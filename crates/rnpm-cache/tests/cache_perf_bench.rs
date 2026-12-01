@@ -403,6 +403,20 @@ fn bench_stage5_slab_startup_and_lookup() {
     }
     let decode_and_put_owned_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    // 2b. Decode + put_decoded_package_uncached (production rnpm-install path, shared slab)
+    let store_uncached_dir = tempdir().unwrap();
+    let store_uncached = PackStore::new(store_uncached_dir.path()).unwrap();
+    let extract_uncached_base = tempdir().unwrap();
+    let t0 = Instant::now();
+    for (i, (tgz, integ_str)) in tarball_payloads.iter().enumerate() {
+        let target = extract_uncached_base.path().join(format!("uncached-{i}"));
+        let decoded = PackStore::decode_package_tarball(tgz, &target, &format!("pkg-{i}")).unwrap();
+        store_uncached
+            .put_decoded_package_uncached(integ_str, &target, &decoded, false)
+            .unwrap();
+    }
+    let decode_and_put_uncached_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
     // 3. Double-open (has_package_pack + get_package_pack_uncached) vs Single-open (get_package_pack_if_present)
     store_owned.clear_mmap_cache();
     let t0 = Instant::now();
@@ -435,6 +449,7 @@ fn bench_stage5_slab_startup_and_lookup() {
     println!("|---|---:|");
     println!("| pack_store_new_warm_cas_100x | {startup_100x_ms:.2} |");
     println!("| pack_decode_and_put_owned (40 pkgs) | {decode_and_put_owned_ms:.2} |");
+    println!("| pack_decode_and_put_uncached (40 pkgs) | {decode_and_put_uncached_ms:.2} |");
     println!("| pack_lookup_double_open (3x40 pkgs) | {double_open_ms:.2} |");
     println!("| pack_lookup_single_open (3x40 pkgs) | {single_open_ms:.2} |");
 }

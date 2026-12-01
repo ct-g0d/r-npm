@@ -972,11 +972,63 @@ fn rename_handle_win32(
 /// Fast-path cold write: creates a brand-new file directly with `CREATE_NEW` and exclusive
 /// share mode (`0`), avoiding sibling temp file + `SetFileInformationByHandle(FileRenameInfoEx)`
 /// NTFS rename journal overhead on pristine caches. Callers must fall back to
+#[cfg(windows)]
+fn write_win32_handle_parts(handle: *mut std::ffi::c_void, parts: &[&[u8]]) -> std::io::Result<()> {
+    extern "system" {
+        fn WriteFile(
+            hFile: *mut std::ffi::c_void,
+            lpBuffer: *const std::ffi::c_void,
+            nNumberOfBytesToWrite: u32,
+            lpNumberOfBytesWritten: *mut u32,
+            lpOverlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn GetLastError() -> u32;
+    }
+    for &data in parts {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let chunk = ((data.len() - offset).min(u32::MAX as usize)) as u32;
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    data[offset..].as_ptr() as *const _,
+                    chunk,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::from_raw_os_error(
+                    unsafe { GetLastError() } as i32,
+                ));
+            }
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "WriteFile returned 0 bytes written",
+                ));
+            }
+            offset += written as usize;
+        }
+    }
+    Ok(())
+}
+
 /// `write_and_rename_atomic_wide` on any error (including `ERROR_FILE_EXISTS`).
 #[cfg(windows)]
 pub(crate) fn write_create_new_wide_set_mtime(
     wide_target_null: &[u16],
     data: &[u8],
+    set_mtime_nanos: Option<u64>,
+) -> std::io::Result<()> {
+    write_create_new_wide_set_mtime_parts(wide_target_null, &[data], set_mtime_nanos)
+}
+
+#[cfg(windows)]
+pub(crate) fn write_create_new_wide_set_mtime_parts(
+    wide_target_null: &[u16],
+    parts: &[&[u8]],
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<()> {
     #[repr(C)]
@@ -995,13 +1047,6 @@ pub(crate) fn write_create_new_wide_set_mtime(
             dwFlagsAndAttributes: u32,
             hTemplateFile: *mut std::ffi::c_void,
         ) -> *mut std::ffi::c_void;
-        fn WriteFile(
-            hFile: *mut std::ffi::c_void,
-            lpBuffer: *const std::ffi::c_void,
-            nNumberOfBytesToWrite: u32,
-            lpNumberOfBytesWritten: *mut u32,
-            lpOverlapped: *mut std::ffi::c_void,
-        ) -> i32;
         fn SetFileTime(
             hFile: *mut std::ffi::c_void,
             lpCreationTime: *const FileTimeRaw,
@@ -1046,32 +1091,9 @@ pub(crate) fn write_create_new_wide_set_mtime(
         CloseHandle(h);
     };
 
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let chunk = ((data.len() - offset).min(u32::MAX as usize)) as u32;
-        let mut written = 0u32;
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                data[offset..].as_ptr() as *const _,
-                chunk,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            cleanup_and_close(handle);
-            return Err(std::io::Error::from_raw_os_error(err as i32));
-        }
-        if written == 0 {
-            cleanup_and_close(handle);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "WriteFile returned 0 bytes written",
-            ));
-        }
-        offset += written as usize;
+    if let Err(err) = write_win32_handle_parts(handle, parts) {
+        cleanup_and_close(handle);
+        return Err(err);
     }
 
     if let Some(ns) = set_mtime_nanos {
@@ -1104,7 +1126,7 @@ pub(crate) fn write_and_rename_atomic_wide(
         wide_target_null,
         tmp_hint,
         target_hint,
-        data,
+        &[data],
         false,
         None,
     )
@@ -1112,12 +1134,12 @@ pub(crate) fn write_and_rename_atomic_wide(
 }
 
 #[cfg(windows)]
-pub(crate) fn write_and_rename_atomic_wide_set_mtime(
+pub(crate) fn write_and_rename_atomic_wide_set_mtime_parts(
     wide_tmp_null: &[u16],
     wide_target_null: &[u16],
     tmp_hint: Option<&Path>,
     target_hint: &Path,
-    data: &[u8],
+    parts: &[&[u8]],
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<()> {
     write_and_rename_atomic_wide_impl(
@@ -1125,7 +1147,7 @@ pub(crate) fn write_and_rename_atomic_wide_set_mtime(
         wide_target_null,
         tmp_hint,
         target_hint,
-        data,
+        parts,
         false,
         set_mtime_nanos,
     )
@@ -1145,7 +1167,7 @@ pub(crate) fn write_and_rename_atomic_wide_with_mtime(
         wide_target_null,
         Some(tmp_hint),
         target_hint,
-        data,
+        &[data],
         true,
         None,
     )
@@ -1157,7 +1179,7 @@ fn write_and_rename_atomic_wide_impl(
     wide_target_null: &[u16],
     tmp_hint: Option<&Path>,
     target_hint: &Path,
-    data: &[u8],
+    parts: &[&[u8]],
     capture_mtime: bool,
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<Option<u64>> {
@@ -1180,13 +1202,6 @@ fn write_and_rename_atomic_wide_impl(
         fn CreateDirectoryW(
             lpPathName: *const u16,
             lpSecurityAttributes: *mut std::ffi::c_void,
-        ) -> i32;
-        fn WriteFile(
-            hFile: *mut std::ffi::c_void,
-            lpBuffer: *const std::ffi::c_void,
-            nNumberOfBytesToWrite: u32,
-            lpNumberOfBytesWritten: *mut u32,
-            lpOverlapped: *mut std::ffi::c_void,
         ) -> i32;
         fn GetFileTime(
             hFile: *mut std::ffi::c_void,
@@ -1284,32 +1299,9 @@ fn write_and_rename_atomic_wide_impl(
         CloseHandle(h);
     };
 
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let chunk = ((data.len() - offset).min(u32::MAX as usize)) as u32;
-        let mut written = 0u32;
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                data[offset..].as_ptr() as *const _,
-                chunk,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            cleanup_and_close(handle);
-            return Err(std::io::Error::from_raw_os_error(err as i32));
-        }
-        if written == 0 {
-            cleanup_and_close(handle);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "WriteFile returned 0 bytes written",
-            ));
-        }
-        offset += written as usize;
+    if let Err(err) = write_win32_handle_parts(handle, parts) {
+        cleanup_and_close(handle);
+        return Err(err);
     }
 
     if let Some(ns) = set_mtime_nanos {
@@ -1356,14 +1348,14 @@ pub(crate) fn write_and_rename_atomic(
     target_path: &Path,
     data: &[u8],
 ) -> std::io::Result<()> {
-    write_and_rename_atomic_with_set_mtime(temp_path, target_path, data, None)
+    write_and_rename_atomic_parts_with_set_mtime(temp_path, target_path, &[data], None)
 }
 
 #[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn write_and_rename_atomic_with_set_mtime(
+pub(crate) fn write_and_rename_atomic_parts_with_set_mtime(
     temp_path: &Path,
     target_path: &Path,
-    data: &[u8],
+    parts: &[&[u8]],
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -1375,7 +1367,7 @@ pub(crate) fn write_and_rename_atomic_with_set_mtime(
                     wide_target,
                     Some(temp_path),
                     target_path,
-                    data,
+                    parts,
                     false,
                     set_mtime_nanos,
                 )
@@ -1395,10 +1387,12 @@ pub(crate) fn write_and_rename_atomic_with_set_mtime(
             }
             Err(e) => return Err(e),
         };
-        if let Err(e) = file.write_all(data) {
-            drop(file);
-            let _ = fs::remove_file(temp_path);
-            return Err(e);
+        for &part in parts {
+            if let Err(e) = file.write_all(part) {
+                drop(file);
+                let _ = fs::remove_file(temp_path);
+                return Err(e);
+            }
         }
         if let Some(ns) = set_mtime_nanos {
             let _ = file.set_modified(UNIX_EPOCH + Duration::from_nanos(ns));
@@ -1890,7 +1884,11 @@ impl Cache {
             })
     }
 
-    fn acquire_maintenance_shared(&self) -> Result<MaintenanceLockGuard, CacheError> {
+    /// Acquire a shared cross-process maintenance lease for this cache root.
+    ///
+    /// Callers performing batched cache operations can hold a single guard across the batch
+    /// to amortize OS lock syscalls down to fast same-thread reentrancy checks.
+    pub fn acquire_maintenance_shared(&self) -> Result<MaintenanceLockGuard, CacheError> {
         self.maintenance_lock
             .acquire_shared_timeout(self.lock_timeout)
             .map_err(|e| {

@@ -1093,6 +1093,11 @@ enum PackBuffer {
     Empty,
 }
 
+enum PackPayloadSource {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
 impl PackBuffer {
     fn data(&self) -> &[u8] {
         match self {
@@ -1871,7 +1876,11 @@ impl PackStore {
         }
     }
 
-    fn acquire_maintenance_shared(&self) -> Result<MaintenanceLockGuard, CacheError> {
+    /// Acquire a shared cross-process maintenance lease for this pack store.
+    ///
+    /// Callers performing batched pack operations can hold a single guard across the batch
+    /// to amortize OS lock syscalls down to fast same-thread reentrancy checks.
+    pub fn acquire_maintenance_shared(&self) -> Result<MaintenanceLockGuard, CacheError> {
         self.maintenance_lock
             .acquire_shared_timeout(CacheLock::DEFAULT_TIMEOUT)
             .map_err(|e| {
@@ -3054,8 +3063,8 @@ impl PackStore {
         self.put_decoded_package_inner(integrity, pkg_target, decoded, None, populate_cas, true)
     }
 
-    /// Persist a decoded package while consuming its owned `Arc<Vec<u8>>` slab when unshared,
-    /// avoiding any bulk buffer copy during pack assembly.
+    /// Persist a decoded package while reusing its `Arc<Vec<u8>>` slab when unshared,
+    /// or streaming `[slab, trailer]` without cloning the slab when shared.
     pub fn put_decoded_package_owned(
         &self,
         integrity: &str,
@@ -3115,13 +3124,12 @@ impl PackStore {
                     }));
                 }
 
-                let pack_bytes = Arc::try_unwrap(slab).unwrap_or_else(|arc| (*arc).clone());
-                if pack_bytes.len() as u64 > limits.max_uncompressed_size {
+                if slab.len() as u64 > limits.max_uncompressed_size {
                     return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
                         limit_type: "uncompressed size".to_string(),
                         detail: format!(
                             "Total pack size {} exceeded maximum allowed {}",
-                            pack_bytes.len(),
+                            slab.len(),
                             limits.max_uncompressed_size
                         ),
                     }));
@@ -3143,14 +3151,14 @@ impl PackStore {
                     let end = se.offset.checked_add(se.len).ok_or_else(|| {
                         CacheError::InvalidPack(format!("Slab entry '{}' offset overflow", se.rel_path))
                     })?;
-                    if end > pack_bytes.len() {
+                    if end > slab.len() {
                         return Err(CacheError::InvalidPack(format!(
                             "Slab entry '{}' exceeds slab bounds",
                             se.rel_path
                         )));
                     }
                     let (sha, cas_path) = if populate_cas {
-                        let s = sha256_hex_string(&pack_bytes[se.offset..end]);
+                        let s = sha256_hex_string(&slab[se.offset..end]);
                         let p = cas_dir.as_ref().map(|d| {
                             let prefix = if s.len() >= 2 { &s[0..2] } else { "00" };
                             d.join(prefix).join(&s)
@@ -3172,10 +3180,21 @@ impl PackStore {
                     });
                 }
 
+                let payload_src = match Arc::try_unwrap(slab) {
+                    Ok(owned) => PackPayloadSource::Owned(owned),
+                    Err(shared) => {
+                        if shared.len() & (PACK_ALIGNMENT - 1) == 0 {
+                            PackPayloadSource::Shared(shared)
+                        } else {
+                            PackPayloadSource::Owned((*shared).clone())
+                        }
+                    }
+                };
+
                 return self
-                    .finalize_pack_and_write(
+                    .finalize_pack_source_and_write(
                         integrity,
-                        pack_bytes,
+                        payload_src,
                         index_files,
                         links,
                         populate_cas,
@@ -3413,7 +3432,95 @@ impl PackStore {
     fn finalize_pack_and_write(
         &self,
         integrity: &str,
-        mut pack_bytes: Vec<u8>,
+        pack_bytes: Vec<u8>,
+        index_files: Vec<PackFileEntry>,
+        links: Vec<(String, String)>,
+        populate_cas: bool,
+        write_files: bool,
+        cache_in_mem: bool,
+    ) -> Result<(PackagePack, DeferredPackPayloads), CacheError> {
+        self.finalize_pack_source_and_write(
+            integrity,
+            PackPayloadSource::Owned(pack_bytes),
+            index_files,
+            links,
+            populate_cas,
+            write_files,
+            cache_in_mem,
+        )
+    }
+
+    fn write_pack_parts_to_disk(
+        &self,
+        prefix: &str,
+        final_pack: &Path,
+        parts: &[&[u8]],
+        target_mtime_nanos: u64,
+    ) -> Result<(), CacheError> {
+        #[cfg(windows)]
+        {
+            crate::storage::with_verbatim_wide_stack(final_pack, |wide_final| {
+                match crate::storage::write_create_new_wide_set_mtime_parts(
+                    wide_final,
+                    parts,
+                    Some(target_mtime_nanos),
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.raw_os_error() == Some(3) => {
+                        if prefix.len() == 2 {
+                            if let Some(b) = hex2_byte(prefix) {
+                                let w = (b >> 6) as usize;
+                                let m = 1u64 << (b & 63);
+                                self.pack_prefix_dirs[w].fetch_and(!m, Ordering::Relaxed);
+                            }
+                        }
+                        let _ = self.ensure_pack_prefix_dir(prefix);
+                        if crate::storage::write_create_new_wide_set_mtime_parts(
+                            wide_final,
+                            parts,
+                            Some(target_mtime_nanos),
+                        )
+                        .is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    Err(_) => {}
+                }
+                crate::storage::with_sibling_temp_wide_stack(wide_final, "p", |wide_tmp, tmp_hint| {
+                    crate::storage::write_and_rename_atomic_wide_set_mtime_parts(
+                        wide_tmp,
+                        wide_final,
+                        tmp_hint,
+                        final_pack,
+                        parts,
+                        Some(target_mtime_nanos),
+                    )
+                })
+            })?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = prefix;
+            let tmp_dir = self.tmp_dir();
+            let count = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let tmp_pack = tmp_dir.join(format!("pack_{pid}_{count}.tmp"));
+            crate::storage::write_and_rename_atomic_parts_with_set_mtime(
+                &tmp_pack,
+                final_pack,
+                parts,
+                Some(target_mtime_nanos),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_pack_source_and_write(
+        &self,
+        integrity: &str,
+        payload_src: PackPayloadSource,
         mut index_files: Vec<PackFileEntry>,
         links: Vec<(String, String)>,
         populate_cas: bool,
@@ -3423,25 +3530,41 @@ impl PackStore {
         let (prefix, safe_stem, sha512_hex, canon) =
             Self::integrity_key_parts_with_canon(integrity);
 
-        // Pad the end of the .pack file to a 4096-byte cluster boundary for block-cloning
-        // (FSCTL_DUPLICATE_EXTENTS_TO_FILE) compatibility.
-        let unpadded_len = pack_bytes.len();
-        let padded_len = if unpadded_len > 0 {
-            (unpadded_len + (PACK_ALIGNMENT - 1)) & !(PACK_ALIGNMENT - 1)
-        } else {
-            0
-        };
-        if padded_len > unpadded_len {
-            pack_bytes.resize(padded_len, 0u8);
-        }
-
-        if populate_cas && !index_files.is_empty() {
-            let t_cas = std::time::Instant::now();
-            self.populate_cas_parallel(&mut index_files, &pack_bytes);
-            TIME_CAS_WRITE.fetch_add(t_cas.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-
-        let pack_checksum = sha256_hex_string(&pack_bytes);
+        let (padded_len, pack_checksum, mut owned_pack_bytes, shared_pack_bytes) =
+            match payload_src {
+                PackPayloadSource::Owned(mut pack_bytes) => {
+                    // Pad the end of the .pack file to a 4096-byte cluster boundary for block-cloning
+                    // (FSCTL_DUPLICATE_EXTENTS_TO_FILE) compatibility.
+                    let unpadded_len = pack_bytes.len();
+                    let padded_len = if unpadded_len > 0 {
+                        (unpadded_len + (PACK_ALIGNMENT - 1)) & !(PACK_ALIGNMENT - 1)
+                    } else {
+                        0
+                    };
+                    if padded_len > unpadded_len {
+                        pack_bytes.resize(padded_len, 0u8);
+                    }
+                    if populate_cas && !index_files.is_empty() {
+                        let t_cas = std::time::Instant::now();
+                        self.populate_cas_parallel(&mut index_files, &pack_bytes);
+                        TIME_CAS_WRITE
+                            .fetch_add(t_cas.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    let checksum = sha256_hex_string(&pack_bytes);
+                    (padded_len, checksum, Some(pack_bytes), None)
+                }
+                PackPayloadSource::Shared(slab_arc) => {
+                    let padded_len = slab_arc.len();
+                    if populate_cas && !index_files.is_empty() {
+                        let t_cas = std::time::Instant::now();
+                        self.populate_cas_parallel(&mut index_files, &slab_arc);
+                        TIME_CAS_WRITE
+                            .fetch_add(t_cas.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    let checksum = sha256_hex_string(&slab_arc);
+                    (padded_len, checksum, None, Some(slab_arc))
+                }
+            };
 
         let target_mtime_nanos = current_mtime_nanos_100ns();
         let mut index = PackIndex::with_checksum(
@@ -3467,73 +3590,39 @@ impl PackStore {
         let final_pack = prefix_dir.join(format!("{safe_stem}.pack"));
         let final_idx = prefix_dir.join(format!("{safe_stem}.idx"));
 
-        // Embed compact binary v2 index + 24-byte footer at the end of `pack_bytes`
+        // Embed compact binary v2 index + 24-byte footer at the end of `.pack`
         // so single-file `.pack` is self-contained with zero sibling `.idx` I/O.
-        encode_pack_index_v2(&index, &mut pack_bytes);
-
-        let idx_bytes = if write_files {
-            #[cfg(windows)]
-            {
-                crate::storage::with_verbatim_wide_stack(&final_pack, |wide_final| {
-                    match crate::storage::write_create_new_wide_set_mtime(
-                        wide_final,
-                        &pack_bytes,
-                        Some(target_mtime_nanos),
-                    ) {
-                        Ok(()) => return Ok(()),
-                        Err(e) if e.raw_os_error() == Some(3) => {
-                            if prefix.len() == 2 {
-                                if let Some(b) = hex2_byte(&prefix) {
-                                    let w = (b >> 6) as usize;
-                                    let m = 1u64 << (b & 63);
-                                    self.pack_prefix_dirs[w].fetch_and(!m, Ordering::Relaxed);
-                                }
-                            }
-                            let _ = self.ensure_pack_prefix_dir(&prefix);
-                            if crate::storage::write_create_new_wide_set_mtime(
-                                wide_final,
-                                &pack_bytes,
-                                Some(target_mtime_nanos),
-                            )
-                            .is_ok()
-                            {
-                                return Ok(());
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                    crate::storage::with_sibling_temp_wide_stack(wide_final, "p", |wide_tmp, tmp_hint| {
-                        crate::storage::write_and_rename_atomic_wide_set_mtime(
-                            wide_tmp,
-                            wide_final,
-                            tmp_hint,
-                            &final_pack,
-                            &pack_bytes,
-                            Some(target_mtime_nanos),
-                        )
-                    })
-                })?;
-            }
-            #[cfg(not(windows))]
-            {
-                let tmp_dir = self.tmp_dir();
-                let count = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let pid = std::process::id();
-                let tmp_pack = tmp_dir.join(format!("pack_{pid}_{count}.tmp"));
-                crate::storage::write_and_rename_atomic_with_set_mtime(
-                    &tmp_pack,
+        let (pack_bytes_arc, idx_bytes_arc) = if let Some(mut pack_bytes) = owned_pack_bytes.take() {
+            encode_pack_index_v2(&index, &mut pack_bytes);
+            let idx_bytes = if write_files {
+                self.write_pack_parts_to_disk(
+                    &prefix,
                     &final_pack,
-                    &pack_bytes,
-                    Some(target_mtime_nanos),
+                    &[&pack_bytes],
+                    target_mtime_nanos,
                 )?;
-            }
-            Vec::new()
+                Vec::new()
+            } else {
+                index.to_bytes().map_err(CacheError::Json)?
+            };
+            (Arc::new(pack_bytes), Arc::new(idx_bytes))
         } else {
-            index.to_bytes().map_err(CacheError::Json)?
+            let slab_arc = shared_pack_bytes.expect("shared pack bytes");
+            let mut trailer = Vec::with_capacity(2048);
+            encode_pack_index_v2(&index, &mut trailer);
+            let idx_bytes = if write_files {
+                self.write_pack_parts_to_disk(
+                    &prefix,
+                    &final_pack,
+                    &[&slab_arc[..], &trailer[..]],
+                    target_mtime_nanos,
+                )?;
+                Vec::new()
+            } else {
+                index.to_bytes().map_err(CacheError::Json)?
+            };
+            (slab_arc, Arc::new(idx_bytes))
         };
-
-        let pack_bytes_arc = Arc::new(pack_bytes);
-        let idx_bytes_arc = Arc::new(idx_bytes);
 
         // 4. Update memory-map cache
         let buffer = if padded_len == 0 && pack_bytes_arc.is_empty() {
@@ -4381,7 +4470,7 @@ impl PackStore {
         let mut directories: Vec<PathBuf> = Vec::with_capacity(16);
         let mut files: Vec<Option<rnpm_fs::MaterializeFile>> = Vec::with_capacity(32);
         let mut slab_entries: Vec<Option<PackSlabEntry>> = Vec::with_capacity(32);
-        let mut slab: Vec<u8> = Vec::with_capacity((tarball_bytes.len() * 4).max(16 * 1024));
+        let mut slab: Vec<u8> = Vec::with_capacity((tarball_bytes.len() * 6).max(32 * 1024));
         let mut had_slab_gaps = false;
         let mut file_indices: HashMap<String, usize> = HashMap::with_capacity(32);
         let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -4834,15 +4923,10 @@ impl PackStore {
 
                 if entry_size > 0 && entry_size <= 4 * 1024 * 1024 {
                     let sz = entry_size as usize;
-                    slab.reserve(sz);
-                    let mut take_reader = (&mut entry).take(entry_size);
-                    let n = take_reader.read_to_end(&mut slab).map_err(CacheError::Io)?;
-                    if n < sz {
-                        return Err(CacheError::Io(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "unexpected EOF reading tar entry",
-                        )));
-                    }
+                    slab.resize(aligned_offset + sz, 0u8);
+                    entry
+                        .read_exact(&mut slab[aligned_offset..aligned_offset + sz])
+                        .map_err(CacheError::Io)?;
                 } else if entry_size > 4 * 1024 * 1024 {
                     let mut take_reader =
                         (&mut entry).take(limits.max_single_entry_size.saturating_add(1));
@@ -7463,10 +7547,23 @@ mod tests {
             PackInputFile::new("bin/cli.js", 0o755, b"console.log(42);\n"),
             PackInputFile::new("bin/cli-alias.js", 0o755, b"console.log(42);\n"),
         ];
-        let _idx_ref = store_ref
+        let idx_ref = store_ref
             .put_package_pack_deferred("sha512-slabparitytestref02==", &inputs)
             .unwrap();
         assert_eq!(decoded_ref.files.len(), 5);
+
+        // Also test shared &DecodedPackage via put_decoded_package and put_decoded_package_uncached
+        let decoded_shared =
+            PackStore::decode_package_tarball(&tar_bytes, target_ref.path(), "slab-test").unwrap();
+        let slab_ptr = decoded_shared.slab.as_ref().unwrap().as_ptr();
+        let shared_integ = "sha512-slabparityshared03==";
+        let idx_shared = store_ref
+            .put_decoded_package(shared_integ, target_ref.path(), &decoded_shared, false)
+            .unwrap();
+        let uncached_integ = "sha512-slabparityuncached04==";
+        store_ref
+            .put_decoded_package_uncached(uncached_integ, target_ref.path(), &decoded_shared, false)
+            .unwrap();
 
         store_slab.clear_mmap_cache();
         assert!(store_slab.get_package_pack_if_present("sha512-missing==", false, false).unwrap().is_none());
@@ -7480,6 +7577,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&loaded_slab, &loaded_cached_reuse));
+
+        // Verify in-memory shared pack reuses the decoded slab pointer without cloning
+        let loaded_shared_mem = store_ref
+            .get_package_pack_if_present(shared_integ, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_shared_mem.data().as_ptr(), slab_ptr);
+
+        // Reload shared & uncached packs from disk and verify full parity with reference
+        store_ref.clear_mmap_cache();
+        let loaded_ref = store_ref
+            .get_package_pack_if_present("sha512-slabparitytestref02==", false, false)
+            .unwrap()
+            .unwrap();
+        let loaded_shared_disk = store_ref
+            .get_package_pack_if_present(shared_integ, false, false)
+            .unwrap()
+            .unwrap();
+        let loaded_uncached_disk = store_ref
+            .get_package_pack_if_present(uncached_integ, false, false)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(idx_slab.files.len(), idx_ref.files.len());
+        assert_eq!(idx_shared.files.len(), idx_ref.files.len());
+        assert_eq!(idx_slab.pack_checksum, idx_shared.pack_checksum);
+        assert_eq!(loaded_shared_disk.data(), loaded_slab.data());
+        assert_eq!(loaded_uncached_disk.data(), loaded_slab.data());
+        for (a, b) in idx_slab.files.iter().zip(idx_ref.files.iter()) {
+            assert_eq!(a.path, b.path);
+            assert_eq!(a.mode, b.mode);
+            assert_eq!(a.size, b.size);
+            assert_eq!(a.aligned_offset % PACK_ALIGNMENT as u64, 0);
+            assert_eq!(
+                loaded_slab.get_file_slice(&a.path).unwrap(),
+                loaded_ref.get_file_slice(&b.path).unwrap()
+            );
+        }
 
         assert_eq!(idx_slab.files.len(), 5);
         assert_eq!(
