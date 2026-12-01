@@ -3042,18 +3042,6 @@ fn peer_graph_from_lockfile(lockfile: &LockfileV3, manifest: &Manifest) -> Depen
     graph
 }
 
-/// The hidden lockfile describes the tree on disk: omitted packages are not
-/// part of it.
-fn without_omitted(options: &InstallOptions, lockfile: &LockfileV3) -> LockfileV3 {
-    let mut kept = lockfile.clone();
-    if options.omit_dev || options.omit_optional || options.omit_peer {
-        kept.packages.retain(|key, info| {
-            key.is_empty() || !lockfile_entry_omitted(options, lockfile, key, info)
-        });
-    }
-    kept
-}
-
 fn retain_not_omitted(options: &InstallOptions, lockfile: &mut LockfileV3) {
     if !options.omit_dev && !options.omit_optional && !options.omit_peer {
         return;
@@ -3067,23 +3055,9 @@ fn retain_not_omitted(options: &InstallOptions, lockfile: &mut LockfileV3) {
 /// The lockfile location `name` resolves to from `from`, walking up the
 /// node_modules scopes as Node#resolve does.
 fn lockfile_resolves_to<'l>(lockfile: &'l LockfileV3, from: &str, name: &str) -> Option<&'l str> {
-    let mut scope = from;
-    loop {
-        let candidate = if scope.is_empty() {
-            format!("node_modules/{name}")
-        } else {
-            format!("{scope}/node_modules/{name}")
-        };
-        if let Some((location, _)) = lockfile.packages.get_key_value(&candidate) {
-            return Some(location.as_str());
-        }
-        if scope.is_empty() {
-            return None;
-        }
-        scope = scope
-            .rsplit_once("/node_modules/")
-            .map_or("", |(parent, _)| parent);
-    }
+    let mut key_buf = String::with_capacity(from.len() + name.len() + 16);
+    resolve_lockfile_dependency_path_borrowed(lockfile, from, name, &mut key_buf)
+        .map(|(loc, _)| loc)
 }
 
 /// Whether a lockfile entry arrives inside another package's tarball. Its
@@ -7836,7 +7810,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             // 5. Persist hidden lockfile to node_modules/.package-lock.json
             let has_packages = graph.nodes.keys().any(|k| !k.is_empty());
             if has_packages {
-                let mut actual_lockfile = lockfile.clone();
                 // The hidden lockfile describes the tree on disk: omitted
                 // dev/optional/peer packages are not part of it.
                 let (omit_dev, omit_optional, omit_peer) = (
@@ -7844,33 +7817,47 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     self.options.omit_optional,
                     self.options.omit_peer,
                 );
-                actual_lockfile.packages.retain(|location, pkg| {
-                    location.is_empty()
-                        || !((omit_dev && pkg.is_dev())
-                            || (omit_optional && pkg.is_optional())
-                            // devOptional packages go only when both are omitted.
-                            || (omit_dev && omit_optional && pkg.is_dev_optional())
-                            || (omit_peer && pkg.is_peer()))
+                let link_targets_on_disk: Option<HashSet<&str>> = reify_locations.as_ref().map(|_| {
+                    lockfile
+                        .packages
+                        .iter()
+                        .filter_map(|(link_location, package)| {
+                            (package.link == Some(true)
+                                && loc_base_dir
+                                    .join(link_location)
+                                    .join("package.json")
+                                    .is_file())
+                            .then_some(package.resolved.as_deref())
+                            .flatten()
+                        })
+                        .collect()
                 });
-                if let Some(locations) = &reify_locations {
-                    actual_lockfile.packages.retain(|location, _| {
-                        locations.contains(location)
-                            || (is_node_modules_package_path(location)
-                                && loc_base_dir.join(location).join("package.json").is_file())
-                            || lockfile.packages.iter().any(|(link_location, package)| {
-                                package.link == Some(true)
-                                    && package.resolved.as_deref() == Some(location)
-                                    && loc_base_dir
-                                        .join(link_location)
-                                        .join("package.json")
-                                        .is_file()
-                            })
-                    });
-                }
-                actual_lockfile
-                    .save_hidden_with_root_metadata(
+                lockfile
+                    .save_hidden_with_filter(
                         &loc_base_dir,
                         package_lock_enabled && (!self.options.no_save || lockfile_path.exists()),
+                        |location, pkg| {
+                            let keep_omitted = !((omit_dev && pkg.is_dev())
+                                || (omit_optional && pkg.is_optional())
+                                || (omit_dev && omit_optional && pkg.is_dev_optional())
+                                || (omit_peer && pkg.is_peer()));
+                            if !keep_omitted {
+                                return false;
+                            }
+                            if let Some(locations) = &reify_locations {
+                                locations.contains(location)
+                                    || (is_node_modules_package_path(location)
+                                        && loc_base_dir
+                                            .join(location)
+                                            .join("package.json")
+                                            .is_file())
+                                    || link_targets_on_disk
+                                        .as_ref()
+                                        .is_some_and(|targets| targets.contains(location))
+                            } else {
+                                true
+                            }
+                        },
                     )
                     .context("Failed to save hidden package-lock.json")?;
             } else {
@@ -8128,6 +8115,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         // 1. Production dependencies drift check
         let empty_deps = BTreeMap::new();
         let lock_deps = root_pkg.dependencies.as_ref().unwrap_or(&empty_deps);
+        let mut key_buf = String::with_capacity(128);
 
         for (dep_name, dep_spec) in &manifest.dependencies {
             if manifest.optional_dependencies.contains_key(dep_name) {
@@ -8135,9 +8123,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
             if let Some(lock_spec) = lock_deps.get(dep_name) {
                 if lock_spec != dep_spec {
-                    let satisfies = if let Some(pkg) =
-                        lockfile.packages.get(&format!("node_modules/{dep_name}"))
-                    {
+                    key_buf.clear();
+                    key_buf.push_str("node_modules/");
+                    key_buf.push_str(dep_name);
+                    let satisfies = if let Some(pkg) = lockfile.packages.get(key_buf.as_str()) {
                         lockfile_node_satisfies_spec(&lockfile, dep_name, pkg, dep_spec)
                     } else {
                         false
@@ -8164,9 +8153,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         for (dep_name, dep_spec) in &manifest.dev_dependencies {
             if let Some(lock_spec) = lock_dev_deps.get(dep_name) {
                 if lock_spec != dep_spec {
-                    let satisfies = if let Some(pkg) =
-                        lockfile.packages.get(&format!("node_modules/{dep_name}"))
-                    {
+                    key_buf.clear();
+                    key_buf.push_str("node_modules/");
+                    key_buf.push_str(dep_name);
+                    let satisfies = if let Some(pkg) = lockfile.packages.get(key_buf.as_str()) {
                         lockfile_node_satisfies_spec(&lockfile, dep_name, pkg, dep_spec)
                     } else {
                         false
@@ -8197,9 +8187,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             for (dep_name, dep_spec) in &manifest.optional_dependencies {
                 if let Some(lock_spec) = lock_opt_deps.get(dep_name) {
                     if lock_spec != dep_spec {
-                        let satisfies = if let Some(pkg) =
-                            lockfile.packages.get(&format!("node_modules/{dep_name}"))
-                        {
+                        key_buf.clear();
+                        key_buf.push_str("node_modules/");
+                        key_buf.push_str(dep_name);
+                        let satisfies = if let Some(pkg) = lockfile.packages.get(key_buf.as_str()) {
                             lockfile_node_satisfies_spec(&lockfile, dep_name, pkg, dep_spec)
                         } else {
                             false
@@ -8258,33 +8249,41 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
             if let Some(deps) = &pkg_info.dependencies {
                 let mut caller_specs = None;
+                let mut ancestors_cache: Option<Vec<&str>> = None;
                 for (dep_name, range_str) in deps {
-                    let effective_range = if let Some(ref ov) = overrides {
+                    let effective_range: std::borrow::Cow<'_, str> = if let Some(ref ov) = overrides {
                         let specs = caller_specs.get_or_insert_with(|| pkg_info.all_dependency_specs());
-                        let mut ancestors: Vec<String> = Vec::new();
-                        for scope in rnpm_solver::hoisting::iter_ancestor_scopes(pkg_key) {
-                            if let Some(pkg) = lockfile.packages.get(scope) {
-                                if let Some(ref name) = pkg.name {
-                                    ancestors.push(name.clone());
+                        let ancestors = ancestors_cache.get_or_insert_with(|| {
+                            let mut list: Vec<&str> = Vec::new();
+                            for scope in rnpm_solver::hoisting::iter_ancestor_scopes(pkg_key) {
+                                if let Some(pkg) = lockfile.packages.get(scope) {
+                                    if let Some(ref name) = pkg.name {
+                                        list.push(name.as_str());
+                                    } else if scope.is_empty() {
+                                        list.push(lockfile.name.as_str());
+                                    }
                                 } else if scope.is_empty() {
-                                    ancestors.push(lockfile.name.clone());
+                                    list.push(lockfile.name.as_str());
                                 }
-                            } else if scope.is_empty() {
-                                ancestors.push(lockfile.name.clone());
                             }
+                            list.reverse();
+                            list
+                        });
+                        match ov
+                            .resolve_override_with_caller(
+                                dep_name,
+                                range_str,
+                                ancestors,
+                                Some(specs),
+                            )
+                            .ok()
+                            .flatten()
+                        {
+                            Some(ov_spec) => std::borrow::Cow::Owned(ov_spec),
+                            None => std::borrow::Cow::Borrowed(range_str.as_str()),
                         }
-                        ancestors.reverse();
-                        ov.resolve_override_with_caller(
-                            dep_name,
-                            range_str,
-                            &ancestors,
-                            Some(specs),
-                        )
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| range_str.clone())
                     } else {
-                        range_str.clone()
+                        std::borrow::Cow::Borrowed(range_str.as_str())
                     };
 
                     let is_optional_dep = pkg_info
@@ -8292,24 +8291,18 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         .as_ref()
                         .is_some_and(|od| od.contains_key(dep_name));
 
-                    let mut found_node: Option<(String, &LockfilePackage)> = None;
-                    for scope in rnpm_solver::hoisting::iter_ancestor_scopes(pkg_key) {
-                        let candidate_key = if scope.is_empty() {
-                            format!("node_modules/{dep_name}")
-                        } else {
-                            format!("{scope}/node_modules/{dep_name}")
-                        };
-                        if let Some(p) = lockfile.packages.get(&candidate_key) {
-                            found_node = Some((candidate_key, p));
-                            break;
-                        }
-                    }
+                    let found_node = resolve_lockfile_dependency_path_borrowed(
+                        &lockfile,
+                        pkg_key,
+                        dep_name,
+                        &mut key_buf,
+                    );
 
                     if is_optional_dep {
                         if self.options.omit_optional || found_node.is_none() {
                             continue;
                         }
-                        if let Some((ref cand_key, cand_pkg)) = found_node {
+                        if let Some((cand_key, cand_pkg)) = found_node {
                             if platform_skipped_packages.contains(cand_key)
                                 || lockfile_entry_omitted(&self.options, &lockfile, cand_key, cand_pkg)
                             {
@@ -8319,7 +8312,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     }
 
                     let is_satisfied = if let Some((_, resolved_pkg)) = found_node {
-                        lockfile_node_satisfies_spec(&lockfile, dep_name, resolved_pkg, &effective_range)
+                        lockfile_node_satisfies_spec(
+                            &lockfile,
+                            dep_name,
+                            resolved_pkg,
+                            effective_range.as_ref(),
+                        )
                     } else {
                         false
                     };
@@ -10861,8 +10859,19 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         if save_hidden_needed {
                             let t_lock = std::time::Instant::now();
                             if self.options.omit_dev || self.options.omit_optional || self.options.omit_peer {
-                                let _ = without_omitted(&self.options, lockfile_ref)
-                                    .save_hidden(project_dir_ref);
+                                let _ = lockfile_ref.save_hidden_with_filter(
+                                    project_dir_ref,
+                                    true,
+                                    |key, info| {
+                                        key.is_empty()
+                                            || !lockfile_entry_omitted(
+                                                &self.options,
+                                                lockfile_ref,
+                                                key,
+                                                info,
+                                            )
+                                    },
+                                );
                             } else {
                                 let _ = lockfile_ref.save_hidden(project_dir_ref);
                             }
@@ -13777,6 +13786,7 @@ pub fn lockfile_platform_skipped_packages(
     const SKIPPED: u8 = 0b10;
 
     let mut children: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    let mut key_buf = String::with_capacity(128);
     for (parent_key, parent_pkg) in &lockfile.packages {
         let mut dep_entries: Vec<(&String, bool)> = Vec::new();
 
@@ -13807,13 +13817,13 @@ pub fn lockfile_platform_skipped_packages(
         }
 
         for (dep_name, is_opt_edge) in dep_entries {
-            if let Some(child_key) =
-                resolve_lockfile_dependency_path(lockfile, parent_key, dep_name)
+            if let Some((child_key, _)) =
+                resolve_lockfile_dependency_path_borrowed(lockfile, parent_key, dep_name, &mut key_buf)
             {
                 children
                     .entry(parent_key.clone())
                     .or_default()
-                    .push((child_key, is_opt_edge));
+                    .push((child_key.to_string(), is_opt_edge));
             }
         }
     }
@@ -13898,22 +13908,36 @@ pub fn lockfile_platform_skipped_packages(
         .collect()
 }
 
+#[inline]
+pub(crate) fn resolve_lockfile_dependency_path_borrowed<'l>(
+    lockfile: &'l LockfileV3,
+    parent_key: &str,
+    dependency_name: &str,
+    key_buf: &mut String,
+) -> Option<(&'l str, &'l LockfilePackage)> {
+    for scope in rnpm_solver::hoisting::iter_ancestor_scopes(parent_key) {
+        key_buf.clear();
+        if !scope.is_empty() {
+            key_buf.push_str(scope);
+            key_buf.push('/');
+        }
+        key_buf.push_str("node_modules/");
+        key_buf.push_str(dependency_name);
+        if let Some((k, p)) = lockfile.packages.get_key_value(key_buf.as_str()) {
+            return Some((k.as_str(), p));
+        }
+    }
+    None
+}
+
 pub fn resolve_lockfile_dependency_path(
     lockfile: &LockfileV3,
     parent_key: &str,
     dependency_name: &str,
 ) -> Option<String> {
-    for scope in rnpm_solver::hoisting::iter_ancestor_scopes(parent_key) {
-        let candidate = if scope.is_empty() {
-            format!("node_modules/{dependency_name}")
-        } else {
-            format!("{scope}/node_modules/{dependency_name}")
-        };
-        if lockfile.packages.contains_key(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    let mut key_buf = String::with_capacity(parent_key.len() + dependency_name.len() + 16);
+    resolve_lockfile_dependency_path_borrowed(lockfile, parent_key, dependency_name, &mut key_buf)
+        .map(|(k, _)| k.to_string())
 }
 
 /// Prunes unreferenced packages from lockfile based on reachability from manifest direct dependencies.

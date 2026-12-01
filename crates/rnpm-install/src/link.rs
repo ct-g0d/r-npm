@@ -564,7 +564,12 @@ pub(crate) fn cleanup_stale_shims(
         if let Ok(entries) = std::fs::read_dir(&bin_dir) {
             for entry in entries.flatten() {
                 let file_name = entry.file_name().to_string_lossy().to_string();
-                let is_wanted = wanted_set.is_some_and(|set| set.contains(&file_name));
+                let lookup_name = if cfg!(any(windows, target_os = "macos")) {
+                    std::borrow::Cow::Owned(file_name.to_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(file_name.as_str())
+                };
+                let is_wanted = wanted_set.is_some_and(|set| set.contains(lookup_name.as_ref()));
                 if !is_wanted {
                     let path = entry.path();
                     if path.is_dir() {
@@ -757,7 +762,13 @@ pub(crate) fn link_tree_bins_with_headers(
                 continue;
             }
             // First-writer-wins within the current installation run
-            if claimed_set.insert(bin_name.clone()) {
+            // Normalize case on Windows/macOS so `"Foo"` and `"foo"` do not race on the same path.
+            let claim_key = if cfg!(any(windows, target_os = "macos")) {
+                bin_name.to_lowercase()
+            } else {
+                bin_name.clone()
+            };
+            if claimed_set.insert(claim_key) {
                 let fast_rel = if can_fast_rel {
                     fast_top_level_target_rel(loc, &script_rel)
                 } else {
@@ -765,9 +776,16 @@ pub(crate) fn link_tree_bins_with_headers(
                 };
                 if !is_clean_install {
                     let wset = wanted_shims.entry(clean_bin_dir.clone()).or_default();
-                    wset.insert(bin_name.clone());
-                    wset.insert(format!("{bin_name}.cmd"));
-                    wset.insert(format!("{bin_name}.ps1"));
+                    if cfg!(any(windows, target_os = "macos")) {
+                        let lower = bin_name.to_lowercase();
+                        wset.insert(format!("{lower}.cmd"));
+                        wset.insert(format!("{lower}.ps1"));
+                        wset.insert(lower);
+                    } else {
+                        wset.insert(bin_name.clone());
+                        wset.insert(format!("{bin_name}.cmd"));
+                        wset.insert(format!("{bin_name}.ps1"));
+                    }
                 }
                 shims_to_link.push(ShimLinkItem {
                     target_path: target_path.clone(),
@@ -819,19 +837,42 @@ pub(crate) fn link_tree_bins_with_headers(
         }
     };
 
-    if shims_to_link.len() <= 8 {
+    if shims_to_link.len() < 4 {
         for item in &shims_to_link {
             link_entry(item)?;
         }
     } else {
-        let num_threads = 16.min(shims_to_link.len().div_ceil(8));
+        // Pre-normalize any shared target script before spawning parallel workers so
+        // multiple bin names pointing to the same file never race in write_cow_normalized_file.
+        let mut seen_scripts: HashSet<&Path> = HashSet::with_capacity(shims_to_link.len());
+        let mut normalized_shared: HashSet<&Path> = HashSet::new();
+        for item in &shims_to_link {
+            let p = item.script_path.as_path();
+            if !seen_scripts.insert(p) && normalized_shared.insert(p) {
+                let _ = rnpm_shim::normalize_shebang(p);
+            }
+        }
+
+        let num_threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 8)
+            .min(shims_to_link.len().div_ceil(4));
         let chunk_size = shims_to_link.len().div_ceil(num_threads);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let mut handles = Vec::new();
+            let mut handles = Vec::with_capacity(num_threads);
+            let link_entry_ref = &link_entry;
+            let cancelled_ref = &cancelled;
             for chunk in shims_to_link.chunks(chunk_size) {
                 handles.push(scope.spawn(move || {
                     for item in chunk {
-                        link_entry(item)?;
+                        if cancelled_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        if let Err(err) = link_entry_ref(item) {
+                            cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
+                            return Err(err);
+                        }
                     }
                     Ok::<(), anyhow::Error>(())
                 }));

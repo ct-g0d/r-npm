@@ -2077,3 +2077,199 @@ fn test_create_shim_trio_rolls_back_on_partial_failure() {
         .collect();
     assert!(leftovers.is_empty(), "leftover .tmp files: {leftovers:?}");
 }
+
+#[test]
+fn test_create_package_shims_and_from_bin_parallel_dedup() {
+    let dir = tempdir().unwrap();
+    let pkg_dir = dir.path().join("node_modules").join("multi-bin");
+    let bin_dir = dir.path().join("node_modules").join(".bin");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+
+    let mut bin_map = std::collections::BTreeMap::new();
+    for i in 0..16 {
+        let script_rel = format!("bin/tool-{i:02}.js");
+        fs::write(
+            pkg_dir.join(&script_rel),
+            format!("#!/usr/bin/env node\nconsole.log({i});\n"),
+        )
+        .unwrap();
+        bin_map.insert(format!("tool-{i:02}"), script_rel);
+    }
+
+    let manifest = Manifest {
+        name: Some("multi-bin".to_string()),
+        version: Some("1.0.0".to_string()),
+        bin: Some(rnpm_core::manifest::PackageBin::Map(bin_map.clone())),
+        ..Default::default()
+    };
+
+    let trios = generator::create_package_shims(&pkg_dir, &bin_dir, &manifest).unwrap();
+    assert_eq!(trios.len(), 16);
+    for i in 0..16 {
+        let name = format!("tool-{i:02}");
+        assert!(bin_dir.join(&name).is_file());
+        assert!(bin_dir.join(format!("{name}.cmd")).is_file());
+        assert!(bin_dir.join(format!("{name}.ps1")).is_file());
+    }
+
+    // Also test create_shims_from_bin and create_package_shims_with_force into a second bin_dir
+    let bin_dir_2 = dir.path().join("bin2");
+    let trios_2 = generator::create_shims_from_bin(
+        &pkg_dir,
+        &bin_dir_2,
+        Some("multi-bin"),
+        &rnpm_core::manifest::PackageBin::Map(bin_map),
+    )
+    .unwrap();
+    assert_eq!(trios_2.len(), 16);
+
+    let bin_dir_3 = dir.path().join("node_modules").join(".bin3");
+    create_package_shims_with_force(&pkg_dir, &bin_dir_3, &manifest, true).unwrap();
+    for i in 0..16 {
+        let name = format!("tool-{i:02}");
+        assert!(
+            bin_dir_3.join(&name).exists() || fs::symlink_metadata(bin_dir_3.join(&name)).is_ok()
+        );
+        #[cfg(not(unix))]
+        {
+            assert!(bin_dir_3.join(format!("{name}.cmd")).is_file());
+            assert!(bin_dir_3.join(format!("{name}.ps1")).is_file());
+        }
+    }
+}
+
+#[test]
+#[ignore = "perf benchmark: run explicitly with --ignored --nocapture"]
+fn bench_rnpm_shim_50_bins_seq_vs_parallel() {
+    let bin_count = if cfg!(debug_assertions) { 8 } else { 50 };
+    let rounds = if cfg!(debug_assertions) { 2 } else { 7 };
+
+    let dir = tempdir().unwrap();
+    let pkg_dir = dir.path().join("node_modules").join("bench-pkg");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+
+    let mut bin_map = std::collections::BTreeMap::new();
+    for i in 0..bin_count {
+        let script_rel = format!("bin/tool-{i:02}.js");
+        fs::write(
+            pkg_dir.join(&script_rel),
+            format!("#!/usr/bin/env node\nconsole.log({i});\n"),
+        )
+        .unwrap();
+        bin_map.insert(format!("tool-{i:02}"), script_rel);
+    }
+    let manifest = Manifest {
+        name: Some("bench-pkg".to_string()),
+        version: Some("1.0.0".to_string()),
+        bin: Some(rnpm_core::manifest::PackageBin::Map(bin_map.clone())),
+        ..Default::default()
+    };
+
+    let mut seq_samples = Vec::with_capacity(rounds);
+    let mut par_samples = Vec::with_capacity(rounds);
+    for r in 0..rounds {
+        let seq_bin = dir.path().join(format!("seq-bin-{r}"));
+        let t0 = std::time::Instant::now();
+        fs::create_dir_all(&seq_bin).unwrap();
+        for (bin_name, rel) in &bin_map {
+            generator::create_shim_trio(&pkg_dir.join(rel), &seq_bin, bin_name).unwrap();
+        }
+        seq_samples.push(t0.elapsed());
+
+        let par_bin = dir.path().join(format!("par-bin-{r}"));
+        let t1 = std::time::Instant::now();
+        generator::create_package_shims(&pkg_dir, &par_bin, &manifest).unwrap();
+        par_samples.push(t1.elapsed());
+    }
+    seq_samples.sort();
+    par_samples.sort();
+    println!(
+        "create_package_shims (bins={bin_count}, median): seq={:.3} ms, par={:.3} ms",
+        seq_samples[seq_samples.len() / 2].as_secs_f64() * 1000.0,
+        par_samples[par_samples.len() / 2].as_secs_f64() * 1000.0,
+    );
+}
+
+#[test]
+fn test_parallel_bins_shared_crlf_script_and_case_collision_safety() {
+    let dir = tempdir().unwrap();
+    let pkg_dir = dir.path().join("node_modules").join("shared-crlf");
+    let bin_dir = dir.path().join("node_modules").join(".bin");
+    fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+
+    let shared_script = pkg_dir.join("bin/shared.js");
+    let winner_script = pkg_dir.join("bin/winner.js");
+    fs::write(
+        &shared_script,
+        b"#!/usr/bin/env node\r\nconsole.log('shared');\r\n",
+    )
+    .unwrap();
+    fs::write(
+        &winner_script,
+        b"#!/usr/bin/env node\r\nconsole.log('winner');\r\n",
+    )
+    .unwrap();
+
+    // Multiple distinct bin names sharing the SAME CRLF script + duplicate/case-colliding names.
+    // Manifest::bin_entries() sorts lexicographically, so "foo" comes after "Foo" (last-wins).
+    let mut bin_map = std::collections::BTreeMap::new();
+    for i in 0..8 {
+        bin_map.insert(format!("cmd-{i:02}"), "bin/shared.js".to_string());
+    }
+    bin_map.insert("Foo".to_string(), "bin/shared.js".to_string());
+    bin_map.insert("foo".to_string(), "bin/winner.js".to_string());
+    bin_map.insert("@scope/bar".to_string(), "bin/shared.js".to_string());
+    bin_map.insert("bar".to_string(), "bin/winner.js".to_string());
+
+    let manifest = Manifest {
+        name: Some("shared-crlf".to_string()),
+        version: Some("1.0.0".to_string()),
+        bin: Some(rnpm_core::manifest::PackageBin::Map(bin_map)),
+        ..Default::default()
+    };
+
+    let trios = generator::create_package_shims(&pkg_dir, &bin_dir, &manifest).unwrap();
+    let expected_count = if cfg!(any(windows, target_os = "macos")) {
+        10 // 8 cmd-* + foo + bar
+    } else {
+        11 // 8 cmd-* + Foo + foo + bar
+    };
+    assert_eq!(trios.len(), expected_count);
+    assert!(
+        fs::read(&shared_script)
+            .unwrap()
+            .starts_with(b"#!/usr/bin/env node\n"),
+        "shared CRLF shebang must be normalized safely"
+    );
+    let bar_cmd = fs::read_to_string(bin_dir.join("bar.cmd")).unwrap();
+    assert!(
+        bar_cmd.contains("winner.js"),
+        "last-wins deduplication must preserve later sanitized bin entry: {bar_cmd}"
+    );
+
+    // Also test create_package_shims_with_force with shared CRLF target script
+    let shared_script_2 = pkg_dir.join("bin/shared2.js");
+    fs::write(
+        &shared_script_2,
+        b"#!/usr/bin/env node\r\nconsole.log('shared2');\r\n",
+    )
+    .unwrap();
+    let mut bin_map_2 = std::collections::BTreeMap::new();
+    for i in 0..8 {
+        bin_map_2.insert(format!("force-{i:02}"), "bin/shared2.js".to_string());
+    }
+    let manifest_2 = Manifest {
+        name: Some("shared-crlf".to_string()),
+        version: Some("1.0.0".to_string()),
+        bin: Some(rnpm_core::manifest::PackageBin::Map(bin_map_2)),
+        ..Default::default()
+    };
+    let bin_dir_2 = dir.path().join("node_modules").join(".bin-force");
+    create_package_shims_with_force(&pkg_dir, &bin_dir_2, &manifest_2, true).unwrap();
+    assert!(
+        fs::read(&shared_script_2)
+            .unwrap()
+            .starts_with(b"#!/usr/bin/env node\n"),
+        "shared CRLF shebang must normalize safely in create_package_shims_with_force"
+    );
+}

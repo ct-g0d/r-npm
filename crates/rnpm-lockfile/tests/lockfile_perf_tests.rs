@@ -164,3 +164,44 @@ fn bench_lockfile_parse_write_migrate_drift() {
         median_duration(s_matches).as_secs_f64() * 1000.0
     );
 }
+
+#[test]
+fn bench_save_hidden_500_packages() {
+    let pkg_count = if cfg!(debug_assertions) { 60 } else { 500 };
+    let rounds = if cfg!(debug_assertions) { 3 } else { 15 };
+    let (mut lf, manifest) = build_large_v3_lockfile(pkg_count);
+    // Add platform-skipped optional package to exercise disk/platform filtering
+    lf.packages.insert(
+        "node_modules/fsevents-darwin-only".to_string(),
+        rnpm_lockfile::LockfilePackage {
+            version: Some("2.3.3".to_string()),
+            optional: Some(true),
+            os: Some(vec!["never-match-os".to_string()].into()),
+            ..Default::default()
+        },
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project_dir = tmp.path();
+    std::fs::write(
+        project_dir.join("package.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    lf.save_to_file(&project_dir.join("package-lock.json")).unwrap();
+    std::fs::create_dir_all(project_dir.join("node_modules")).unwrap();
+
+    // Warmup
+    lf.save_hidden_with_root_metadata(project_dir, true).unwrap();
+
+    let mut samples = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
+        let t0 = Instant::now();
+        lf.save_hidden_with_root_metadata(project_dir, true).unwrap();
+        samples.push(t0.elapsed());
+    }
+    println!(
+        "save_hidden_with_root_metadata (pkgs={pkg_count}, median): {:>8.3} ms",
+        median_duration(samples).as_secs_f64() * 1000.0
+    );
+}

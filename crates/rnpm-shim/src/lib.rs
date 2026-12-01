@@ -1523,31 +1523,64 @@ pub fn create_package_shims_with_force(
     manifest: &Manifest,
     force: bool,
 ) -> Result<()> {
-    let entries = manifest.bin_entries();
+    let entries = generator::deduplicate_bin_entries(manifest.bin_entries());
     if entries.is_empty() {
         return Ok(());
     }
     fs::create_dir_all(bin_dir)
         .with_context(|| format!("Failed to create bin dir {}", bin_dir.display()))?;
     let node_modules_dir = bin_dir.parent().unwrap_or(bin_dir);
-    for (bin_name, rel_script) in entries {
-        let script_full_path = pkg_dir.join(&rel_script);
-        let target_rel = match script_full_path.strip_prefix(node_modules_dir) {
-            Ok(rel) => rel.to_string_lossy().to_string(),
-            Err(_) => {
-                let pkg_name = manifest.name.as_deref().unwrap_or("unknown");
-                format!("{pkg_name}/{rel_script}")
-            }
-        };
+    let pkg_name = manifest.name.as_deref().unwrap_or("unknown");
 
-        create_shims_with_options(
-            bin_dir,
-            &bin_name,
-            &target_rel,
-            force,
-            Some(&script_full_path),
-            true,
-        )?;
+    // Pre-normalize CRLF shebangs and read 512-byte headers once per unique target script
+    // before spawning parallel workers so shared scripts are never mutated concurrently.
+    let mut header_cache: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    if entries.len() >= generator::PARALLEL_SHIM_THRESHOLD {
+        use std::io::Read;
+        for (_, rel_script) in &entries {
+            if header_cache.contains_key(rel_script.as_str()) {
+                continue;
+            }
+            let script_full_path = pkg_dir.join(rel_script);
+            let _ = normalize_shebang(&script_full_path);
+            if let Ok(mut f) = fs::File::open(&script_full_path) {
+                let mut buf = [0u8; 512];
+                let mut n = 0usize;
+                while n < buf.len() {
+                    match f.read(&mut buf[n..]) {
+                        Ok(0) => break,
+                        Ok(k) => n += k,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                header_cache.insert(rel_script.clone(), buf[..n].to_vec());
+            }
+        }
     }
+
+    let header_cache_ref = &header_cache;
+    generator::run_parallel_shim_ops(
+        &entries,
+        |(bin_name, rel_script)| {
+            let script_full_path = pkg_dir.join(rel_script);
+            let target_rel = match script_full_path.strip_prefix(node_modules_dir) {
+                Ok(rel) => rel.to_string_lossy().into_owned(),
+                Err(_) => format!("{pkg_name}/{rel_script}"),
+            };
+
+            create_shims_with_preloaded_header(
+                bin_dir,
+                bin_name,
+                &target_rel,
+                force,
+                Some(&script_full_path),
+                true,
+                header_cache_ref.get(rel_script.as_str()).map(Vec::as_slice),
+            )
+        },
+        || anyhow::anyhow!("Shim generator worker thread panicked"),
+    )?;
     Ok(())
 }

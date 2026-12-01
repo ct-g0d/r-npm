@@ -1795,32 +1795,46 @@ impl<'de> Deserialize<'de> for LockfileV3 {
 
 // Shrinkwrap.inferFormattingOptions takes formatting from package.json, even
 // when an existing lockfile uses another newline or indentation style.
+fn sniff_file_format(
+    path: &Path,
+    detected_indent: &mut Option<String>,
+    detected_newline: &mut Option<String>,
+) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match std::io::Read::read(&mut file, &mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf[..n]);
+    let fmt = rnpm_core::ManifestFormat::detect(&raw);
+    if detected_indent.is_none() && !fmt.indent.is_empty() {
+        *detected_indent = Some(fmt.indent);
+    }
+    if detected_newline.is_none() && !fmt.newline.is_empty() {
+        *detected_newline = Some(fmt.newline);
+    }
+    detected_indent.is_some() && detected_newline.is_some()
+}
+
 fn project_lockfile_format(
     project_dir: &Path,
-    fallbacks: &[std::path::PathBuf],
+    fallbacks: &[&Path],
 ) -> rnpm_core::ManifestFormat {
-    let all_paths: Vec<_> = std::iter::once(project_dir.join("package.json"))
-        .chain(fallbacks.iter().cloned())
-        .collect();
-
     let mut detected_indent = None;
     let mut detected_newline = None;
 
-    for path in all_paths {
-        let Ok(file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        let mut buf = Vec::with_capacity(4096);
-        if std::io::Read::read_to_end(&mut std::io::Read::take(file, 4096), &mut buf).is_ok() {
-            let raw = String::from_utf8_lossy(&buf);
-            let fmt = rnpm_core::ManifestFormat::detect(&raw);
-            if detected_indent.is_none() && !fmt.indent.is_empty() {
-                detected_indent = Some(fmt.indent);
-            }
-            if detected_newline.is_none() && !fmt.newline.is_empty() {
-                detected_newline = Some(fmt.newline);
-            }
-            if detected_indent.is_some() && detected_newline.is_some() {
+    let pkg_json_path = project_dir.join("package.json");
+    if !sniff_file_format(&pkg_json_path, &mut detected_indent, &mut detected_newline) {
+        for &path in fallbacks {
+            if sniff_file_format(path, &mut detected_indent, &mut detected_newline) {
                 break;
             }
         }
@@ -3647,7 +3661,7 @@ impl LockfileV3 {
         } else {
             parent
         };
-        let format = project_lockfile_format(root_dir, &[path.to_path_buf()]);
+        let format = project_lockfile_format(root_dir, &[path]);
 
         let content = if format_package_lock {
             content_source.to_json_string_version_formatted(version, &format)?
@@ -3916,53 +3930,90 @@ impl LockfileV3 {
         project_dir: &Path,
         root_metadata: bool,
     ) -> Result<(), LockfileError> {
+        self.save_hidden_with_filter(project_dir, root_metadata, |_, _| true)
+    }
+
+    /// Streaming hidden-lockfile writer that filters `&self.packages` directly
+    /// without cloning `LockfileV3` or its package maps/strings.
+    pub fn save_hidden_with_filter<F>(
+        &self,
+        project_dir: &Path,
+        root_metadata: bool,
+        mut include_pkg: F,
+    ) -> Result<(), LockfileError>
+    where
+        F: FnMut(&str, &LockfilePackage) -> bool,
+    {
         let hidden_path = project_dir.join(Self::HIDDEN_LOCKFILE_PATH);
-        let mut hidden = self.for_writing().into_owned();
-        hidden.lockfile_version = 3;
-        hidden.packages.remove("");
-        for pkg in hidden.packages.values_mut() {
-            pkg.normalize_flags();
-        }
+        let omit_registries = OMIT_REGISTRY_RESOLVED.read().ok().and_then(|g| g.clone());
 
         // Per npm Arborist parity: hidden lockfile lists only what is physically on disk!
         // Do NOT include platform-skipped optional packages (like `fsevents` on Windows).
         // Non-optional packages are always kept, so check `is_optional` first to avoid
         // issuing `stat()` syscalls for the ~98% non-optional packages in the tree.
         let mut node_modules_is_dir: Option<bool> = None;
-        hidden.packages.retain(|pkg_key, pkg| {
-            if pkg_key.is_empty() {
-                return false;
+        let mut pkg_entries: Vec<(std::borrow::Cow<'_, str>, &LockfilePackage)> =
+            Vec::with_capacity(self.packages.len());
+        for (pkg_key, pkg) in &self.packages {
+            if pkg_key.is_empty() || !include_pkg(pkg_key, pkg) {
+                continue;
             }
             let is_optional = pkg.optional.unwrap_or(false)
                 || pkg.dev_optional.unwrap_or(false)
                 || pkg.is_effective_optional();
-            if !is_optional {
-                return true;
+            if is_optional {
+                let disk_path = project_dir.join(pkg_key);
+                if !(disk_path.exists() || std::fs::symlink_metadata(&disk_path).is_ok()) {
+                    if is_platform_incompatible(pkg) {
+                        continue;
+                    }
+                    let nm_exists = *node_modules_is_dir
+                        .get_or_insert_with(|| project_dir.join("node_modules").is_dir());
+                    if nm_exists {
+                        continue;
+                    }
+                }
             }
-            let disk_path = project_dir.join(pkg_key);
-            if disk_path.exists() || std::fs::symlink_metadata(&disk_path).is_ok() {
-                return true;
-            }
-            if is_platform_incompatible(pkg) {
-                return false;
-            }
-            let nm_exists = *node_modules_is_dir
-                .get_or_insert_with(|| project_dir.join("node_modules").is_dir());
-            if nm_exists {
-                return false;
-            }
-            true
-        });
+            pkg_entries.push((rnpm_core::to_posix_path_cow(pkg_key), pkg));
+        }
 
-        let format = project_lockfile_format(
-            project_dir,
-            &[
-                hidden_path.clone(),
-                project_dir.join("npm-shrinkwrap.json"),
-                project_dir.join("package-lock.json"),
-            ],
-        );
-        let content = hidden.to_npm_json_string_formatted(&format, root_metadata)?;
+        // Probe package.json first using a 512-byte stack buffer; only construct/open
+        // fallback lockfile paths when indent or newline style is still unresolved.
+        let mut detected_indent = None;
+        let mut detected_newline = None;
+        let pkg_json_path = project_dir.join("package.json");
+        let done =
+            sniff_file_format(&pkg_json_path, &mut detected_indent, &mut detected_newline)
+                || sniff_file_format(&hidden_path, &mut detected_indent, &mut detected_newline)
+                || sniff_file_format(
+                    &project_dir.join("npm-shrinkwrap.json"),
+                    &mut detected_indent,
+                    &mut detected_newline,
+                )
+                || sniff_file_format(
+                    &project_dir.join("package-lock.json"),
+                    &mut detected_indent,
+                    &mut detected_newline,
+                );
+        let _ = done;
+        let format = rnpm_core::ManifestFormat {
+            indent: detected_indent.unwrap_or_else(|| rnpm_core::ManifestFormat::default().indent),
+            newline: detected_newline
+                .unwrap_or_else(|| rnpm_core::ManifestFormat::default().newline),
+            trailing_newline: true,
+            has_bom: false,
+        };
+
+        let mut content = String::with_capacity(pkg_entries.len() * 512 + 256);
+        let writer = LockfileWriter::new(&format.indent, &format.newline, false, root_metadata)
+            .with_ignore_raw_value(true);
+        writer.write_lockfile_with_entries(
+            self,
+            3,
+            &mut pkg_entries,
+            omit_registries.as_deref(),
+            &mut content,
+        )?;
 
         if let Some(parent) = hidden_path.parent() {
             fs::create_dir_all(parent)?;
@@ -4158,6 +4209,7 @@ fn is_stripped_extra_entry(k: &str, v: &serde_json::Value) -> bool {
 
 fn collect_pkg_fields<'p>(
     pkg: &'p LockfilePackage,
+    omit_resolved: bool,
     out: &mut Vec<(&'p str, bool, PkgFieldVal<'p>)>,
 ) {
     // 1. Non-object fields in exact (sw_key_rank, npm_key_compare) order.
@@ -4167,8 +4219,10 @@ fn collect_pkg_fields<'p>(
     if let Some(ref s) = pkg.version {
         out.push(("version", false, PkgFieldVal::Str(s)));
     }
-    if let Some(ref s) = pkg.resolved {
-        out.push(("resolved", false, PkgFieldVal::Str(s)));
+    if !omit_resolved {
+        if let Some(ref s) = pkg.resolved {
+            out.push(("resolved", false, PkgFieldVal::Str(s)));
+        }
     }
     if let Some(ref s) = pkg.integrity {
         out.push(("integrity", false, PkgFieldVal::Str(s)));
@@ -4325,6 +4379,7 @@ pub struct LockfileWriter<'a> {
     newline: &'a str,
     compact: bool,
     root_metadata: bool,
+    ignore_raw_value: bool,
 }
 
 impl<'a> LockfileWriter<'a> {
@@ -4358,7 +4413,13 @@ impl<'a> LockfileWriter<'a> {
             newline,
             compact,
             root_metadata,
+            ignore_raw_value: false,
         }
+    }
+
+    fn with_ignore_raw_value(mut self, ignore_raw_value: bool) -> Self {
+        self.ignore_raw_value = ignore_raw_value;
+        self
     }
 
     #[inline]
@@ -4717,6 +4778,7 @@ impl<'a> LockfileWriter<'a> {
     fn write_package<'p>(
         &self,
         pkg: &'p LockfilePackage,
+        omit_resolved: bool,
         level: usize,
         out: &mut String,
         pkg_scratch: &mut Vec<(&'p str, bool, PkgFieldVal<'p>)>,
@@ -4724,7 +4786,7 @@ impl<'a> LockfileWriter<'a> {
         str_scratch: &mut Vec<(&'p str, &'p str)>,
     ) {
         pkg_scratch.clear();
-        collect_pkg_fields(pkg, pkg_scratch);
+        collect_pkg_fields(pkg, omit_resolved, pkg_scratch);
 
         if !pkg.extra.is_empty() {
             let mut has_emittable_extra = false;
@@ -4789,8 +4851,29 @@ impl<'a> LockfileWriter<'a> {
         target_version: u32,
         out: &mut String,
     ) -> Result<(), LockfileError> {
+        let mut pkg_entries: Vec<(std::borrow::Cow<'_, str>, &LockfilePackage)> =
+            if target_version == 2 || target_version == 3 {
+                let mut entries = Vec::with_capacity(lockfile.packages.len());
+                for (k, v) in &lockfile.packages {
+                    entries.push((to_posix_path_cow(k), v));
+                }
+                entries
+            } else {
+                Vec::new()
+            };
+        self.write_lockfile_with_entries(lockfile, target_version, &mut pkg_entries, None, out)
+    }
+
+    fn write_lockfile_with_entries<'p>(
+        &self,
+        lockfile: &LockfileV3,
+        target_version: u32,
+        pkg_entries: &mut [(std::borrow::Cow<'p, str>, &'p LockfilePackage)],
+        omit_registries: Option<&[String]>,
+        out: &mut String,
+    ) -> Result<(), LockfileError> {
         let per_pkg = if self.compact { 384 } else { 512 };
-        out.reserve(lockfile.packages.len().saturating_mul(per_pkg) + 128);
+        out.reserve(pkg_entries.len().saturating_mul(per_pkg) + 128);
 
         out.push('{');
         self.write_newline(out);
@@ -4866,17 +4949,12 @@ impl<'a> LockfileWriter<'a> {
             write_json_str("packages", out);
             out.push_str(self.colon_sep());
 
-            if lockfile.packages.is_empty() {
+            if pkg_entries.is_empty() {
                 out.push_str("{}");
             } else {
                 out.push('{');
                 self.write_newline(out);
 
-                let mut pkg_entries: Vec<(std::borrow::Cow<'_, str>, &LockfilePackage)> =
-                    Vec::with_capacity(lockfile.packages.len());
-                for (k, v) in &lockfile.packages {
-                    pkg_entries.push((to_posix_path_cow(k), v));
-                }
                 if pkg_entries.len() > 1
                     && pkg_entries
                         .windows(2)
@@ -4893,18 +4971,30 @@ impl<'a> LockfileWriter<'a> {
                     write_json_str(k, out);
                     out.push_str(self.colon_sep());
 
-                    if let Some(ref raw) = pkg.raw_value {
-                        self.write_value_inner(raw, 2, out, &mut val_scratch);
-                    } else {
-                        self.write_package(
-                            pkg,
-                            2,
-                            out,
-                            &mut pkg_scratch,
-                            &mut val_scratch,
-                            &mut str_scratch,
-                        );
+                    if !self.ignore_raw_value {
+                        if let Some(ref raw) = pkg.raw_value {
+                            self.write_value_inner(raw, 2, out, &mut val_scratch);
+                            if i + 1 < pkg_entries.len() {
+                                out.push(',');
+                            }
+                            self.write_newline(out);
+                            continue;
+                        }
                     }
+                    let omit_resolved = omit_registries.is_some_and(|regs| {
+                        pkg.resolved
+                            .as_deref()
+                            .is_some_and(|r| regs.iter().any(|base| r.starts_with(base.as_str())))
+                    });
+                    self.write_package(
+                        pkg,
+                        omit_resolved,
+                        2,
+                        out,
+                        &mut pkg_scratch,
+                        &mut val_scratch,
+                        &mut str_scratch,
+                    );
 
                     if i + 1 < pkg_entries.len() {
                         out.push(',');
