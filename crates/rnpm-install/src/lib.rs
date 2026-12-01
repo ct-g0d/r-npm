@@ -1372,7 +1372,7 @@ impl RegistryPackageProvider {
         &self,
         name: &str,
         is_root: bool,
-    ) -> Result<PackageMetadata, SolverError> {
+    ) -> Result<Option<PackageMetadata>, SolverError> {
         let reg_is_root = is_root && self.root_registry_declared.contains(name);
         if let Err(e) = policy::check_source_gate(
             &self.source_policy,
@@ -1396,13 +1396,26 @@ impl RegistryPackageProvider {
                     self.is_package_locked(name) && !self.named_packages.contains(name);
                 let age_filter_active = self.cutoff_for(name).is_some();
                 let lacks_publish_times = age_filter_active && abbrev.time.is_empty();
-                if !lacks_publish_times
-                    && (is_in_lockfile
-                        || (!self.prefer_online
-                            && is_packument_fresh(&entry, self.prefer_offline, self.offline)))
+                if self.offline
+                    || (!lacks_publish_times
+                        && (is_in_lockfile
+                            || (!self.prefer_online
+                                && is_packument_fresh(&entry, self.prefer_offline, self.offline))))
                 {
-                    return Ok(meta);
+                    return Ok(Some(meta));
                 }
+            } else if self.offline {
+                let url = self
+                    .client
+                    .package_metadata_url(name)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| name.to_string());
+                return Err(SolverError::PackageMetadata(
+                    name.to_string(),
+                    format!(
+                        "npm error code ENOTCACHED\nnpm error request to {url} failed: cache mode is 'only-if-cached' but no cached response is available."
+                    ),
+                ));
             }
 
             // Stale cached entry: attempt conditional revalidation with ETag
@@ -1437,7 +1450,7 @@ impl RegistryPackageProvider {
                     {
                         let mut meta = self.solver_metadata(&abbrev);
                         self.merge_lockfile_metadata(name, &mut meta);
-                        return Ok(meta);
+                        return Ok(Some(meta));
                     }
                 }
                 Ok(rnpm_registry::client::MetadataFetchResult::Fresh {
@@ -1458,7 +1471,7 @@ impl RegistryPackageProvider {
                         PackumentWriteData::Abbrev(abbrev),
                         cache_meta,
                     )]);
-                    return Ok(meta);
+                    return Ok(Some(meta));
                 }
                 Err(err) => {
                     debug!("Failed conditional fetch for {name}: {err}. Falling back to cached packument.");
@@ -1466,7 +1479,7 @@ impl RegistryPackageProvider {
                     {
                         let mut meta = self.solver_metadata(&abbrev);
                         self.merge_lockfile_metadata(name, &mut meta);
-                        return Ok(meta);
+                        return Ok(Some(meta));
                     }
                 }
             }
@@ -1479,7 +1492,7 @@ impl RegistryPackageProvider {
             .filter(|_| !self.unlocked_packages.contains(name))
         {
             if let Some(meta) = package_metadata_from_lockfile(name, lf) {
-                return Ok(meta);
+                return Ok(Some(meta));
             }
         }
 
@@ -1523,7 +1536,7 @@ impl RegistryPackageProvider {
                     PackumentWriteData::Abbrev(abbrev),
                     cache_meta,
                 )]);
-                Ok(meta)
+                Ok(Some(meta))
             }
             Ok(rnpm_registry::client::MetadataFetchResult::NotModified { .. }) => {
                 Err(SolverError::PackageMetadata(
@@ -1534,8 +1547,11 @@ impl RegistryPackageProvider {
             Err(e) => {
                 if let Some(ref lf) = self.lockfile {
                     if let Some(meta) = package_metadata_from_lockfile(name, lf) {
-                        return Ok(meta);
+                        return Ok(Some(meta));
                     }
+                }
+                if e.is_not_found() || e.status_code() == Some(404) {
+                    return Ok(None);
                 }
                 Err(SolverError::PackageMetadata(
                     name.to_string(),
@@ -1780,17 +1796,13 @@ impl PackageMetadataProvider for RegistryPackageProvider {
         }
 
         match self.fetch_or_revalidate_packument(name, reg_is_root) {
-            Ok(meta) => {
+            Ok(Some(meta)) => {
                 if let Ok(mut cache) = self.metadata_cache.lock() {
                     cache.insert(name.to_string(), meta.clone());
                 }
                 Ok(Some(meta))
             }
-            Err(SolverError::PackageMetadata(_, msg))
-                if msg.contains("404") || msg.contains("Not Found") =>
-            {
-                Ok(None)
-            }
+            Ok(None) => Ok(None),
             Err(e) => Err(e),
         }
     }

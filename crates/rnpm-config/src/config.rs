@@ -431,19 +431,27 @@ impl Config {
     }
 
     pub fn load_with_options(options: ConfigOptions<'_>) -> Result<Self, ConfigError> {
-        let (process_env, process_npm_vars) = if options.env_vars.is_none() {
-            let (snap, vars) = ProcessEnvSnapshot::capture();
-            (Some(snap), Some(vars))
+        let captured = if options.env_vars.is_none() {
+            Some(ProcessEnvSnapshot::capture())
         } else {
-            (None, None)
+            None
         };
-        let env_lookup = |var_name: &str| -> Option<String> {
+        let env_lookup = |var_name: &str| -> Option<std::borrow::Cow<'_, str>> {
             if let Some(ref map) = options.env_vars {
-                map.get(var_name).cloned()
-            } else if let Some(ref snap) = process_env {
-                snap.get(var_name)
+                map.get(var_name)
+                    .map(|s| std::borrow::Cow::Borrowed(s.as_str()))
+            } else if let Some((ref snap, ref vars)) = captured {
+                snap.get_cow(var_name, vars)
             } else {
-                env::var(var_name).ok()
+                env::var(var_name).ok().map(std::borrow::Cow::Owned)
+            }
+        };
+        let allow_single_case_ci = cfg!(windows) && options.env_vars.is_none();
+        let env_lookup_ci = |lower_name: &str, upper_name: &str| -> Option<std::borrow::Cow<'_, str>> {
+            if allow_single_case_ci {
+                env_lookup(lower_name)
+            } else {
+                env_lookup(lower_name).or_else(|| env_lookup(upper_name))
             }
         };
 
@@ -462,14 +470,15 @@ impl Config {
                 })
             })
             .or_else(|| {
-                env_lookup("npm_config_builtinconfig")
-                    .or_else(|| env_lookup("NPM_CONFIG_BUILTINCONFIG"))
-                    .map(PathBuf::from)
+                env_lookup_ci("npm_config_builtinconfig", "NPM_CONFIG_BUILTINCONFIG")
+                    .map(|s| PathBuf::from(s.as_ref()))
             });
 
         if let Some(path) = builtin_config_path {
             if path.as_os_str() != "false" && !path.as_os_str().is_empty() {
-                if let Some(builtin_config) = Npmrc::from_file_if_exists_with_env(&path, env_lookup)? {
+                if let Some(builtin_config) =
+                    Npmrc::from_file_if_exists_with_env_cow(&path, env_lookup)?
+                {
                     layers.push(ConfigLayer {
                         name: "builtin".to_string(),
                         source: Some(path),
@@ -507,15 +516,14 @@ impl Config {
                     })
                 })
                 .or_else(|| {
-                    env_lookup("npm_config_globalconfig")
-                        .or_else(|| env_lookup("NPM_CONFIG_GLOBALCONFIG"))
-                        .map(PathBuf::from)
+                    env_lookup_ci("npm_config_globalconfig", "NPM_CONFIG_GLOBALCONFIG")
+                        .map(|s| PathBuf::from(s.as_ref()))
                 });
 
             if let Some(path) = explicit_global {
                 if path.as_os_str() != "false" && !path.as_os_str().is_empty() {
                     if let Some(global_config) =
-                        Npmrc::from_file_if_exists_with_env(&path, env_lookup)?
+                        Npmrc::from_file_if_exists_with_env_cow(&path, env_lookup)?
                     {
                         layers.push(ConfigLayer {
                             name: "global".to_string(),
@@ -526,11 +534,12 @@ impl Config {
                     }
                 }
             } else {
-                let primary_global = find_global_prefix_with_env(env_lookup)
-                    .join("etc")
-                    .join("npmrc");
+                let primary_global =
+                    find_global_prefix_with_env_cow(env_lookup, allow_single_case_ci)
+                        .join("etc")
+                        .join("npmrc");
                 if let Some(global_config) =
-                    Npmrc::from_file_if_exists_with_env(&primary_global, env_lookup)?
+                    Npmrc::from_file_if_exists_with_env_cow(&primary_global, env_lookup)?
                 {
                     layers.push(ConfigLayer {
                         name: "global".to_string(),
@@ -543,7 +552,7 @@ impl Config {
                     {
                         let etc_path = PathBuf::from("/etc/npmrc");
                         if let Some(global_config) =
-                            Npmrc::from_file_if_exists_with_env(&etc_path, env_lookup)?
+                            Npmrc::from_file_if_exists_with_env_cow(&etc_path, env_lookup)?
                         {
                             layers.push(ConfigLayer {
                                 name: "global".to_string(),
@@ -586,18 +595,17 @@ impl Config {
                     })
                 })
                 .or_else(|| {
-                    env_lookup("npm_config_userconfig")
-                        .or_else(|| env_lookup("NPM_CONFIG_USERCONFIG"))
-                        .map(PathBuf::from)
+                    env_lookup_ci("npm_config_userconfig", "NPM_CONFIG_USERCONFIG")
+                        .map(|s| PathBuf::from(s.as_ref()))
                 })
                 .or_else(|| base_npmrc.settings.get("userconfig").map(PathBuf::from))
-                .or_else(|| find_user_npmrc_with_env(env_lookup))
+                .or_else(|| find_user_npmrc_with_env_cow(env_lookup, allow_single_case_ci))
         };
 
         if let Some(path) = user_config_path {
             if path.as_os_str() != "false" && !path.as_os_str().is_empty() {
                 if let Some(user_config) =
-                    Npmrc::from_file_if_exists_with_env(&path, env_lookup)?
+                    Npmrc::from_file_if_exists_with_env_cow(&path, env_lookup)?
                 {
                     layers.push(ConfigLayer {
                         name: "user".to_string(),
@@ -620,7 +628,7 @@ impl Config {
         if let Some(ws_path) = ws_root {
             let ws_npmrc_path = ws_path.join(".npmrc");
             if let Some(ws_config) =
-                Npmrc::from_file_if_exists_with_env(&ws_npmrc_path, env_lookup)?
+                Npmrc::from_file_if_exists_with_env_cow(&ws_npmrc_path, env_lookup)?
             {
                 layers.push(ConfigLayer {
                     name: "workspace".to_string(),
@@ -634,7 +642,7 @@ impl Config {
         if let Some(dir) = options.project_dir {
             let project_npmrc_path = dir.join(".npmrc");
             if let Some(project_config) =
-                Npmrc::from_file_if_exists_with_env(&project_npmrc_path, env_lookup)?
+                Npmrc::from_file_if_exists_with_env_cow(&project_npmrc_path, env_lookup)?
             {
                 layers.push(ConfigLayer {
                     name: "project".to_string(),
@@ -650,8 +658,8 @@ impl Config {
             for (raw_key, value) in map {
                 apply_env_entry(raw_key, value, &mut env_layer_settings, &mut base_npmrc)?;
             }
-        } else if let Some(vars) = process_npm_vars {
-            for (raw_key, value) in &vars {
+        } else if let Some((_, ref vars)) = captured {
+            for (raw_key, value) in vars {
                 apply_env_entry(raw_key, value, &mut env_layer_settings, &mut base_npmrc)?;
             }
         }
@@ -668,28 +676,23 @@ impl Config {
             let mut cli_layer_settings = BTreeMap::new();
             for (key, value) in cli_map {
                 let clean_key = key.strip_prefix("--").unwrap_or(&key);
-                let dashed = if clean_key.starts_with('@') || clean_key.starts_with("//") {
-                    clean_key.to_string()
-                } else {
-                    let lower_clean = clean_key.to_ascii_lowercase();
-                    let (prefix, body) = if let Some(stripped) = lower_clean.strip_prefix('_') {
-                        ("_", stripped)
+                let dashed: std::borrow::Cow<'_, str> =
+                    if clean_key.starts_with('@') || clean_key.starts_with("//") {
+                        std::borrow::Cow::Borrowed(clean_key)
                     } else {
-                        ("", lower_clean.as_str())
+                        normalize_cli_key_cow(clean_key)
                     };
-                    format!("{prefix}{}", body.replace('_', "-"))
-                };
                 let val_display = if crate::npmrc::is_sensitive_credential_key(clean_key) {
                     crate::npmrc::mask_credential(&value)
                 } else {
                     value.clone()
                 };
                 cli_layer_settings.insert(clean_key.to_string(), val_display.clone());
-                if clean_key != dashed {
-                    cli_layer_settings.insert(dashed.clone(), val_display);
+                if clean_key != dashed.as_ref() {
+                    cli_layer_settings.insert(dashed.as_ref().to_string(), val_display);
                 }
                 base_npmrc.set(clean_key, &value)?;
-                if clean_key != dashed {
+                if clean_key != dashed.as_ref() {
                     let _ = base_npmrc.set(&dashed, &value);
                 }
                 if dashed == "no-proxy" || dashed == "no_proxy" {
@@ -714,7 +717,7 @@ impl Config {
             && !base_npmrc.settings.contains_key("https_proxy")
             && !base_npmrc.settings.contains_key("proxy")
         {
-            if let Some(hp) = env_lookup("HTTPS_PROXY").or_else(|| env_lookup("https_proxy")) {
+            if let Some(hp) = env_lookup_ci("HTTPS_PROXY", "https_proxy") {
                 if !hp.is_empty() {
                     let _ = base_npmrc.set("https-proxy", &hp);
                 }
@@ -724,14 +727,17 @@ impl Config {
             && !base_npmrc.settings.contains_key("http-proxy")
             && !base_npmrc.settings.contains_key("http_proxy")
         {
-            if let Some(p) = env_lookup("HTTP_PROXY").or_else(|| env_lookup("http_proxy")) {
+            if let Some(p) = env_lookup_ci("HTTP_PROXY", "http_proxy") {
                 if !p.is_empty() {
                     let _ = base_npmrc.set("http-proxy", &p);
                 }
             }
         }
-        if !base_npmrc.settings.contains_key("noproxy") && !base_npmrc.settings.contains_key("no-proxy") && !base_npmrc.settings.contains_key("no_proxy") {
-            if let Some(np) = env_lookup("NO_PROXY").or_else(|| env_lookup("no_proxy")) {
+        if !base_npmrc.settings.contains_key("noproxy")
+            && !base_npmrc.settings.contains_key("no-proxy")
+            && !base_npmrc.settings.contains_key("no_proxy")
+        {
+            if let Some(np) = env_lookup_ci("NO_PROXY", "no_proxy") {
                 if !np.is_empty() {
                     let _ = base_npmrc.set("noproxy", &np);
                 }
@@ -777,14 +783,14 @@ impl Config {
 
 #[derive(Default)]
 struct ProcessEnvSnapshot {
-    npm_config_builtinconfig: Option<String>,
-    npm_config_globalconfig: Option<String>,
-    npm_config_userconfig: Option<String>,
-    npm_config_prefix: Option<String>,
-    npm_config_builtinconfig_upper: Option<String>,
-    npm_config_globalconfig_upper: Option<String>,
-    npm_config_userconfig_upper: Option<String>,
-    npm_config_prefix_upper: Option<String>,
+    npm_config_builtinconfig: Option<usize>,
+    npm_config_globalconfig: Option<usize>,
+    npm_config_userconfig: Option<usize>,
+    npm_config_prefix: Option<usize>,
+    npm_config_builtinconfig_upper: Option<usize>,
+    npm_config_globalconfig_upper: Option<usize>,
+    npm_config_userconfig_upper: Option<usize>,
+    npm_config_prefix_upper: Option<usize>,
     prefix: Option<String>,
     appdata: Option<String>,
     userprofile: Option<String>,
@@ -801,37 +807,38 @@ struct ProcessEnvSnapshot {
 impl ProcessEnvSnapshot {
     fn capture() -> (Self, Vec<(String, String)>) {
         let mut snap = Self::default();
-        let mut npm_config_vars = Vec::new();
+        let mut npm_config_vars: Vec<(String, String)> = Vec::new();
         for (k_os, v_os) in env::vars_os() {
             let kb = k_os.as_encoded_bytes();
             if kb.len() >= 11 && kb[..11].eq_ignore_ascii_case(b"npm_config_") {
                 let k = k_os.to_string_lossy().into_owned();
                 let v = v_os.to_string_lossy().into_owned();
+                let idx = npm_config_vars.len();
                 let rest = &k.as_bytes()[11..];
                 if cfg!(windows) {
                     if rest.eq_ignore_ascii_case(b"builtinconfig") {
-                        snap.npm_config_builtinconfig = Some(v.clone());
+                        snap.npm_config_builtinconfig = Some(idx);
                     } else if rest.eq_ignore_ascii_case(b"globalconfig") {
-                        snap.npm_config_globalconfig = Some(v.clone());
+                        snap.npm_config_globalconfig = Some(idx);
                     } else if rest.eq_ignore_ascii_case(b"userconfig") {
-                        snap.npm_config_userconfig = Some(v.clone());
+                        snap.npm_config_userconfig = Some(idx);
                     } else if rest.eq_ignore_ascii_case(b"prefix") {
-                        snap.npm_config_prefix = Some(v.clone());
+                        snap.npm_config_prefix = Some(idx);
                     }
                 } else {
                     match k.as_str() {
-                        "npm_config_builtinconfig" => snap.npm_config_builtinconfig = Some(v.clone()),
+                        "npm_config_builtinconfig" => snap.npm_config_builtinconfig = Some(idx),
                         "NPM_CONFIG_BUILTINCONFIG" => {
-                            snap.npm_config_builtinconfig_upper = Some(v.clone());
+                            snap.npm_config_builtinconfig_upper = Some(idx);
                         }
-                        "npm_config_globalconfig" => snap.npm_config_globalconfig = Some(v.clone()),
+                        "npm_config_globalconfig" => snap.npm_config_globalconfig = Some(idx),
                         "NPM_CONFIG_GLOBALCONFIG" => {
-                            snap.npm_config_globalconfig_upper = Some(v.clone());
+                            snap.npm_config_globalconfig_upper = Some(idx);
                         }
-                        "npm_config_userconfig" => snap.npm_config_userconfig = Some(v.clone()),
-                        "NPM_CONFIG_USERCONFIG" => snap.npm_config_userconfig_upper = Some(v.clone()),
-                        "npm_config_prefix" => snap.npm_config_prefix = Some(v.clone()),
-                        "NPM_CONFIG_PREFIX" => snap.npm_config_prefix_upper = Some(v.clone()),
+                        "npm_config_userconfig" => snap.npm_config_userconfig = Some(idx),
+                        "NPM_CONFIG_USERCONFIG" => snap.npm_config_userconfig_upper = Some(idx),
+                        "npm_config_prefix" => snap.npm_config_prefix = Some(idx),
+                        "NPM_CONFIG_PREFIX" => snap.npm_config_prefix_upper = Some(idx),
                         _ => {}
                     }
                 }
@@ -839,26 +846,38 @@ impl ProcessEnvSnapshot {
                 continue;
             }
 
-            if kb.len() > 11 {
+            if !(4..=11).contains(&kb.len()) {
                 continue;
             }
             if cfg!(windows) {
-                if kb.eq_ignore_ascii_case(b"PREFIX") {
-                    snap.prefix = Some(v_os.to_string_lossy().into_owned());
-                } else if kb.eq_ignore_ascii_case(b"APPDATA") {
-                    snap.appdata = Some(v_os.to_string_lossy().into_owned());
-                } else if kb.eq_ignore_ascii_case(b"USERPROFILE") {
-                    snap.userprofile = Some(v_os.to_string_lossy().into_owned());
-                } else if kb.eq_ignore_ascii_case(b"HOME") {
-                    snap.home = Some(v_os.to_string_lossy().into_owned());
-                } else if kb.eq_ignore_ascii_case(b"USERCONFIG") {
-                    snap.userconfig = Some(v_os.to_string_lossy().into_owned());
-                } else if kb.eq_ignore_ascii_case(b"HTTPS_PROXY") {
-                    snap.https_proxy = Some(v_os.to_string_lossy().into_owned());
-                } else if kb.eq_ignore_ascii_case(b"HTTP_PROXY") {
-                    snap.http_proxy = Some(v_os.to_string_lossy().into_owned());
-                } else if kb.eq_ignore_ascii_case(b"NO_PROXY") {
-                    snap.no_proxy = Some(v_os.to_string_lossy().into_owned());
+                match kb.len() {
+                    4 if kb.eq_ignore_ascii_case(b"HOME") => {
+                        snap.home = Some(v_os.to_string_lossy().into_owned());
+                    }
+                    6 if kb.eq_ignore_ascii_case(b"PREFIX") => {
+                        snap.prefix = Some(v_os.to_string_lossy().into_owned());
+                    }
+                    7 if kb.eq_ignore_ascii_case(b"APPDATA") => {
+                        snap.appdata = Some(v_os.to_string_lossy().into_owned());
+                    }
+                    8 if kb.eq_ignore_ascii_case(b"NO_PROXY") => {
+                        snap.no_proxy = Some(v_os.to_string_lossy().into_owned());
+                    }
+                    10 => {
+                        if kb.eq_ignore_ascii_case(b"USERCONFIG") {
+                            snap.userconfig = Some(v_os.to_string_lossy().into_owned());
+                        } else if kb.eq_ignore_ascii_case(b"HTTP_PROXY") {
+                            snap.http_proxy = Some(v_os.to_string_lossy().into_owned());
+                        }
+                    }
+                    11 => {
+                        if kb.eq_ignore_ascii_case(b"USERPROFILE") {
+                            snap.userprofile = Some(v_os.to_string_lossy().into_owned());
+                        } else if kb.eq_ignore_ascii_case(b"HTTPS_PROXY") {
+                            snap.https_proxy = Some(v_os.to_string_lossy().into_owned());
+                        }
+                    }
+                    _ => {}
                 }
             } else {
                 match kb {
@@ -882,62 +901,103 @@ impl ProcessEnvSnapshot {
             }
         }
         if npm_config_vars.len() > 1 {
-            npm_config_vars.sort_by(|a, b| a.0.cmp(&b.0));
+            // Preserve sort stability for duplicate keys if any; also remap indices only if sorted.
+            let mut indexed: Vec<(usize, (String, String))> =
+                npm_config_vars.into_iter().enumerate().collect();
+            indexed.sort_by(|a, b| a.1 .0.cmp(&b.1 .0));
+            let mut remap = vec![0usize; indexed.len()];
+            let mut sorted = Vec::with_capacity(indexed.len());
+            for (new_idx, (old_idx, pair)) in indexed.into_iter().enumerate() {
+                remap[old_idx] = new_idx;
+                sorted.push(pair);
+            }
+            for slot in [
+                &mut snap.npm_config_builtinconfig,
+                &mut snap.npm_config_globalconfig,
+                &mut snap.npm_config_userconfig,
+                &mut snap.npm_config_prefix,
+                &mut snap.npm_config_builtinconfig_upper,
+                &mut snap.npm_config_globalconfig_upper,
+                &mut snap.npm_config_userconfig_upper,
+                &mut snap.npm_config_prefix_upper,
+            ] {
+                if let Some(old_idx) = *slot {
+                    *slot = Some(remap[old_idx]);
+                }
+            }
+            npm_config_vars = sorted;
         }
         (snap, npm_config_vars)
     }
 
-    fn get(&self, name: &str) -> Option<String> {
+    fn get_cow<'a>(
+        &'a self,
+        name: &str,
+        vars: &'a [(String, String)],
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let borrow_var = |idx: Option<usize>| {
+            idx.and_then(|i| vars.get(i))
+                .map(|(_, v)| std::borrow::Cow::Borrowed(v.as_str()))
+        };
         if cfg!(windows) {
             if name.eq_ignore_ascii_case("npm_config_builtinconfig") {
-                return self.npm_config_builtinconfig.clone();
+                return borrow_var(self.npm_config_builtinconfig);
             } else if name.eq_ignore_ascii_case("npm_config_globalconfig") {
-                return self.npm_config_globalconfig.clone();
+                return borrow_var(self.npm_config_globalconfig);
             } else if name.eq_ignore_ascii_case("npm_config_userconfig") {
-                return self.npm_config_userconfig.clone();
+                return borrow_var(self.npm_config_userconfig);
             } else if name.eq_ignore_ascii_case("npm_config_prefix") {
-                return self.npm_config_prefix.clone();
+                return borrow_var(self.npm_config_prefix);
             } else if name.eq_ignore_ascii_case("PREFIX") {
-                return self.prefix.clone();
+                return self.prefix.as_deref().map(std::borrow::Cow::Borrowed);
             } else if name.eq_ignore_ascii_case("APPDATA") {
-                return self.appdata.clone();
+                return self.appdata.as_deref().map(std::borrow::Cow::Borrowed);
             } else if name.eq_ignore_ascii_case("USERPROFILE") {
-                return self.userprofile.clone();
+                return self.userprofile.as_deref().map(std::borrow::Cow::Borrowed);
             } else if name.eq_ignore_ascii_case("HOME") {
-                return self.home.clone();
+                return self.home.as_deref().map(std::borrow::Cow::Borrowed);
             } else if name.eq_ignore_ascii_case("USERCONFIG") {
-                return self.userconfig.clone();
+                return self.userconfig.as_deref().map(std::borrow::Cow::Borrowed);
             } else if name.eq_ignore_ascii_case("HTTPS_PROXY") {
-                return self.https_proxy.clone();
+                return self.https_proxy.as_deref().map(std::borrow::Cow::Borrowed);
             } else if name.eq_ignore_ascii_case("HTTP_PROXY") {
-                return self.http_proxy.clone();
+                return self.http_proxy.as_deref().map(std::borrow::Cow::Borrowed);
             } else if name.eq_ignore_ascii_case("NO_PROXY") {
-                return self.no_proxy.clone();
+                return self.no_proxy.as_deref().map(std::borrow::Cow::Borrowed);
             }
-            return env::var(name).ok();
+            return env::var(name).ok().map(std::borrow::Cow::Owned);
         }
 
         match name {
-            "npm_config_builtinconfig" => self.npm_config_builtinconfig.clone(),
-            "NPM_CONFIG_BUILTINCONFIG" => self.npm_config_builtinconfig_upper.clone(),
-            "npm_config_globalconfig" => self.npm_config_globalconfig.clone(),
-            "NPM_CONFIG_GLOBALCONFIG" => self.npm_config_globalconfig_upper.clone(),
-            "npm_config_userconfig" => self.npm_config_userconfig.clone(),
-            "NPM_CONFIG_USERCONFIG" => self.npm_config_userconfig_upper.clone(),
-            "npm_config_prefix" => self.npm_config_prefix.clone(),
-            "NPM_CONFIG_PREFIX" => self.npm_config_prefix_upper.clone(),
-            "PREFIX" => self.prefix.clone(),
-            "APPDATA" => self.appdata.clone(),
-            "USERPROFILE" => self.userprofile.clone(),
-            "HOME" => self.home.clone(),
-            "USERCONFIG" => self.userconfig.clone(),
-            "HTTPS_PROXY" => self.https_proxy.clone(),
-            "https_proxy" => self.https_proxy_lower.clone(),
-            "HTTP_PROXY" => self.http_proxy.clone(),
-            "http_proxy" => self.http_proxy_lower.clone(),
-            "NO_PROXY" => self.no_proxy.clone(),
-            "no_proxy" => self.no_proxy_lower.clone(),
-            _ => env::var(name).ok(),
+            "npm_config_builtinconfig" => borrow_var(self.npm_config_builtinconfig),
+            "NPM_CONFIG_BUILTINCONFIG" => borrow_var(self.npm_config_builtinconfig_upper),
+            "npm_config_globalconfig" => borrow_var(self.npm_config_globalconfig),
+            "NPM_CONFIG_GLOBALCONFIG" => borrow_var(self.npm_config_globalconfig_upper),
+            "npm_config_userconfig" => borrow_var(self.npm_config_userconfig),
+            "NPM_CONFIG_USERCONFIG" => borrow_var(self.npm_config_userconfig_upper),
+            "npm_config_prefix" => borrow_var(self.npm_config_prefix),
+            "NPM_CONFIG_PREFIX" => borrow_var(self.npm_config_prefix_upper),
+            "PREFIX" => self.prefix.as_deref().map(std::borrow::Cow::Borrowed),
+            "APPDATA" => self.appdata.as_deref().map(std::borrow::Cow::Borrowed),
+            "USERPROFILE" => self.userprofile.as_deref().map(std::borrow::Cow::Borrowed),
+            "HOME" => self.home.as_deref().map(std::borrow::Cow::Borrowed),
+            "USERCONFIG" => self.userconfig.as_deref().map(std::borrow::Cow::Borrowed),
+            "HTTPS_PROXY" => self.https_proxy.as_deref().map(std::borrow::Cow::Borrowed),
+            "https_proxy" => self
+                .https_proxy_lower
+                .as_deref()
+                .map(std::borrow::Cow::Borrowed),
+            "HTTP_PROXY" => self.http_proxy.as_deref().map(std::borrow::Cow::Borrowed),
+            "http_proxy" => self
+                .http_proxy_lower
+                .as_deref()
+                .map(std::borrow::Cow::Borrowed),
+            "NO_PROXY" => self.no_proxy.as_deref().map(std::borrow::Cow::Borrowed),
+            "no_proxy" => self
+                .no_proxy_lower
+                .as_deref()
+                .map(std::borrow::Cow::Borrowed),
+            _ => env::var(name).ok().map(std::borrow::Cow::Owned),
         }
     }
 }
@@ -971,13 +1031,13 @@ fn apply_env_entry(
         env_layer_settings.insert(rest.to_string(), val_display);
         base_npmrc.set(rest, value)?;
     } else {
-        let dashed = normalize_env_or_cli_key(rest);
+        let dashed = normalize_env_or_cli_key_cow(rest);
         let val_display = if crate::npmrc::is_sensitive_credential_key(&dashed) {
             crate::npmrc::mask_credential(value)
         } else {
             value.to_string()
         };
-        if dashed != rest {
+        if dashed.as_ref() != rest {
             let _ = base_npmrc.set(rest, value);
         }
         if dashed == "no-proxy" || dashed == "no_proxy" {
@@ -986,12 +1046,40 @@ fn apply_env_entry(
             let _ = base_npmrc.set("no-proxy", value);
         }
         base_npmrc.set(&dashed, value)?;
-        env_layer_settings.insert(dashed, val_display);
+        env_layer_settings.insert(dashed.into_owned(), val_display);
     }
     Ok(())
 }
 
-fn normalize_env_or_cli_key(key: &str) -> String {
+fn normalize_cli_key_cow(clean_key: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = clean_key.as_bytes();
+    let needs_norm = bytes.iter().enumerate().any(|(i, &b)| {
+        b.is_ascii_uppercase() || (b == b'_' && i > 0)
+    });
+    if !needs_norm {
+        return std::borrow::Cow::Borrowed(clean_key);
+    }
+    let lower_clean = clean_key.to_ascii_lowercase();
+    let (prefix, body) = if let Some(stripped) = lower_clean.strip_prefix('_') {
+        ("_", stripped)
+    } else {
+        ("", lower_clean.as_str())
+    };
+    std::borrow::Cow::Owned(format!("{prefix}{}", body.replace('_', "-")))
+}
+
+fn normalize_env_or_cli_key_cow(key: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() {
+        return std::borrow::Cow::Borrowed(key);
+    }
+    let needs_norm = bytes[0].is_ascii_uppercase()
+        || bytes[1..]
+            .iter()
+            .any(|&b| b.is_ascii_uppercase() || b == b'_');
+    if !needs_norm {
+        return std::borrow::Cow::Borrowed(key);
+    }
     let mut out = String::with_capacity(key.len());
     let mut chars = key.chars();
     if let Some(first) = chars.next() {
@@ -1001,7 +1089,7 @@ fn normalize_env_or_cli_key(key: &str) -> String {
             out.push(if lc == '_' { '-' } else { lc });
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 #[derive(serde::Deserialize)]
@@ -1102,30 +1190,41 @@ fn matches_workspace_patterns_lexical(rel: &Path, patterns: &[String]) -> Option
     Some(false)
 }
 
-fn find_workspace_root_up_to(project_dir: &Path, stop_at: Option<&Path>) -> Option<PathBuf> {
-    if !project_dir.join("package.json").is_file() {
-        return None;
+fn find_workspace_root_up_to(
+    project_dir: &Path,
+    stop_at: Option<&Path>,
+    check_root_pkg: bool,
+) -> Option<PathBuf> {
+    let mut probe = project_dir.to_path_buf();
+    if check_root_pkg {
+        probe.push("package.json");
+        let is_pkg = probe.is_file();
+        probe.pop();
+        if !is_pkg {
+            return None;
+        }
     }
     let mut project_dir_canon: Option<PathBuf> = None;
-    let mut current = project_dir.parent();
-    while let Some(dir) = current {
-        let pkg_json = dir.join("package.json");
-        if let Some(patterns) = read_workspace_patterns(&pkg_json) {
-            if let Ok(rel) = project_dir.strip_prefix(dir) {
+    while probe.pop() {
+        probe.push("package.json");
+        let patterns_opt = read_workspace_patterns(&probe);
+        probe.pop();
+        if let Some(patterns) = patterns_opt {
+            if let Ok(rel) = project_dir.strip_prefix(&probe) {
                 if matches_workspace_patterns_lexical(rel, &patterns) == Some(true) {
-                    return Some(dir.to_path_buf());
+                    return Some(probe);
                 }
             }
-            if let Ok(member_dirs) = rnpm_core::workspace::match_glob_patterns(dir, &patterns) {
+            if let Ok(member_dirs) = rnpm_core::workspace::match_glob_patterns(&probe, &patterns) {
                 for member_dir in &member_dirs {
                     let rel_matches = member_dir
-                        .strip_prefix(dir)
+                        .strip_prefix(&probe)
                         .ok()
                         .is_some_and(|rel| !rel.as_os_str().is_empty() && project_dir.ends_with(rel));
                     if (*member_dir == project_dir || rel_matches)
                         && member_dir.join("package.json").is_file()
                     {
-                        return Some(dir.to_path_buf());
+                        return Some(probe);
                     }
                 }
                 let target_canon = project_dir_canon.get_or_insert_with(|| {
@@ -1139,45 +1238,50 @@ fn find_workspace_root_up_to(project_dir: &Path, stop_at: Option<&Path>) -> Opti
                             .canonicalize()
                             .unwrap_or_else(|_| member_dir.clone());
                         if &member_canon == target_canon {
-                            return Some(dir.to_path_buf());
+                            return Some(probe);
                         }
                     }
                 }
             }
         }
-        if stop_at == Some(dir) {
+        if stop_at == Some(probe.as_path()) {
             break;
         }
-        current = dir.parent();
     }
     None
 }
 
 fn find_workspace_root_with_npmrc(project_dir: &Path) -> Option<PathBuf> {
-    if !project_dir.join("package.json").is_file() {
+    let mut probe = project_dir.to_path_buf();
+    probe.push("package.json");
+    let has_root_pkg = probe.is_file();
+    probe.pop();
+    if !has_root_pkg {
         return None;
     }
     // A workspace root must have both `package.json` and `.npmrc`, so ignore
     // standalone ancestor `.npmrc` files (such as `~/.npmrc`) when bounding search.
-    let mut highest_npmrc_dir = None;
-    let mut current = project_dir.parent();
-    while let Some(dir) = current {
-        if dir.join(".npmrc").is_file() && dir.join("package.json").is_file() {
-            highest_npmrc_dir = Some(dir);
+    let mut highest_npmrc_dir: Option<PathBuf> = None;
+    while probe.pop() {
+        probe.push(".npmrc");
+        let has_npmrc = probe.is_file();
+        probe.pop();
+        if has_npmrc {
+            probe.push("package.json");
+            let has_pkg = probe.is_file();
+            probe.pop();
+            if has_pkg {
+                highest_npmrc_dir = Some(probe.clone());
+            }
         }
-        current = dir.parent();
     }
     let stop_at = highest_npmrc_dir?;
-    let ws_root = find_workspace_root_up_to(project_dir, Some(stop_at))?;
-    if ws_root.join(".npmrc").is_file() {
-        Some(ws_root)
-    } else {
-        None
-    }
+    let ws_root = find_workspace_root_up_to(project_dir, Some(&stop_at), false)?;
+    (ws_root == stop_at || ws_root.join(".npmrc").is_file()).then_some(ws_root)
 }
 
 pub fn find_workspace_root(project_dir: &Path) -> Option<PathBuf> {
-    find_workspace_root_up_to(project_dir, None)
+    find_workspace_root_up_to(project_dir, None, true)
 }
 
 pub fn find_global_npmrc() -> Option<PathBuf> {
@@ -1205,26 +1309,41 @@ where
 }
 
 pub fn find_user_npmrc() -> Option<PathBuf> {
-    find_user_npmrc_with_env(|var_name| env::var(var_name).ok())
+    find_user_npmrc_with_env_cow(
+        |var_name| env::var(var_name).ok().map(std::borrow::Cow::Owned),
+        cfg!(windows),
+    )
 }
 
 pub fn find_user_npmrc_with_env<LookupFn>(lookup: LookupFn) -> Option<PathBuf>
 where
     LookupFn: Fn(&str) -> Option<String>,
 {
-    if let Some(userconfig) = lookup("npm_config_userconfig")
-        .or_else(|| lookup("NPM_CONFIG_USERCONFIG"))
-        .or_else(|| lookup("USERCONFIG"))
-    {
-        return Some(PathBuf::from(userconfig));
+    find_user_npmrc_with_env_cow(|var| lookup(var).map(std::borrow::Cow::Owned), false)
+}
+
+fn find_user_npmrc_with_env_cow<'e, LookupFn>(
+    lookup: LookupFn,
+    allow_single_case_ci: bool,
+) -> Option<PathBuf>
+where
+    LookupFn: Fn(&str) -> Option<std::borrow::Cow<'e, str>>,
+{
+    let userconfig = if allow_single_case_ci {
+        lookup("npm_config_userconfig").or_else(|| lookup("USERCONFIG"))
+    } else {
+        lookup("npm_config_userconfig")
+            .or_else(|| lookup("NPM_CONFIG_USERCONFIG"))
+            .or_else(|| lookup("USERCONFIG"))
+    };
+    if let Some(userconfig) = userconfig {
+        return Some(PathBuf::from(userconfig.as_ref()));
     }
     if let Some(userprofile) = lookup("USERPROFILE") {
-        let path = PathBuf::from(userprofile).join(".npmrc");
-        return Some(path);
+        return Some(PathBuf::from(userprofile.as_ref()).join(".npmrc"));
     }
     if let Some(home) = lookup("HOME") {
-        let path = PathBuf::from(home).join(".npmrc");
-        return Some(path);
+        return Some(PathBuf::from(home.as_ref()).join(".npmrc"));
     }
     None
 }
@@ -1288,7 +1407,10 @@ impl ConfigDetailed {
 
 /// Resolves the global installation prefix path according to environment and platform defaults.
 pub fn find_global_prefix() -> PathBuf {
-    find_global_prefix_with_env(|var_name| env::var(var_name).ok())
+    find_global_prefix_with_env_cow(
+        |var_name| env::var(var_name).ok().map(std::borrow::Cow::Owned),
+        cfg!(windows),
+    )
 }
 
 /// Resolves the global installation prefix path with a custom environment lookup function.
@@ -1296,20 +1418,34 @@ pub fn find_global_prefix_with_env<LookupFn>(lookup: LookupFn) -> PathBuf
 where
     LookupFn: Fn(&str) -> Option<String>,
 {
-    if let Some(prefix) = lookup("NPM_CONFIG_PREFIX")
-        .or_else(|| lookup("npm_config_prefix"))
-        .or_else(|| lookup("PREFIX"))
-    {
-        return PathBuf::from(prefix);
+    find_global_prefix_with_env_cow(|var| lookup(var).map(std::borrow::Cow::Owned), false)
+}
+
+fn find_global_prefix_with_env_cow<'e, LookupFn>(
+    lookup: LookupFn,
+    allow_single_case_ci: bool,
+) -> PathBuf
+where
+    LookupFn: Fn(&str) -> Option<std::borrow::Cow<'e, str>>,
+{
+    let prefix = if allow_single_case_ci {
+        lookup("NPM_CONFIG_PREFIX").or_else(|| lookup("PREFIX"))
+    } else {
+        lookup("NPM_CONFIG_PREFIX")
+            .or_else(|| lookup("npm_config_prefix"))
+            .or_else(|| lookup("PREFIX"))
+    };
+    if let Some(prefix) = prefix {
+        return PathBuf::from(prefix.as_ref());
     }
 
     #[cfg(windows)]
     {
         if let Some(appdata) = lookup("APPDATA") {
-            return PathBuf::from(appdata).join("npm");
+            return PathBuf::from(appdata.as_ref()).join("npm");
         }
         if let Some(userprofile) = lookup("USERPROFILE") {
-            return PathBuf::from(userprofile)
+            return PathBuf::from(userprofile.as_ref())
                 .join("AppData")
                 .join("Roaming")
                 .join("npm");

@@ -289,6 +289,35 @@ async fn test_offline_missing_packument_returns_enotcached() {
         0,
         "Offline missing packument must make 0 HTTP requests"
     );
+
+    // Regression guard: a registry URL containing "404" (such as an ephemeral port
+    // like :40404 or package name containing "404") must never be misclassified as
+    // HTTP 404 and lose ENOTCACHED in offline mode.
+    let tmp_404 = tempfile::tempdir().unwrap();
+    let proj_404 = tmp_404.path().join("proj");
+    let cache_404 = tmp_404.path().join("cache");
+    std::fs::create_dir_all(&proj_404).unwrap();
+    std::fs::create_dir_all(&cache_404).unwrap();
+    std::fs::write(
+        proj_404.join("package.json"),
+        r#"{"name":"test-app-404","dependencies":{"missing-404-dep":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    let opts_404 = InstallOptions {
+        project_dir: proj_404,
+        registry_url: Some("http://127.0.0.1:40404".to_string()),
+        cache_dir: Some(cache_404),
+        config_override: Some(test_config()),
+        offline: true,
+        ignore_scripts: true,
+        ..Default::default()
+    };
+    let mut inst_404 = Installer::new(opts_404).unwrap();
+    let err_404 = inst_404.run().await.unwrap_err().to_string();
+    assert!(
+        err_404.contains("ENOTCACHED") && err_404.contains("only-if-cached"),
+        "Offline miss with 404 in URL/package must still report ENOTCACHED: {err_404}"
+    );
 }
 
 /// 3. Test prefer-offline uses cached packument and tarball without hitting the network:

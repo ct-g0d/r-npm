@@ -1880,3 +1880,54 @@ fn test_release_age_glob_linear_performance_on_adversarial_patterns() {
     );
 }
 
+#[test]
+fn test_case_sensitive_env_vars_lookup_for_prefix_and_userconfig() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix_dir = dir.path().join("custom-prefix");
+    let etc_dir = prefix_dir.join("etc");
+    std::fs::create_dir_all(&etc_dir).unwrap();
+    let global_npmrc = etc_dir.join("npmrc");
+    std::fs::write(&global_npmrc, "registry=https://global-from-lower-prefix.example/\n").unwrap();
+
+    let user_npmrc = dir.path().join("upper-user.npmrc");
+    std::fs::write(&user_npmrc, "fetch-retries=9\n").unwrap();
+
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "npm_config_prefix".to_string(),
+        prefix_dir.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "NPM_CONFIG_USERCONFIG".to_string(),
+        user_npmrc.to_string_lossy().into_owned(),
+    );
+
+    assert_eq!(
+        crate::find_global_prefix_with_env(|k| env.get(k).cloned()),
+        prefix_dir
+    );
+    assert_eq!(
+        crate::find_user_npmrc_with_env(|k| env.get(k).cloned()),
+        Some(user_npmrc.clone())
+    );
+
+    let detailed = Config::load_detailed(
+        ConfigOptions::new()
+            .project_dir(dir.path())
+            .builtin_config(std::path::PathBuf::from("false"))
+            .cli_overrides(std::collections::BTreeMap::new())
+            .env_vars(env),
+    )
+    .unwrap();
+
+    assert_eq!(detailed.global_prefix, prefix_dir);
+    assert_eq!(
+        detailed.effective.get("registry").map(String::as_str),
+        Some("https://global-from-lower-prefix.example/")
+    );
+    assert_eq!(
+        detailed.effective.get("fetch-retries").map(String::as_str),
+        Some("9")
+    );
+}
+

@@ -13,8 +13,9 @@ use crate::fast_util::{
 };
 use crate::graph::{DependencyEdge, DependencyGraph, DependencyType, Node, NodeFlags};
 use crate::hoisting::{
-    cached_parse_package_target, cached_target_rc, cached_version_rc,
-    determine_placement_with_peers_parsed, parsed_version_satisfies_target, PlacementDecision,
+    cached_parse_package_target, cached_target_rc, cached_target_with_cache, cached_version_rc,
+    determine_placement_with_peers_cached, parsed_version_satisfies_target, PlacementDecision,
+    SolverTargetCache,
 };
 use crate::overrides::Overrides;
 use crate::platform::Platform;
@@ -103,25 +104,20 @@ struct HeapTask {
 }
 
 #[inline]
-fn cmp_resolve_task(a: &ResolveTask, b: &ResolveTask, interner: &StringInterner) -> std::cmp::Ordering {
-    let cmp_parent = if a.parent_location == b.parent_location {
+fn cmp_sym_arborist(a: SymId, b: SymId, interner: &StringInterner) -> std::cmp::Ordering {
+    if a == b {
         std::cmp::Ordering::Equal
+    } else if interner.is_all_lower(a) && interner.is_all_lower(b) {
+        interner.get(a).cmp(interner.get(b))
     } else {
-        arborist_compare(
-            interner.get(a.parent_location),
-            interner.get(b.parent_location),
-        )
-    };
-    cmp_parent.then_with(|| {
-        if a.install_name == b.install_name {
-            std::cmp::Ordering::Equal
-        } else {
-            arborist_compare(
-                interner.get(a.install_name),
-                interner.get(b.install_name),
-            )
-        }
-    })
+        arborist_compare(interner.get(a), interner.get(b))
+    }
+}
+
+#[inline]
+fn cmp_resolve_task(a: &ResolveTask, b: &ResolveTask, interner: &StringInterner) -> std::cmp::Ordering {
+    cmp_sym_arborist(a.parent_location, b.parent_location, interner)
+        .then_with(|| cmp_sym_arborist(a.install_name, b.install_name, interner))
 }
 
 #[inline]
@@ -484,6 +480,10 @@ pub struct Solver<'a, P: PackageMetadataProvider> {
     preplaced: FastSet<(SymId, SymId)>,
     /// Per-`raw_spec` `SymId` parsed target cache to avoid TLS/RefCell/Range clones on repeated specs.
     target_cache: Vec<Option<Arc<PackageTarget>>>,
+    /// Per-solver parsed `PackageTarget` cache used by hoisting checks and peer advisories.
+    hoist_target_cache: SolverTargetCache,
+    /// Reusable buffer for collecting child dependency tasks across `process_task` calls.
+    scratch_child_tasks: Vec<ResolveTask>,
     /// Tracks whether any pass mutated `self.graph` without updating all 7 secondary maps.
     indices_dirty: bool,
     /// Per-package distinct placed `(version_str, parsed_version, live_count)` summary for `prefer_dedupe`.
@@ -562,6 +562,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             deferred_optional_peers: fast_map_with_capacity(16),
             preplaced: fast_set_with_capacity(16),
             target_cache: Vec::new(),
+            hoist_target_cache: fast_map_with_capacity(256),
+            scratch_child_tasks: Vec::with_capacity(32),
             indices_dirty: false,
             dedupe_ver_counts: FastMap::default(),
             dedupe_cache_dirty: false,
@@ -662,15 +664,19 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         name: &str,
         version: Option<&str>,
     ) -> u32 {
-        let spec_sym = match version {
-            Some(ver) if !ver.is_empty() => {
-                let mut buf = String::with_capacity(name.len() + 1 + ver.len());
-                buf.push_str(name);
-                buf.push('@');
-                buf.push_str(ver);
-                self.strings.intern_owned(buf)
+        let spec_sym = if self.overrides.rules.is_empty() {
+            name_sym
+        } else {
+            match version {
+                Some(ver) if !ver.is_empty() => {
+                    let mut buf = String::with_capacity(name.len() + 1 + ver.len());
+                    buf.push_str(name);
+                    buf.push('@');
+                    buf.push_str(ver);
+                    self.strings.intern_owned(buf)
+                }
+                _ => name_sym,
             }
-            _ => name_sym,
         };
         self.ancestor_arena
             .push_with_spec(parent, name_sym, spec_sym)
@@ -1918,7 +1924,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             .rsplit_once("/node_modules/")
             .map(|(scope, _)| scope)
             .unwrap_or("");
-        let mut peer_advisories: Vec<std::rc::Rc<PackageTarget>> = if is_peer {
+        let mut peer_advisories: Vec<Arc<PackageTarget>> = if is_peer {
             let mut advisories = Vec::new();
             if self.graph.has_dep_index() {
                 if let Some(locs) = self.graph.nodes_for_dep(&dep_spec.install_name) {
@@ -1937,7 +1943,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                             {
                                 if let Some(spec) = node.peer_dependencies.get(&dep_spec.install_name)
                                 {
-                                    if let Some(target) = crate::hoisting::cached_target_rc(spec) {
+                                    if let Some(target) = cached_target_with_cache(
+                                        Some(&mut self.hoist_target_cache),
+                                        spec,
+                                    ) {
                                         advisories.push(target);
                                     }
                                 }
@@ -1959,7 +1968,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                             .is_some_and(|meta| meta.optional)
                     {
                         if let Some(spec) = node.peer_dependencies.get(&dep_spec.install_name) {
-                            if let Some(target) = crate::hoisting::cached_target_rc(spec) {
+                            if let Some(target) = cached_target_with_cache(
+                                Some(&mut self.hoist_target_cache),
+                                spec,
+                            ) {
                                 advisories.push(target);
                             }
                         }
@@ -1998,7 +2010,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                     })
                                     .or_else(|| source.dependencies.get(&dep_spec.install_name))
                                 {
-                                    if let Some(target) = crate::hoisting::cached_target_rc(spec) {
+                                    if let Some(target) = cached_target_with_cache(
+                                        Some(&mut self.hoist_target_cache),
+                                        spec,
+                                    ) {
                                         peer_advisories.push(target);
                                     }
                                 }
@@ -2026,7 +2041,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                 .or_else(|| source.optional_dependencies.get(&dep_spec.install_name))
                                 .or_else(|| source.dependencies.get(&dep_spec.install_name))
                             {
-                                if let Some(target) = crate::hoisting::cached_target_rc(spec) {
+                                if let Some(target) = cached_target_with_cache(
+                                    Some(&mut self.hoist_target_cache),
+                                    spec,
+                                ) {
                                     peer_advisories.push(target);
                                 }
                             }
@@ -2036,7 +2054,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             }
         }
         if task.advisory != NO_SYM {
-            if let Some(target) = crate::hoisting::cached_target_rc(self.strings.get(task.advisory))
+            let advisory_str = self.strings.get(task.advisory);
+            if let Some(target) =
+                cached_target_with_cache(Some(&mut self.hoist_target_cache), advisory_str)
             {
                 peer_advisories.push(target);
             }
@@ -2392,7 +2412,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         } else {
             Version::parse(&chosen_version.version).ok()
         };
-        let mut placement = determine_placement_with_peers_parsed(
+        let mut placement = determine_placement_with_peers_cached(
             &self.graph,
             placement_parent,
             &dep_spec.install_name,
@@ -2407,6 +2427,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             chosen_version.dist_integrity.as_deref(),
             is_peer,
             self.options.install_strategy,
+            Some(&mut self.hoist_target_cache),
         );
 
         let is_unlocked = (!self.options.unlocked_packages.is_empty()
@@ -2739,7 +2760,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 };
 
                 // Collect child dependencies without intermediate String clones whenever possible.
-                let mut child_tasks: Vec<ResolveTask> = Vec::with_capacity(
+                let mut child_tasks = std::mem::take(&mut self.scratch_child_tasks);
+                child_tasks.clear();
+                child_tasks.reserve(
                     chosen_version.dependencies.len()
                         + chosen_version.optional_dependencies.len()
                         + if has_peers {
@@ -2871,6 +2894,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 let peer_tasks = if !has_peers {
                     self.queue
                         .push_sorted_sibling_batch(&child_tasks, &self.strings);
+                    child_tasks.clear();
+                    self.scratch_child_tasks = child_tasks;
                     Vec::new()
                 } else {
                     let peer_scope = target_loc
@@ -2881,7 +2906,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     let mut batch_tasks = Vec::with_capacity(child_tasks.len());
                     let mut peer_tasks = Vec::new();
                     let mut loc_buf = String::with_capacity(peer_scope.len() + 48);
-                    for child_task in child_tasks {
+                    for child_task in child_tasks.drain(..) {
                         let is_peer_child = matches!(
                             child_task.dep_type,
                             DependencyType::Peer | DependencyType::PeerOptional
@@ -3020,6 +3045,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                             batch_tasks.push(child_task);
                         }
                     }
+                    self.scratch_child_tasks = child_tasks;
                     self.queue
                         .push_sorted_sibling_batch(&batch_tasks, &self.strings);
                     peer_tasks
@@ -3336,6 +3362,12 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         install_name: &str,
         target: &PackageTarget,
     ) {
+        let Some(locs) = self.graph.nodes_for_install(install_name) else {
+            return;
+        };
+        if locs.len() <= 1 {
+            return;
+        }
         let Some(root_node) = self.graph.nodes.get(root_location) else {
             return;
         };
@@ -3344,14 +3376,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         {
             return;
         }
-        let root_snapshot = root_node.clone();
 
-        let Some(locs) = self.graph.nodes_for_install(install_name) else {
-            return;
-        };
-        if locs.len() <= 1 {
-            return;
-        }
         let raw_candidates: Vec<String> = locs
             .iter()
             .filter(|location| {
@@ -3372,6 +3397,11 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             return;
         }
 
+        let root_name = root_node.name.clone();
+        let root_version = root_node.version.clone();
+        let root_parsed = root_node.parsed_version.clone();
+        let root_resolved = root_node.resolved.clone();
+
         // Verify the new root occupant satisfies ALL incoming edges targeting each nested
         // candidate and that no intermediate node would shadow root_location after removal.
         let mut approved_candidates: Vec<String> = Vec::with_capacity(raw_candidates.len());
@@ -3383,17 +3413,37 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     if edge.to_location != candidate {
                         continue;
                     }
-                    let Ok(edge_spec) = DependencySpec::parse(&edge.install_name, &edge.spec)
-                    else {
-                        safe = false;
-                        break;
+                    let edge_satisfies = if !edge.spec.trim_start().starts_with("npm:") {
+                        let Some(edge_target) =
+                            cached_target_with_cache(Some(&mut self.hoist_target_cache), &edge.spec)
+                        else {
+                            safe = false;
+                            break;
+                        };
+                        edge.install_name == root_name
+                            && crate::hoisting::node_fields_satisfy_target(
+                                &root_name,
+                                &root_version,
+                                root_parsed.as_ref(),
+                                root_resolved.as_deref(),
+                                &edge_target,
+                            )
+                    } else {
+                        let Ok(edge_spec) = DependencySpec::parse(&edge.install_name, &edge.spec)
+                        else {
+                            safe = false;
+                            break;
+                        };
+                        edge_spec.package_name == root_name
+                            && crate::hoisting::node_fields_satisfy_target(
+                                &root_name,
+                                &root_version,
+                                root_parsed.as_ref(),
+                                root_resolved.as_deref(),
+                                &edge_spec.target,
+                            )
                     };
-                    if edge_spec.package_name != root_snapshot.name
-                        || !crate::hoisting::node_satisfies_target(
-                            &root_snapshot,
-                            &edge_spec.target,
-                        )
-                    {
+                    if !edge_satisfies {
                         safe = false;
                         break;
                     }
@@ -3401,8 +3451,14 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         if scope.is_empty() {
                             break;
                         }
-                        let at_scope = format!("{scope}/node_modules/{install_name}");
-                        if at_scope != candidate && self.graph.nodes.contains_key(&at_scope) {
+                        let shadowed = crate::hoisting::with_scoped_path(
+                            scope,
+                            install_name,
+                            |at_scope| {
+                                at_scope != candidate && self.graph.nodes.contains_key(at_scope)
+                            },
+                        );
+                        if shadowed {
                             safe = false;
                             break;
                         }
@@ -4058,7 +4114,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         pkg_name: &str,
         meta: &'b CachedPackageMeta,
         target: &PackageTarget,
-        advisories: &[std::rc::Rc<PackageTarget>],
+        advisories: &[Arc<PackageTarget>],
     ) -> Option<&'b PackageVersionMetadata> {
         self.select_version_idx_cached(
             parent_location,
@@ -4078,7 +4134,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         pkg_name: &str,
         meta: &CachedPackageMeta,
         target: &PackageTarget,
-        advisories: &[std::rc::Rc<PackageTarget>],
+        advisories: &[Arc<PackageTarget>],
     ) -> Option<usize> {
         let is_unlocked = (!self.options.unlocked_packages.is_empty()
             && (self.options.unlocked_packages.contains(install_name)
@@ -4127,8 +4183,30 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
 
         match target {
             PackageTarget::Version(expected) => {
-                let v_str = expected.to_string();
-                if let Some(idx) = meta.get_idx_by_key(&v_str) {
+                let fast_idx = if expected.prerelease.is_empty() && expected.build.is_empty() {
+                    use std::io::Write;
+                    let mut buf = [0u8; 64];
+                    let mut cur = std::io::Cursor::new(&mut buf[..]);
+                    if write!(
+                        cur,
+                        "{}.{}.{}",
+                        expected.major, expected.minor, expected.patch
+                    )
+                    .is_ok()
+                    {
+                        let len = cur.position() as usize;
+                        // SAFETY: digits and '.' are valid UTF-8.
+                        let v_str = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+                        meta.get_idx_by_key(v_str)
+                    } else {
+                        let v_str = expected.to_string();
+                        meta.get_idx_by_key(&v_str)
+                    }
+                } else {
+                    let v_str = expected.to_string();
+                    meta.get_idx_by_key(&v_str)
+                };
+                if let Some(idx) = fast_idx {
                     Some(idx)
                 } else {
                     meta.descending
