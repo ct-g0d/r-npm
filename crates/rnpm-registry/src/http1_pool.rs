@@ -3,7 +3,7 @@ use crate::network_errors::format_io_error;
 use flate2::read::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use reqwest::header::HeaderMap;
 use reqwest::{Method, StatusCode};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{ErrorKind, Read, Write as _};
 use std::net::{IpAddr, SocketAddr};
@@ -14,18 +14,56 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use url::{Host, Url};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const STACK_HEAD_BUF: usize = 4096;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
+const CHUNK_SCRATCH_CAP: usize = 64 * 1024;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const POOL_SHARDS: usize = 16;
+const MAX_SHARD_IDLE_CONNS: usize = 64;
 const HOT_CHECKOUT_PROBE_AGE: Duration = Duration::from_millis(50);
 
 struct IdleConn {
     stream: TcpStream,
     last_used: Instant,
+    seq: u64,
+}
+
+struct PoolShard {
+    by_host: HashMap<String, VecDeque<IdleConn>>,
+    fifo_order: VecDeque<(u64, String)>,
+    total_idle: usize,
+    next_seq: u64,
+}
+
+impl PoolShard {
+    fn new() -> Self {
+        Self {
+            by_host: HashMap::new(),
+            fifo_order: VecDeque::new(),
+            total_idle: 0,
+            next_seq: 0,
+        }
+    }
+
+    fn compact_fifo_order(&mut self) {
+        if self.total_idle == 0 {
+            self.fifo_order.clear();
+            return;
+        }
+        let mut live: Vec<(u64, String)> = Vec::with_capacity(self.total_idle);
+        for (k, list) in &self.by_host {
+            for c in list {
+                live.push((c.seq, k.clone()));
+            }
+        }
+        live.sort_unstable_by_key(|(seq, _)| *seq);
+        self.fifo_order = live.into();
+    }
 }
 
 struct DnsCacheEntry {
@@ -33,21 +71,75 @@ struct DnsCacheEntry {
     expires_at: Instant,
 }
 
+enum DnsFlightOutcome {
+    Resolved(Arc<[SocketAddr]>),
+    Failed { message: String },
+}
+
+struct DnsFlight {
+    notify: Notify,
+    outcome: Mutex<Option<DnsFlightOutcome>>,
+}
+
+impl DnsFlight {
+    fn new() -> Self {
+        Self {
+            notify: Notify::new(),
+            outcome: Mutex::new(None),
+        }
+    }
+}
+
+struct DnsState {
+    cache: HashMap<String, DnsCacheEntry>,
+    inflight: HashMap<String, Arc<DnsFlight>>,
+}
+
+impl DnsState {
+    fn new() -> Self {
+        Self {
+            cache: HashMap::new(),
+            inflight: HashMap::new(),
+        }
+    }
+}
+
+enum DnsFlightStep {
+    Cached(Arc<[SocketAddr]>),
+    Leader(Arc<DnsFlight>),
+    Wait(Arc<DnsFlight>),
+}
+
+struct DnsLeaderGuard<'a> {
+    pool: &'a Http1Pool,
+    key: String,
+    flight: Arc<DnsFlight>,
+    finished: bool,
+}
+
+impl Drop for DnsLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.pool.finish_dns_flight(&self.key, &self.flight, None);
+        }
+    }
+}
+
 pub(crate) struct Http1Pool {
-    shards: [Mutex<HashMap<String, Vec<IdleConn>>>; POOL_SHARDS],
-    dns_cache: Mutex<HashMap<String, DnsCacheEntry>>,
+    shards: [Mutex<PoolShard>; POOL_SHARDS],
+    dns: Mutex<DnsState>,
 }
 
 impl Http1Pool {
     pub(crate) fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
-            dns_cache: Mutex::new(HashMap::new()),
+            shards: std::array::from_fn(|_| Mutex::new(PoolShard::new())),
+            dns: Mutex::new(DnsState::new()),
         }
     }
 
     #[inline]
-    fn shard_for(&self, key: &str) -> &Mutex<HashMap<String, Vec<IdleConn>>> {
+    fn shard_for(&self, key: &str) -> &Mutex<PoolShard> {
         let mut h: u64 = 0xcbf29ce484222325;
         for &b in key.as_bytes() {
             h ^= b as u64;
@@ -62,29 +154,64 @@ impl Http1Pool {
         }
         let shard = self.shard_for(key);
         let now = Instant::now();
-        loop {
+        let mut to_drop: Vec<TcpStream> = Vec::new();
+        let result = loop {
             let candidate = {
                 let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
-                let list = guard.get_mut(key)?;
-                list.pop()?
+                let shard_ref = &mut *guard;
+                let back_expired = shard_ref
+                    .by_host
+                    .get(key)
+                    .and_then(|list| list.back())
+                    .is_some_and(|back| now.saturating_duration_since(back.last_used) >= idle_timeout);
+                let item = if back_expired {
+                    // Because sockets are inserted in chronological order under the lock, if the
+                    // newest socket (back) is expired then every socket for this host is expired;
+                    // drain them in this same lock acquisition and drop outside the lock.
+                    if let Some(mut list) = shard_ref.by_host.remove(key) {
+                        shard_ref.total_idle -= list.len();
+                        while let Some(c) = list.pop_front() {
+                            to_drop.push(c.stream);
+                        }
+                    }
+                    None
+                } else if let Some(list) = shard_ref.by_host.get_mut(key) {
+                    let popped = list.pop_back();
+                    if popped.is_some() {
+                        shard_ref.total_idle -= 1;
+                        if list.is_empty() {
+                            shard_ref.by_host.remove(key);
+                        }
+                    }
+                    popped
+                } else {
+                    None
+                };
+                if shard_ref.total_idle == 0 {
+                    shard_ref.fifo_order.clear();
+                }
+                item
+            };
+            let Some(candidate) = candidate else {
+                break None;
             };
             let age = now.saturating_duration_since(candidate.last_used);
-            if age >= idle_timeout {
-                continue;
-            }
             if age < HOT_CHECKOUT_PROBE_AGE {
-                return Some(candidate.stream);
+                break Some(candidate.stream);
             }
             let mut probe = [0u8; 1];
             match candidate.stream.try_read(&mut probe) {
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                    return Some(candidate.stream);
+                    break Some(candidate.stream);
                 }
                 _ => {
+                    to_drop.push(candidate.stream);
                     continue;
                 }
             }
-        }
+        };
+        drop(to_drop);
+        result
     }
 
     fn checkin(
@@ -94,95 +221,346 @@ impl Http1Pool {
         max_idle_per_host: usize,
         idle_timeout: Duration,
     ) {
-        const MAX_SHARD_IDLE_CONNS: usize = 64;
         if max_idle_per_host == 0 || idle_timeout.is_zero() {
             return;
         }
-        let now = Instant::now();
         let shard = self.shard_for(key);
-        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        let mut to_drop: Vec<TcpStream> = Vec::new();
 
-        // Proactively expire stale connections across the shard and drop empty buckets.
-        let mut total_idle = 0usize;
-        guard.retain(|_, list| {
-            list.retain(|c| now.saturating_duration_since(c.last_used) < idle_timeout);
-            total_idle += list.len();
-            !list.is_empty()
-        });
+        {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let shard_ref = &mut *guard;
+            let now = Instant::now();
 
-        // Enforce a hard shard-wide socket cap by evicting the oldest idle socket first.
-        while total_idle >= MAX_SHARD_IDLE_CONNS {
-            let oldest_key = guard
-                .iter()
-                .filter_map(|(k, list)| {
-                    list.iter()
-                        .enumerate()
-                        .min_by_key(|(_, c)| c.last_used)
-                        .map(|(idx, c)| (k.clone(), idx, c.last_used))
-                })
-                .min_by_key(|(_, _, t)| *t);
-            let Some((evict_key, idx, _)) = oldest_key else {
-                break;
+            // O(1) amortized expiration from the front of the shard-wide FIFO queue.
+            while let Some((front_seq, front_key)) = shard_ref.fifo_order.front() {
+                let front_seq = *front_seq;
+                let action = if let Some(list) = shard_ref.by_host.get(front_key) {
+                    match list.front() {
+                        Some(conn) if conn.seq == front_seq => {
+                            if now.saturating_duration_since(conn.last_used) >= idle_timeout {
+                                1u8 // expired live head
+                            } else {
+                                2u8 // newest-enough live head; stop scanning
+                            }
+                        }
+                        _ => 0u8, // tombstone (already checked out or evicted)
+                    }
+                } else {
+                    0u8
+                };
+
+                match action {
+                    0 => {
+                        shard_ref.fifo_order.pop_front();
+                    }
+                    1 => {
+                        let (_, evict_key) = shard_ref.fifo_order.pop_front().unwrap();
+                        if let Some(list) = shard_ref.by_host.get_mut(&evict_key) {
+                            if let Some(evicted) = list.pop_front() {
+                                shard_ref.total_idle -= 1;
+                                to_drop.push(evicted.stream);
+                            }
+                            if list.is_empty() {
+                                shard_ref.by_host.remove(&evict_key);
+                            }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            // Enforce per-host idle cap in O(1) by evicting oldest sockets from the front.
+            if let Some(list) = shard_ref.by_host.get_mut(key) {
+                while list.len() >= max_idle_per_host {
+                    if let Some(evicted) = list.pop_front() {
+                        shard_ref.total_idle -= 1;
+                        to_drop.push(evicted.stream);
+                    }
+                }
+            }
+
+            // Enforce hard shard-wide socket cap in O(1) amortized via FIFO order.
+            while shard_ref.total_idle >= MAX_SHARD_IDLE_CONNS {
+                let Some((front_seq, evict_key)) = shard_ref.fifo_order.pop_front() else {
+                    break;
+                };
+                if let Some(list) = shard_ref.by_host.get_mut(&evict_key) {
+                    if list.front().is_some_and(|c| c.seq == front_seq) {
+                        if let Some(evicted) = list.pop_front() {
+                            shard_ref.total_idle -= 1;
+                            to_drop.push(evicted.stream);
+                        }
+                        if list.is_empty() {
+                            shard_ref.by_host.remove(&evict_key);
+                        }
+                    }
+                }
+            }
+
+            let seq = shard_ref.next_seq;
+            shard_ref.next_seq = shard_ref.next_seq.wrapping_add(1);
+            let entry = IdleConn {
+                stream,
+                last_used: now,
+                seq,
             };
-            if let Some(list) = guard.get_mut(&evict_key) {
-                list.swap_remove(idx);
-                total_idle -= 1;
-                if list.is_empty() {
-                    guard.remove(&evict_key);
+            if let Some(list) = shard_ref.by_host.get_mut(key) {
+                list.push_back(entry);
+            } else {
+                let mut list = VecDeque::with_capacity(max_idle_per_host.min(16));
+                list.push_back(entry);
+                shard_ref.by_host.insert(key.to_owned(), list);
+            }
+            shard_ref.fifo_order.push_back((seq, key.to_owned()));
+            shard_ref.total_idle += 1;
+
+            if shard_ref.fifo_order.len() > MAX_SHARD_IDLE_CONNS * 4 {
+                shard_ref.compact_fifo_order();
+            }
+        }
+
+        drop(to_drop);
+    }
+
+    fn finish_dns_flight(
+        &self,
+        key: &str,
+        flight: &Arc<DnsFlight>,
+        outcome: Option<DnsFlightOutcome>,
+    ) {
+        {
+            let mut guard = self.dns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(DnsFlightOutcome::Resolved(ref addrs)) = outcome {
+                if !addrs.is_empty() {
+                    if guard.cache.len() >= 256 && !guard.cache.contains_key(key) {
+                        if let Some(first) = guard.cache.keys().next().cloned() {
+                            guard.cache.remove(&first);
+                        }
+                    }
+                    guard.cache.insert(
+                        key.to_owned(),
+                        DnsCacheEntry {
+                            addrs: Arc::clone(addrs),
+                            expires_at: Instant::now() + DNS_CACHE_TTL,
+                        },
+                    );
+                }
+            }
+            if let Some(out) = outcome {
+                let mut slot = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(out);
+            }
+            if guard
+                .inflight
+                .get(key)
+                .is_some_and(|curr| Arc::ptr_eq(curr, flight))
+            {
+                guard.inflight.remove(key);
+            }
+        }
+        flight.notify.notify_waiters();
+    }
+
+    async fn resolve_dns_with<F, Fut>(
+        &self,
+        key: &str,
+        url: &Url,
+        deadline: tokio::time::Instant,
+        mut lookup: F,
+    ) -> Result<Arc<[SocketAddr]>, RegistryError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    {
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RegistryError::Transport(HttpTransportError {
+                    message: format_io_error(
+                        url,
+                        &std::io::Error::new(ErrorKind::TimedOut, "DNS lookup timed out"),
+                        true,
+                        true,
+                    ),
+                    is_connect: true,
+                    is_timeout: true,
+                    is_decode: false,
+                    is_transient: true,
+                }));
+            }
+
+            let step = {
+                let mut guard = self.dns.lock().unwrap_or_else(|e| e.into_inner());
+                let cached = if let Some(entry) = guard.cache.get(key) {
+                    if Instant::now() < entry.expires_at {
+                        Some(Arc::clone(&entry.addrs))
+                    } else {
+                        guard.cache.remove(key);
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(addrs) = cached {
+                    DnsFlightStep::Cached(addrs)
+                } else if let Some(flight) = guard.inflight.get(key) {
+                    DnsFlightStep::Wait(Arc::clone(flight))
+                } else {
+                    let flight = Arc::new(DnsFlight::new());
+                    guard.inflight.insert(key.to_owned(), Arc::clone(&flight));
+                    DnsFlightStep::Leader(flight)
+                }
+            };
+
+            match step {
+                DnsFlightStep::Cached(addrs) => return Ok(addrs),
+                DnsFlightStep::Wait(flight) => {
+                    let mut notified = std::pin::pin!(flight.notify.notified());
+                    notified.as_mut().enable();
+
+                    let still_inflight = {
+                        let guard = self.dns.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = guard.cache.get(key) {
+                            if Instant::now() < entry.expires_at {
+                                return Ok(Arc::clone(&entry.addrs));
+                            }
+                        }
+                        guard
+                            .inflight
+                            .get(key)
+                            .is_some_and(|curr| Arc::ptr_eq(curr, &flight))
+                    };
+
+                    if still_inflight
+                        && tokio::time::timeout_at(deadline, notified).await.is_err()
+                    {
+                        return Err(RegistryError::Transport(HttpTransportError {
+                            message: format_io_error(
+                                url,
+                                &std::io::Error::new(ErrorKind::TimedOut, "DNS lookup timed out"),
+                                true,
+                                true,
+                            ),
+                            is_connect: true,
+                            is_timeout: true,
+                            is_decode: false,
+                            is_transient: true,
+                        }));
+                    }
+
+                    // Share the leader's completed outcome (success or resolver error) with
+                    // current waiters; if the leader was cancelled or timed out (outcome is None),
+                    // loop to re-elect a replacement leader.
+                    let outcome = flight.outcome.lock().unwrap_or_else(|e| e.into_inner());
+                    match outcome.as_ref() {
+                        Some(DnsFlightOutcome::Resolved(addrs)) => {
+                            return Ok(Arc::clone(addrs));
+                        }
+                        Some(DnsFlightOutcome::Failed { message }) => {
+                            return Err(RegistryError::Transport(HttpTransportError {
+                                message: message.clone(),
+                                is_connect: true,
+                                is_timeout: false,
+                                is_decode: false,
+                                is_transient: true,
+                            }));
+                        }
+                        None => {}
+                    }
+                }
+                DnsFlightStep::Leader(flight) => {
+                    let mut leader_guard = DnsLeaderGuard {
+                        pool: self,
+                        key: key.to_owned(),
+                        flight: Arc::clone(&flight),
+                        finished: false,
+                    };
+
+                    let lookup_res = match tokio::time::timeout_at(deadline, lookup()).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            // Leader timed out: leave outcome = None so remaining waiters can
+                            // elect a replacement leader if their own deadlines allow.
+                            return Err(RegistryError::Transport(HttpTransportError {
+                                message: format_io_error(
+                                    url,
+                                    &std::io::Error::new(
+                                        ErrorKind::TimedOut,
+                                        "DNS lookup timed out",
+                                    ),
+                                    true,
+                                    true,
+                                ),
+                                is_connect: true,
+                                is_timeout: true,
+                                is_decode: false,
+                                is_transient: true,
+                            }));
+                        }
+                    };
+
+                    let res = match lookup_res {
+                        Ok(addrs) => addrs,
+                        Err(err) => {
+                            let message = format_io_error(url, &err, true, false);
+                            leader_guard.finished = true;
+                            self.finish_dns_flight(
+                                key,
+                                &flight,
+                                Some(DnsFlightOutcome::Failed {
+                                    message: message.clone(),
+                                }),
+                            );
+                            return Err(RegistryError::Transport(HttpTransportError {
+                                message,
+                                is_connect: true,
+                                is_timeout: false,
+                                is_decode: false,
+                                is_transient: true,
+                            }));
+                        }
+                    };
+
+                    let resolved: Arc<[SocketAddr]> = res.into();
+                    if resolved.is_empty() {
+                        let err = std::io::Error::new(
+                            ErrorKind::AddrNotAvailable,
+                            "failed to lookup address information",
+                        );
+                        let message = format_io_error(url, &err, true, false);
+                        leader_guard.finished = true;
+                        self.finish_dns_flight(
+                            key,
+                            &flight,
+                            Some(DnsFlightOutcome::Failed {
+                                message: message.clone(),
+                            }),
+                        );
+                        return Err(RegistryError::Transport(HttpTransportError {
+                            message,
+                            is_connect: true,
+                            is_timeout: false,
+                            is_decode: false,
+                            is_transient: true,
+                        }));
+                    }
+
+                    leader_guard.finished = true;
+                    self.finish_dns_flight(
+                        key,
+                        &flight,
+                        Some(DnsFlightOutcome::Resolved(Arc::clone(&resolved))),
+                    );
+                    return Ok(resolved);
                 }
             }
         }
-
-        if let Some(list) = guard.get_mut(key) {
-            if list.len() < max_idle_per_host {
-                list.push(IdleConn {
-                    stream,
-                    last_used: now,
-                });
-            }
-        } else {
-            let mut list = Vec::with_capacity(max_idle_per_host.min(16));
-            list.push(IdleConn {
-                stream,
-                last_used: now,
-            });
-            guard.insert(key.to_owned(), list);
-        }
-    }
-
-    fn get_cached_dns(&self, key: &str) -> Option<Arc<[SocketAddr]>> {
-        let mut guard = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(key) {
-            if Instant::now() < entry.expires_at {
-                return Some(Arc::clone(&entry.addrs));
-            }
-            guard.remove(key);
-        }
-        None
-    }
-
-    fn put_cached_dns(&self, key: &str, addrs: Arc<[SocketAddr]>) {
-        if addrs.is_empty() {
-            return;
-        }
-        let mut guard = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= 256 && !guard.contains_key(key) {
-            if let Some(first) = guard.keys().next().cloned() {
-                guard.remove(&first);
-            }
-        }
-        guard.insert(
-            key.to_owned(),
-            DnsCacheEntry {
-                addrs,
-                expires_at: Instant::now() + DNS_CACHE_TTL,
-            },
-        );
     }
 
     fn invalidate_dns(&self, key: &str) {
-        let mut guard = self.dns_cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(key);
+        let mut guard = self.dns.lock().unwrap_or_else(|e| e.into_inner());
+        guard.cache.remove(key);
     }
 }
 
@@ -977,6 +1355,18 @@ impl<'a> BodySink<'a> {
         }
     }
 
+    fn new_discard(max_size: usize) -> Self {
+        Self {
+            mem: None,
+            file: None,
+            disk_threshold: None,
+            temp_path: None,
+            hasher: None,
+            written: 0,
+            max_size: max_size as u64,
+        }
+    }
+
     async fn new_file_or_mem(
         max_size: u64,
         disk_threshold: usize,
@@ -1042,7 +1432,9 @@ impl<'a> BodySink<'a> {
                 self.written += data.len() as u64;
                 return Ok(());
             }
-            let tp = self.temp_path.expect("temp_path required when disk_threshold is set");
+            let tp = self
+                .temp_path
+                .expect("temp_path required when disk_threshold is set");
             let raw = tokio::fs::File::create(tp).await.map_err(|e| {
                 RegistryError::Other(format!("Failed to create {}: {e}", tp.display()))
             })?;
@@ -1065,6 +1457,8 @@ impl<'a> BodySink<'a> {
             bw.write_all(data).await.map_err(|e| {
                 RegistryError::Other(format!("Failed to write {}: {e}", tp.display()))
             })?;
+            self.written += data.len() as u64;
+        } else {
             self.written += data.len() as u64;
         }
         Ok(())
@@ -1116,7 +1510,12 @@ pub(crate) struct Http1RequestParams<'a> {
 }
 
 #[inline]
-fn append_request_bytes(buf: &mut Vec<u8>, params: &Http1RequestParams<'_>, raw_host: &str, path_str: &str) {
+fn append_request_bytes(
+    buf: &mut Vec<u8>,
+    params: &Http1RequestParams<'_>,
+    raw_host: &str,
+    path_str: &str,
+) {
     buf.extend_from_slice(params.method.as_str().as_bytes());
     buf.push(b' ');
     buf.extend_from_slice(path_str.as_bytes());
@@ -1407,7 +1806,11 @@ pub(crate) async fn execute_hop(
                 {
                     Ok(n) => n,
                     Err(RegistryError::Transport(ref te))
-                        if reused && can_retry_stale && filled == 0 && !te.is_timeout && te.is_transient =>
+                        if reused
+                            && can_retry_stale
+                            && filled == 0
+                            && !te.is_timeout
+                            && te.is_transient =>
                     {
                         allow_pooled = false;
                         break 0;
@@ -1456,9 +1859,7 @@ pub(crate) async fn execute_hop(
         if matches!(parsed.content_encoding, ContentEncoding::Unsupported) {
             return Ok(HopOutcome::FallbackToReqwest);
         }
-        if !params.accept_gzip
-            && !matches!(parsed.content_encoding, ContentEncoding::Identity)
-        {
+        if !params.accept_gzip && !matches!(parsed.content_encoding, ContentEncoding::Identity) {
             return Ok(HopOutcome::FallbackToReqwest);
         }
 
@@ -1480,18 +1881,69 @@ pub(crate) async fn execute_hop(
             });
         }
 
-        // 3xx Redirect
+        // 3xx Redirect: drain small bodies (<= 16 KiB wire bytes) to reuse keep-alive sockets;
+        // skip draining when pooling is disabled; drop oversized, EOF-delimited, or failing/stalled
+        // drain sockets without failing the redirect.
         if parsed.status.is_redirection() {
             if parsed.keep_alive
-                && parsed.content_length == Some(0)
-                && body_rem.is_empty()
+                && params.max_idle_per_host > 0
+                && !params.pool_idle_timeout.is_zero()
             {
-                pool.checkin(
-                    pool_key,
-                    stream,
-                    params.max_idle_per_host,
-                    params.pool_idle_timeout,
-                );
+                let drain_cap_timeout = Duration::from_millis(250);
+                let drain_idle_timeout = params.chunk_idle_timeout.min(drain_cap_timeout);
+                let drain_deadline =
+                    total_deadline.min(tokio::time::Instant::now() + drain_cap_timeout);
+                let can_reuse = if *params.method == Method::HEAD {
+                    body_rem.is_empty()
+                } else if parsed.is_chunked {
+                    let mut drain = BodySink::new_discard(MAX_REDIRECT_DRAIN_BYTES);
+                    matches!(
+                        read_chunked_body(
+                            &mut stream,
+                            head_all,
+                            header_end,
+                            &mut drain,
+                            Some(MAX_REDIRECT_DRAIN_BYTES),
+                            params.url,
+                            drain_idle_timeout,
+                            drain_deadline,
+                            &mut idle_sleep,
+                        )
+                        .await,
+                        Ok(true)
+                    )
+                } else if let Some(cl) = parsed.content_length {
+                    if cl <= MAX_REDIRECT_DRAIN_BYTES as u64 {
+                        let mut drain = BodySink::new_discard(MAX_REDIRECT_DRAIN_BYTES);
+                        matches!(
+                            read_content_length_body(
+                                &mut stream,
+                                body_rem,
+                                cl,
+                                &mut drain,
+                                params.url,
+                                drain_idle_timeout,
+                                drain_deadline,
+                                &mut idle_sleep,
+                            )
+                            .await,
+                            Ok(true)
+                        )
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                if can_reuse {
+                    pool.checkin(
+                        pool_key,
+                        stream,
+                        params.max_idle_per_host,
+                        params.pool_idle_timeout,
+                    );
+                }
             }
             return Ok(HopOutcome::Redirect {
                 status: parsed.status,
@@ -1567,7 +2019,8 @@ pub(crate) async fn execute_hop(
             }
         }
 
-        let is_head_or_204 = *params.method == Method::HEAD || parsed.status == StatusCode::NO_CONTENT;
+        let is_head_or_204 =
+            *params.method == Method::HEAD || parsed.status == StatusCode::NO_CONTENT;
         let compute_sha512 = matches!(
             target,
             BodyTarget::TarballBytes {
@@ -1589,13 +2042,15 @@ pub(crate) async fn execute_hop(
                 disk_threshold,
                 temp_path,
                 ..
-            } => BodySink::new_file_or_mem(
-                max_size as u64,
-                disk_threshold,
-                temp_path,
-                parsed.content_length,
-            )
-            .await?,
+            } => {
+                BodySink::new_file_or_mem(
+                    max_size as u64,
+                    disk_threshold,
+                    temp_path,
+                    parsed.content_length,
+                )
+                .await?
+            }
         };
 
         let read_res = if is_head_or_204 {
@@ -1606,6 +2061,7 @@ pub(crate) async fn execute_hop(
                 head_all,
                 header_end,
                 &mut sink,
+                None,
                 params.url,
                 params.chunk_idle_timeout,
                 total_deadline,
@@ -1805,51 +2261,12 @@ async fn open_fresh_connection(
         let Some(Host::Domain(dom)) = url.host() else {
             unreachable!()
         };
-        let addrs: Arc<[SocketAddr]> = if let Some(cached) = pool.get_cached_dns(key) {
-            cached
-        } else {
-            let res = tokio::time::timeout_at(deadline, tokio::net::lookup_host((dom, port)))
-                .await
-                .map_err(|_| {
-                    RegistryError::Transport(HttpTransportError {
-                        message: format_io_error(
-                            url,
-                            &std::io::Error::new(ErrorKind::TimedOut, "DNS lookup timed out"),
-                            true,
-                            true,
-                        ),
-                        is_connect: true,
-                        is_timeout: true,
-                        is_decode: false,
-                        is_transient: true,
-                    })
-                })?
-                .map_err(|err| {
-                    RegistryError::Transport(HttpTransportError {
-                        message: format_io_error(url, &err, true, false),
-                        is_connect: true,
-                        is_timeout: false,
-                        is_decode: false,
-                        is_transient: true,
-                    })
-                })?;
-            let resolved: Arc<[SocketAddr]> = res.collect::<Vec<_>>().into();
-            if resolved.is_empty() {
-                let err = std::io::Error::new(
-                    ErrorKind::AddrNotAvailable,
-                    "failed to lookup address information",
-                );
-                return Err(RegistryError::Transport(HttpTransportError {
-                    message: format_io_error(url, &err, true, false),
-                    is_connect: true,
-                    is_timeout: false,
-                    is_decode: false,
-                    is_transient: true,
-                }));
-            }
-            pool.put_cached_dns(key, Arc::clone(&resolved));
-            resolved
-        };
+        let addrs = pool
+            .resolve_dns_with(key, url, deadline, || async move {
+                let iter = tokio::net::lookup_host((dom, port)).await?;
+                Ok(iter.collect::<Vec<_>>())
+            })
+            .await?;
         connect_addrs(&addrs, deadline).await
     };
 
@@ -1954,6 +2371,7 @@ async fn read_chunked_body(
     head_buf: &[u8],
     body_start: usize,
     sink: &mut BodySink<'_>,
+    max_wire_bytes: Option<usize>,
     url: &Url,
     idle_timeout: Duration,
     total_deadline: tokio::time::Instant,
@@ -1961,7 +2379,22 @@ async fn read_chunked_body(
 ) -> Result<bool, RegistryError> {
     let mut buf = Vec::with_capacity(STACK_HEAD_BUF);
     buf.extend_from_slice(&head_buf[body_start..]);
+    let mut wire_bytes: usize = buf.len();
+    let check_wire_budget = |seen: usize| -> Result<(), RegistryError> {
+        if let Some(limit) = max_wire_bytes {
+            if seen > limit {
+                return Err(RegistryError::SizeLimitExceeded {
+                    limit: limit as u64,
+                    actual: seen as u64,
+                    message: format!("Chunked wire body exceeded {limit} byte budget"),
+                });
+            }
+        }
+        Ok(())
+    };
+    check_wire_budget(wire_bytes)?;
     let mut pos = 0usize;
+    let mut scratch: Vec<u8> = Vec::new();
 
     loop {
         let line_end = loop {
@@ -1982,18 +2415,23 @@ async fn read_chunked_body(
                     is_transient: false,
                 }));
             }
-            let old_len = buf.len();
-            buf.resize(old_len + 4096, 0);
-            let n = read_with_timeouts(
-                stream,
-                &mut buf[old_len..],
+            let read_cap = match max_wire_bytes {
+                Some(limit) => limit.saturating_sub(wire_bytes).saturating_add(1).min(4096) as u64,
+                None => 4096,
+            };
+            buf.reserve(read_cap as usize);
+            let mut limited = (&mut *stream).take(read_cap);
+            let n = read_buf_with_timeouts(
+                &mut limited,
+                &mut buf,
                 url,
                 idle_timeout,
                 total_deadline,
                 idle_sleep,
             )
             .await?;
-            buf.truncate(old_len + n);
+            wire_bytes = wire_bytes.saturating_add(n);
+            check_wire_budget(wire_bytes)?;
             if n == 0 {
                 return Err(RegistryError::Transport(HttpTransportError {
                     message: format_io_error(
@@ -2071,18 +2509,23 @@ async fn read_chunked_body(
                         is_transient: false,
                     }));
                 }
-                let old_len = buf.len();
-                buf.resize(old_len + 4096, 0);
-                let n = read_with_timeouts(
-                    stream,
-                    &mut buf[old_len..],
+                let read_cap = match max_wire_bytes {
+                    Some(limit) => limit.saturating_sub(wire_bytes).saturating_add(1).min(4096) as u64,
+                    None => 4096,
+                };
+                buf.reserve(read_cap as usize);
+                let mut limited = (&mut *stream).take(read_cap);
+                let n = read_buf_with_timeouts(
+                    &mut limited,
+                    &mut buf,
                     url,
                     idle_timeout,
                     total_deadline,
                     idle_sleep,
                 )
                 .await?;
-                buf.truncate(old_len + n);
+                wire_bytes = wire_bytes.saturating_add(n);
+                check_wire_budget(wire_bytes)?;
                 if n == 0 {
                     return Err(RegistryError::Transport(HttpTransportError {
                         message: format_io_error(
@@ -2121,18 +2564,31 @@ async fn read_chunked_body(
         if remaining > 0 {
             buf.clear();
             pos = 0;
-            let mut scratch = vec![0u8; remaining.min(64 * 1024)];
+            scratch.clear();
+            let target_cap = remaining.min(CHUNK_SCRATCH_CAP);
+            if scratch.capacity() < target_cap {
+                scratch.reserve_exact(target_cap);
+            }
             while remaining > 0 {
-                let want = remaining.min(scratch.len());
-                let n = read_with_timeouts(
-                    stream,
-                    &mut scratch[..want],
+                scratch.clear();
+                let want = match max_wire_bytes {
+                    Some(limit) => remaining
+                        .min(CHUNK_SCRATCH_CAP)
+                        .min(limit.saturating_sub(wire_bytes).saturating_add(1)) as u64,
+                    None => remaining.min(CHUNK_SCRATCH_CAP) as u64,
+                };
+                let mut limited = (&mut *stream).take(want);
+                let n = read_buf_with_timeouts(
+                    &mut limited,
+                    &mut scratch,
                     url,
                     idle_timeout,
                     total_deadline,
                     idle_sleep,
                 )
                 .await?;
+                wire_bytes = wire_bytes.saturating_add(n);
+                check_wire_budget(wire_bytes)?;
                 if n == 0 {
                     return Err(RegistryError::Transport(HttpTransportError {
                         message: format_io_error(
@@ -2150,7 +2606,7 @@ async fn read_chunked_body(
                         is_transient: true,
                     }));
                 }
-                sink.push(&scratch[..n]).await?;
+                sink.push(&scratch).await?;
                 remaining -= n;
             }
         }
@@ -2161,18 +2617,23 @@ async fn read_chunked_body(
                 buf.truncate(buf.len() - pos);
                 pos = 0;
             }
-            let old_len = buf.len();
-            buf.resize(old_len + 4096, 0);
-            let n = read_with_timeouts(
-                stream,
-                &mut buf[old_len..],
+            let read_cap = match max_wire_bytes {
+                Some(limit) => limit.saturating_sub(wire_bytes).saturating_add(1).min(4096) as u64,
+                None => 4096,
+            };
+            buf.reserve(read_cap as usize);
+            let mut limited = (&mut *stream).take(read_cap);
+            let n = read_buf_with_timeouts(
+                &mut limited,
+                &mut buf,
                 url,
                 idle_timeout,
                 total_deadline,
                 idle_sleep,
             )
             .await?;
-            buf.truncate(old_len + n);
+            wire_bytes = wire_bytes.saturating_add(n);
+            check_wire_budget(wire_bytes)?;
             if n == 0 {
                 return Err(RegistryError::Transport(HttpTransportError {
                     message: format_io_error(
@@ -2255,6 +2716,7 @@ async fn read_error_body(
             initial_rem,
             0,
             &mut sink,
+            None,
             url,
             idle_timeout,
             total_deadline,
@@ -2343,7 +2805,26 @@ mod tests {
     use super::*;
     use flate2::write::GzEncoder;
     use flate2::Compression;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
+
+    fn make_test_params(u: &Url, req_to: Duration) -> Http1RequestParams<'_> {
+        Http1RequestParams {
+            method: &Method::GET,
+            url: u,
+            static_headers: b"",
+            accept: Some("application/json"),
+            accept_gzip: true,
+            if_none_match: None,
+            auth_header: None,
+            collect_cache_metadata: false,
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: req_to,
+            chunk_idle_timeout: Duration::from_secs(2),
+            pool_idle_timeout: Duration::from_secs(5),
+            max_idle_per_host: 8,
+        }
+    }
 
     #[test]
     fn test_format_request_to_stack_boundary_no_panic() {
@@ -2493,28 +2974,10 @@ mod tests {
         let pool = Http1Pool::new();
         let url = Url::parse(&format!("http://{addr}/pkg")).unwrap();
 
-        fn make_params(u: &Url, req_to: Duration) -> Http1RequestParams<'_> {
-            Http1RequestParams {
-                method: &Method::GET,
-                url: u,
-                static_headers: b"",
-                accept: Some("application/json"),
-                accept_gzip: true,
-                if_none_match: None,
-                auth_header: None,
-                collect_cache_metadata: false,
-                connect_timeout: Duration::from_secs(2),
-                request_timeout: req_to,
-                chunk_idle_timeout: Duration::from_secs(2),
-                pool_idle_timeout: Duration::from_secs(5),
-                max_idle_per_host: 8,
-            }
-        }
-
         // 1. Valid chunk ext
         let r1 = execute_hop(
             &pool,
-            make_params(&url, Duration::from_secs(2)),
+            make_test_params(&url, Duration::from_secs(2)),
             BodyTarget::Metadata { max_size: 4096 },
         )
         .await
@@ -2530,7 +2993,7 @@ mod tests {
         // 2. Leading OWS rejected
         let r2 = execute_hop(
             &pool,
-            make_params(&url, Duration::from_secs(2)),
+            make_test_params(&url, Duration::from_secs(2)),
             BodyTarget::Metadata { max_size: 4096 },
         )
         .await;
@@ -2539,7 +3002,7 @@ mod tests {
         // 3. Oversized trailers rejected
         let r3 = execute_hop(
             &pool,
-            make_params(&url, Duration::from_secs(2)),
+            make_test_params(&url, Duration::from_secs(2)),
             BodyTarget::Metadata { max_size: 4096 },
         )
         .await;
@@ -2548,7 +3011,7 @@ mod tests {
         // 4. Prime pool then hit request_timeout on pooled socket -> must fail with timeout (no extra connect)
         let r4_prime = execute_hop(
             &pool,
-            make_params(&url, Duration::from_secs(2)),
+            make_test_params(&url, Duration::from_secs(2)),
             BodyTarget::Metadata { max_size: 4096 },
         )
         .await
@@ -2556,7 +3019,7 @@ mod tests {
         assert!(matches!(r4_prime, HopOutcome::Success { .. }));
         let r4_timeout = execute_hop(
             &pool,
-            make_params(&url, Duration::from_millis(80)),
+            make_test_params(&url, Duration::from_millis(80)),
             BodyTarget::Metadata { max_size: 4096 },
         )
         .await;
@@ -2568,7 +3031,7 @@ mod tests {
         // 5. Gzipped EOF-delimited 404 body decoded cleanly
         let r5 = execute_hop(
             &pool,
-            make_params(&url, Duration::from_secs(2)),
+            make_test_params(&url, Duration::from_secs(2)),
             BodyTarget::Metadata { max_size: 4096 },
         )
         .await
@@ -2582,11 +3045,907 @@ mod tests {
         }
 
         // 6. Control character in accept rejected
-        let mut p6 = make_params(&url, Duration::from_secs(2));
+        let mut p6 = make_test_params(&url, Duration::from_secs(2));
         p6.accept = Some("application/json\0bad");
         let r6 = execute_hop(&pool, p6, BodyTarget::Metadata { max_size: 4096 }).await;
         assert!(matches!(r6, Err(RegistryError::SecurityViolation(_))));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_singleflight_dns_coalescing_burst_and_invalidation() {
+        let pool = Arc::new(Http1Pool::new());
+        let url = Url::parse("http://burst.example:4873/pkg").unwrap();
+        let expected = SocketAddr::from(([127, 0, 0, 1], 4873));
+        let lookup_count = Arc::new(AtomicUsize::new(0));
+        let leader_started = Arc::new(Notify::new());
+        let release_leader = Arc::new(Notify::new());
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = Arc::clone(&pool);
+            let u = url.clone();
+            let count = Arc::clone(&lookup_count);
+            let started = Arc::clone(&leader_started);
+            let release = Arc::clone(&release_leader);
+            handles.push(tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                p.resolve_dns_with("burst.example:4873", &u, deadline, || {
+                    let count = Arc::clone(&count);
+                    let started = Arc::clone(&started);
+                    let release = Arc::clone(&release);
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(vec![expected])
+                    }
+                })
+                .await
+            }));
+        }
+
+        leader_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        release_leader.notify_waiters();
+
+        for h in handles {
+            let addrs = h.await.unwrap().unwrap();
+            assert_eq!(&*addrs, &[expected]);
+        }
+        assert_eq!(
+            lookup_count.load(Ordering::SeqCst),
+            1,
+            "concurrent misses must coalesce into exactly 1 DNS lookup"
+        );
+
+        // Invalidate cache and verify next call performs a fresh lookup.
+        pool.invalidate_dns("burst.example:4873");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let refreshed = pool
+            .resolve_dns_with("burst.example:4873", &url, deadline, || {
+                let count = Arc::clone(&lookup_count);
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![expected])
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(&*refreshed, &[expected]);
+        assert_eq!(lookup_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_singleflight_dns_leader_cancel_and_waiter_deadline_recovery() {
+        let pool = Arc::new(Http1Pool::new());
+        let url = Url::parse("http://cancel.example:8080/pkg").unwrap();
+        let expected = SocketAddr::from(([127, 0, 0, 1], 8080));
+        let lookup_count = Arc::new(AtomicUsize::new(0));
+        let leader_started = Arc::new(Notify::new());
+
+        // Spawn a leader that hangs indefinitely until aborted.
+        let leader_handle = {
+            let p = Arc::clone(&pool);
+            let u = url.clone();
+            let count = Arc::clone(&lookup_count);
+            let started = Arc::clone(&leader_started);
+            tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                p.resolve_dns_with("cancel.example:8080", &u, deadline, || {
+                    let count = Arc::clone(&count);
+                    let started = Arc::clone(&started);
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        std::future::pending::<std::io::Result<Vec<SocketAddr>>>().await
+                    }
+                })
+                .await
+            })
+        };
+
+        leader_started.notified().await;
+
+        // A waiter with a short deadline must time out on its own without hanging.
+        let short_waiter = pool
+            .resolve_dns_with(
+                "cancel.example:8080",
+                &url,
+                tokio::time::Instant::now() + Duration::from_millis(30),
+                || async move { Ok(vec![expected]) },
+            )
+            .await;
+        assert!(
+            short_waiter.as_ref().is_err_and(|e| e.is_timeout()),
+            "waiter must respect its own deadline"
+        );
+
+        // Spawn 4 waiters that will block on the hung leader, then abort the leader.
+        let mut waiters = Vec::new();
+        for _ in 0..4 {
+            let p = Arc::clone(&pool);
+            let u = url.clone();
+            let count = Arc::clone(&lookup_count);
+            waiters.push(tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                p.resolve_dns_with("cancel.example:8080", &u, deadline, || {
+                    let count = Arc::clone(&count);
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(vec![expected])
+                    }
+                })
+                .await
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        leader_handle.abort();
+        let _ = leader_handle.await;
+
+        for w in waiters {
+            let addrs = w.await.unwrap().unwrap();
+            assert_eq!(&*addrs, &[expected]);
+        }
+        assert_eq!(
+            lookup_count.load(Ordering::SeqCst),
+            2,
+            "aborted leader must wake waiters to elect 1 new leader"
+        );
+
+        // Failing leader (transient DNS IO error) must clear inflight so subsequent lookup recovers.
+        pool.invalidate_dns("cancel.example:8080");
+        let err_res = pool
+            .resolve_dns_with(
+                "cancel.example:8080",
+                &url,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                || async move { Err(std::io::Error::other("transient dns glitch")) },
+            )
+            .await;
+        assert!(err_res.is_err());
+
+        let recovered = pool
+            .resolve_dns_with(
+                "cancel.example:8080",
+                &url,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                || async move { Ok(vec![expected]) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(&*recovered, &[expected]);
+    }
+
+    #[tokio::test]
+    async fn test_pool_vecdeque_lifo_fifo_eviction_and_stale_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TcpStream>();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((srv, _)) = listener.accept().await {
+                if tx.send(srv).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pool = Http1Pool::new();
+        let key = "pooltest.local:80";
+
+        // 1. LIFO hot reuse order (push_back / pop_back)
+        let mut srv_keep = Vec::new();
+        let c1 = TcpStream::connect(addr).await.unwrap();
+        srv_keep.push(rx.recv().await.unwrap());
+        let p1 = c1.local_addr().unwrap();
+
+        let c2 = TcpStream::connect(addr).await.unwrap();
+        srv_keep.push(rx.recv().await.unwrap());
+        let p2 = c2.local_addr().unwrap();
+
+        let c3 = TcpStream::connect(addr).await.unwrap();
+        srv_keep.push(rx.recv().await.unwrap());
+        let p3 = c3.local_addr().unwrap();
+
+        pool.checkin(key, c1, 4, Duration::from_secs(30));
+        pool.checkin(key, c2, 4, Duration::from_secs(30));
+        pool.checkin(key, c3, 4, Duration::from_secs(30));
+
+        let out3 = pool.checkout(key, Duration::from_secs(30)).unwrap();
+        let out2 = pool.checkout(key, Duration::from_secs(30)).unwrap();
+        let out1 = pool.checkout(key, Duration::from_secs(30)).unwrap();
+        assert_eq!(out3.local_addr().unwrap(), p3);
+        assert_eq!(out2.local_addr().unwrap(), p2);
+        assert_eq!(out1.local_addr().unwrap(), p1);
+        assert!(pool.checkout(key, Duration::from_secs(30)).is_none());
+
+        // 2. FIFO oldest-idle eviction on per-host cap (max_idle_per_host = 2)
+        pool.checkin(key, out1, 2, Duration::from_secs(30));
+        pool.checkin(key, out2, 2, Duration::from_secs(30));
+        pool.checkin(key, out3, 2, Duration::from_secs(30));
+
+        let kept_a = pool.checkout(key, Duration::from_secs(30)).unwrap();
+        let kept_b = pool.checkout(key, Duration::from_secs(30)).unwrap();
+        assert_eq!(kept_a.local_addr().unwrap(), p3);
+        assert_eq!(kept_b.local_addr().unwrap(), p2);
+        assert!(pool.checkout(key, Duration::from_secs(30)).is_none());
+        drop(kept_a);
+        drop(kept_b);
+        srv_keep.clear();
+
+        // 3. Stale/closed idle socket eviction during checkout liveness probe
+        let c_good = TcpStream::connect(addr).await.unwrap();
+        let srv_good = rx.recv().await.unwrap();
+        let p_good = c_good.local_addr().unwrap();
+
+        let c_closed = TcpStream::connect(addr).await.unwrap();
+        let srv_closed = rx.recv().await.unwrap();
+
+        pool.checkin(key, c_good, 4, Duration::from_secs(30));
+        pool.checkin(key, c_closed, 4, Duration::from_secs(30));
+        drop(srv_closed);
+
+        // Wait past HOT_CHECKOUT_PROBE_AGE so checkout probes the top socket and discards it.
+        tokio::time::sleep(HOT_CHECKOUT_PROBE_AGE + Duration::from_millis(35)).await;
+        let reused = pool.checkout(key, Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            reused.local_addr().unwrap(),
+            p_good,
+            "closed LIFO socket must be evicted and healthy socket returned"
+        );
+        drop(reused);
+        drop(srv_good);
+
+        // 4. Shard-wide MAX_SHARD_IDLE_CONNS cap evicts oldest sockets in FIFO order
+        let mut cap_srvs = Vec::new();
+        let mut ports = Vec::new();
+        for _ in 0..(MAX_SHARD_IDLE_CONNS + 4) {
+            let c = TcpStream::connect(addr).await.unwrap();
+            cap_srvs.push(rx.recv().await.unwrap());
+            ports.push(c.local_addr().unwrap());
+            pool.checkin(key, c, MAX_SHARD_IDLE_CONNS + 10, Duration::from_secs(30));
+        }
+        let mut drained_ports = Vec::new();
+        while let Some(s) = pool.checkout(key, Duration::from_secs(30)) {
+            drained_ports.push(s.local_addr().unwrap());
+        }
+        assert_eq!(drained_ports.len(), MAX_SHARD_IDLE_CONNS);
+        // Oldest 4 ports must have been evicted; newest MAX_SHARD_IDLE_CONNS remain in LIFO order.
+        let mut expected_ports = ports[4..].to_vec();
+        expected_ports.reverse();
+        assert_eq!(drained_ports, expected_ports);
+
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_chunked_transfer_encoding_edge_cases() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let big_chunk_payload = vec![b'A'; 70 * 1024];
+        let big_chunk_expected = [b"start-".as_slice(), &big_chunk_payload, b"-end"].concat();
+
+        let server_payload = big_chunk_payload.clone();
+        let server = tokio::spawn(async move {
+            let mut req_buf = [0u8; 1024];
+
+            // 1. Multi-chunk including >64 KiB chunk (exercises scratch buffer reuse) + keep-alive
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            s1.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            s1.write_all(b"6\r\nstart-\r\n").await.unwrap();
+            s1.write_all(format!("{:x}\r\n", server_payload.len()).as_bytes())
+                .await
+                .unwrap();
+            s1.write_all(&server_payload).await.unwrap();
+            s1.write_all(b"\r\n4\r\n-end\r\n0\r\n\r\n").await.unwrap();
+
+            // 2. Tiny 1-byte chunks reused on the SAME keep-alive socket
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            s1.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            for &b in b"tiny-chunk-stream" {
+                s1.write_all(&[b'1', b'\r', b'\n', b, b'\r', b'\n'])
+                    .await
+                    .unwrap();
+            }
+            s1.write_all(b"0\r\n\r\n").await.unwrap();
+
+            // 3. Chunk extensions + trailers on the SAME keep-alive socket
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  5;foo=bar;baz=\"qux\"\r\nhello\r\n\
+                  6 ;ext=2\r\n world\r\n\
+                  0;final=1\r\nX-Trailer-A: alpha\r\nX-Trailer-B: beta\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            // 4. Truncated chunk body (EOF mid-chunk) -> error
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            s1.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n1234")
+                .await
+                .unwrap();
+            drop(s1);
+
+            // 5. Over-limit chunk rejected with SizeLimitExceeded
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut req_buf).await.unwrap();
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            drop(s2);
+        });
+
+        let pool = Http1Pool::new();
+        let url = Url::parse(&format!("http://{addr}/chunked")).unwrap();
+
+        // 1. Multi-chunk >64 KiB
+        let r1 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata {
+                max_size: 128 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        match r1 {
+            HopOutcome::Success {
+                payload: BodyPayload::Bytes { bytes, .. },
+                ..
+            } => assert_eq!(bytes, big_chunk_expected),
+            _ => panic!("expected Success for multi-chunk"),
+        }
+
+        // 2. Tiny 1-byte chunks
+        let r2 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        match r2 {
+            HopOutcome::Success {
+                payload: BodyPayload::Bytes { bytes, .. },
+                ..
+            } => assert_eq!(bytes, b"tiny-chunk-stream"),
+            _ => panic!("expected Success for 1-byte chunks"),
+        }
+
+        // 3. Extensions + trailers
+        let r3 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        match r3 {
+            HopOutcome::Success {
+                payload: BodyPayload::Bytes { bytes, .. },
+                ..
+            } => assert_eq!(bytes, b"hello world"),
+            _ => panic!("expected Success for extensions/trailers"),
+        }
+
+        // 4. Truncated body
+        let r4 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await;
+        assert!(r4.is_err(), "truncated chunked body must fail");
+
+        // 5. Over-limit body rejection
+        let r5 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 16 },
+        )
+        .await;
+        assert!(
+            matches!(r5, Err(RegistryError::SizeLimitExceeded { .. })),
+            "over-limit chunked body must return SizeLimitExceeded"
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_redirect_3xx_small_body_drain_reuse_vs_oversized_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let srv_accepts = Arc::clone(&accept_count);
+
+        let server = tokio::spawn(async move {
+            let mut req_buf = [0u8; 1024];
+
+            // Connection 1: serves 302 (small Content-Length) -> 301 (small chunked) -> 200 OK
+            // all over ONE keep-alive connection.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            srv_accepts.fetch_add(1, Ordering::SeqCst);
+
+            // Req 1: 302 with 256-byte Content-Length body
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            let small_body = vec![b'r'; 256];
+            s1.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /step2\r\nContent-Length: 256\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s1.write_all(&small_body).await.unwrap();
+
+            // Req 2: 301 with small chunked body
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 301 Moved Permanently\r\nLocation: /final\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  6\r\nmoved!\r\n5\r\n here\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            // Req 3: 200 OK on the same reused connection
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+                .await
+                .unwrap();
+
+            // Req 4: 302 with oversized Content-Length (> 16 KiB) whose body is never sent;
+            // client must return Redirect immediately and drop the socket without hanging.
+            let _ = s1.read(&mut req_buf).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /after-big-cl\r\nContent-Length: 65536\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // Keep s1 alive briefly; client must NOT wait for 65536 bytes.
+
+            // Connection 2: client must open a fresh connection after oversized CL redirect.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            srv_accepts.fetch_add(1, Ordering::SeqCst);
+            let _ = s2.read(&mut req_buf).await.unwrap();
+            // Send 302 with oversized chunked body (> 16 KiB)
+            s2.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /after-big-chunked\r\nTransfer-Encoding: chunked\r\n\r\n5000\r\n",
+            )
+            .await
+            .unwrap();
+
+            // Connection 3: 302 with small Content-Length: 128 whose body stalls (never sent);
+            // client must bound drain wait (~250ms) instead of hanging for request_timeout (5s).
+            let (mut s3, _) = listener.accept().await.unwrap();
+            srv_accepts.fetch_add(1, Ordering::SeqCst);
+            let _ = s3.read(&mut req_buf).await.unwrap();
+            s3.write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /after-stalled-drain\r\nContent-Length: 128\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            // Connection 4: client must open a fresh connection after stalled 3xx drain.
+            let (mut s4, _) = listener.accept().await.unwrap();
+            srv_accepts.fetch_add(1, Ordering::SeqCst);
+            let _ = s4.read(&mut req_buf).await.unwrap();
+            s4.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+
+            drop(s1);
+            drop(s2);
+            drop(s3);
+            drop(s4);
+        });
+
+        let pool = Http1Pool::new();
+        let url = Url::parse(&format!("http://{addr}/start")).unwrap();
+
+        // 1. Small Content-Length 302 -> drained & socket returned to pool
+        let r1 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        match r1 {
+            HopOutcome::Redirect { status, location } => {
+                assert_eq!(status, StatusCode::FOUND);
+                assert_eq!(location, Some(Ok("/step2".into())));
+            }
+            _ => panic!("expected Redirect for r1"),
+        }
+
+        // 2. Small chunked 301 -> reuses connection 1, drains body & returns socket to pool
+        let r2 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        match r2 {
+            HopOutcome::Redirect { status, location } => {
+                assert_eq!(status, StatusCode::MOVED_PERMANENTLY);
+                assert_eq!(location, Some(Ok("/final".into())));
+            }
+            _ => panic!("expected Redirect for r2"),
+        }
+
+        // 3. Follow-up 200 OK -> still reuses connection 1 (accept_count == 1)
+        let r3 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        match r3 {
+            HopOutcome::Success {
+                payload: BodyPayload::Bytes { bytes, .. },
+                ..
+            } => assert_eq!(bytes, b"done"),
+            _ => panic!("expected Success for r3"),
+        }
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "small CL and chunked 3xx redirects must reuse the same TCP connection"
+        );
+
+        // 4. Oversized Content-Length 302 -> returns Redirect without hanging & drops socket
+        let r4 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        match r4 {
+            HopOutcome::Redirect { status, location } => {
+                assert_eq!(status, StatusCode::FOUND);
+                assert_eq!(location, Some(Ok("/after-big-cl".into())));
+            }
+            _ => panic!("expected Redirect for oversized CL"),
+        }
+
+        // 5. Oversized chunked 302 -> opens connection 2, returns Redirect without hanging & drops socket
+        let r5 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        match r5 {
+            HopOutcome::Redirect { status, location } => {
+                assert_eq!(status, StatusCode::FOUND);
+                assert_eq!(location, Some(Ok("/after-big-chunked".into())));
+            }
+            _ => panic!("expected Redirect for oversized chunked"),
+        }
+
+        // 6. Stalled small Content-Length 302 -> bounded drain timeout (~250ms), must NOT wait 5s!
+        let t_stall = Instant::now();
+        let r6 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(5)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        let stall_elapsed = t_stall.elapsed();
+        match r6 {
+            HopOutcome::Redirect { status, location } => {
+                assert_eq!(status, StatusCode::FOUND);
+                assert_eq!(location, Some(Ok("/after-stalled-drain".into())));
+            }
+            _ => panic!("expected Redirect for stalled small CL"),
+        }
+        assert!(
+            stall_elapsed < Duration::from_secs(2),
+            "stalled small 3xx drain must not block for request_timeout (took {stall_elapsed:?})"
+        );
+
+        // 7. Final 200 OK -> opens connection 4 and succeeds cleanly
+        let r7 = execute_hop(
+            &pool,
+            make_test_params(&url, Duration::from_secs(2)),
+            BodyTarget::Metadata { max_size: 4096 },
+        )
+        .await
+        .unwrap();
+        match r7 {
+            HopOutcome::Success {
+                payload: BodyPayload::Bytes { bytes, .. },
+                ..
+            } => assert_eq!(bytes, b"ok"),
+            _ => panic!("expected Success for r7"),
+        }
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            4,
+            "oversized or stalled 3xx redirects must not return dirty sockets to the pool"
+        );
+
+        server.await.unwrap();
+    }
+
+    fn bench_pct_ms(sorted_us: &[u128], p: f64) -> f64 {
+        if sorted_us.is_empty() {
+            return 0.0;
+        }
+        let idx = ((sorted_us.len() - 1) as f64 * p).round() as usize;
+        sorted_us[idx] as f64 / 1000.0
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn bench_http1_pool_stage6_direct() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let mut chunked_wire = Vec::with_capacity(140 * 1024);
+        let chunk_block = vec![b'z'; 4096];
+        for _ in 0..32 {
+            write!(&mut chunked_wire, "{:x}\r\n", chunk_block.len()).unwrap();
+            chunked_wire.extend_from_slice(&chunk_block);
+            chunked_wire.extend_from_slice(b"\r\n");
+        }
+        chunked_wire.extend_from_slice(b"0\r\n\r\n");
+        let chunked_wire = Arc::new(chunked_wire);
+
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let srv_accepts = Arc::clone(&accept_count);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                srv_accepts.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.set_nodelay(true);
+                let cw = Arc::clone(&chunked_wire);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut filled = 0usize;
+                    loop {
+                        let header_end = loop {
+                            if let Some(pos) =
+                                buf[..filled].windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                break pos + 4;
+                            }
+                            if filled == buf.len() {
+                                buf.resize(buf.len() * 2, 0);
+                            }
+                            match stream.read(&mut buf[filled..]).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => filled += n,
+                            }
+                        };
+                        let (is_chunked, is_redir) = {
+                            let req_line = std::str::from_utf8(&buf[..header_end])
+                                .unwrap_or("")
+                                .lines()
+                                .next()
+                                .unwrap_or("");
+                            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                            (path.starts_with("/chunked"), path.starts_with("/redir"))
+                        };
+                        let rem = filled - header_end;
+                        if rem > 0 {
+                            buf.copy_within(header_end..filled, 0);
+                        }
+                        filled = rem;
+
+                        if is_chunked {
+                            let hdr = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                            if stream.write_all(hdr).await.is_err()
+                                || stream.write_all(&cw).await.is_err()
+                            {
+                                return;
+                            }
+                        } else if is_redir {
+                            let hdr = b"HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 256\r\n\r\n";
+                            let body = [b'r'; 256];
+                            if stream.write_all(hdr).await.is_err()
+                                || stream.write_all(&body).await.is_err()
+                            {
+                                return;
+                            }
+                        } else {
+                            let hdr = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n0123456789abcdef";
+                            if stream.write_all(hdr).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. Cold DNS + 120 concurrent requests via localhost (20 rounds)
+        let localhost_url = Url::parse(&format!("http://localhost:{}/ok", addr.port())).unwrap();
+        let mut dns_burst_us = Vec::with_capacity(20);
+        let mut dns_req_us = Vec::with_capacity(20 * 120);
+        for _ in 0..20 {
+            let pool = Arc::new(Http1Pool::new());
+            let t_b = Instant::now();
+            let mut js = tokio::task::JoinSet::new();
+            for _ in 0..120 {
+                let p = Arc::clone(&pool);
+                let u = localhost_url.clone();
+                js.spawn(async move {
+                    let t0 = Instant::now();
+                    let mut params = make_test_params(&u, Duration::from_secs(5));
+                    params.max_idle_per_host = 64;
+                    let res = execute_hop(&p, params, BodyTarget::Metadata { max_size: 4096 })
+                        .await
+                        .unwrap();
+                    assert!(matches!(res, HopOutcome::Success { .. }));
+                    t0.elapsed().as_micros()
+                });
+            }
+            while let Some(r) = js.join_next().await {
+                dns_req_us.push(r.unwrap());
+            }
+            dns_burst_us.push(t_b.elapsed().as_micros());
+        }
+        dns_burst_us.sort_unstable();
+        dns_req_us.sort_unstable();
+
+        // 2. Chunked 128 KiB (32x4KiB chunks) x 200 concurrent requests (6 rounds, pooled)
+        let pool = Arc::new(Http1Pool::new());
+        let chunk_url = Url::parse(&format!("http://{addr}/chunked")).unwrap();
+        let ok_url = Url::parse(&format!("http://{addr}/ok")).unwrap();
+        // Warm 64 connections in pool
+        {
+            let mut js = tokio::task::JoinSet::new();
+            for _ in 0..64 {
+                let p = Arc::clone(&pool);
+                let u = ok_url.clone();
+                js.spawn(async move {
+                    let mut params = make_test_params(&u, Duration::from_secs(5));
+                    params.max_idle_per_host = 64;
+                    let _ = execute_hop(&p, params, BodyTarget::Metadata { max_size: 4096 }).await;
+                });
+            }
+            while js.join_next().await.is_some() {}
+        }
+
+        let mut chunk_burst_us = Vec::with_capacity(6);
+        let mut chunk_req_us = Vec::with_capacity(6 * 200);
+        for _ in 0..6 {
+            let t_b = Instant::now();
+            let mut js = tokio::task::JoinSet::new();
+            for _ in 0..200 {
+                let p = Arc::clone(&pool);
+                let u = chunk_url.clone();
+                js.spawn(async move {
+                    let t0 = Instant::now();
+                    let mut params = make_test_params(&u, Duration::from_secs(5));
+                    params.max_idle_per_host = 64;
+                    let res =
+                        execute_hop(&p, params, BodyTarget::Metadata { max_size: 256 * 1024 })
+                            .await
+                            .unwrap();
+                    match res {
+                        HopOutcome::Success {
+                            payload: BodyPayload::Bytes { bytes, .. },
+                            ..
+                        } => assert_eq!(bytes.len(), 128 * 1024),
+                        _ => panic!("expected Success"),
+                    }
+                    t0.elapsed().as_micros()
+                });
+            }
+            while let Some(r) = js.join_next().await {
+                chunk_req_us.push(r.unwrap());
+            }
+            chunk_burst_us.push(t_b.elapsed().as_micros());
+        }
+        chunk_burst_us.sort_unstable();
+        chunk_req_us.sort_unstable();
+
+        // 3. 302 redirect (256-byte body) x 150 concurrent requests across 3 rounds
+        let redir_url = Url::parse(&format!("http://{addr}/redir")).unwrap();
+        let accepts_before_redir = accept_count.load(Ordering::Relaxed);
+        let mut redir_burst_us = Vec::with_capacity(3);
+        let mut redir_req_us = Vec::with_capacity(3 * 150);
+        for _ in 0..3 {
+            let t_b = Instant::now();
+            let mut js = tokio::task::JoinSet::new();
+            for _ in 0..150 {
+                let p = Arc::clone(&pool);
+                let u = redir_url.clone();
+                js.spawn(async move {
+                    let t0 = Instant::now();
+                    let mut params = make_test_params(&u, Duration::from_secs(5));
+                    params.max_idle_per_host = 64;
+                    let res = execute_hop(&p, params, BodyTarget::Metadata { max_size: 4096 })
+                        .await
+                        .unwrap();
+                    assert!(matches!(res, HopOutcome::Redirect { .. }));
+                    t0.elapsed().as_micros()
+                });
+            }
+            while let Some(r) = js.join_next().await {
+                redir_req_us.push(r.unwrap());
+            }
+            redir_burst_us.push(t_b.elapsed().as_micros());
+        }
+        let accepts_after_redir = accept_count.load(Ordering::Relaxed);
+        redir_burst_us.sort_unstable();
+        redir_req_us.sort_unstable();
+
+        // 4. Pure pool shard checkin/checkout churn under shard-wide cap (MAX_SHARD_IDLE_CONNS=64)
+        let mut churn_sockets = Vec::with_capacity(320);
+        for _ in 0..320 {
+            churn_sockets.push(TcpStream::connect(addr).await.unwrap());
+        }
+        let mut shard_keys = Vec::with_capacity(320);
+        let anchor_shard = pool.shard_for("shard-host-0:80");
+        for i in 0..20_000 {
+            let k = format!("shard-host-{i}:80");
+            if std::ptr::eq(pool.shard_for(&k), anchor_shard) {
+                shard_keys.push(k);
+                if shard_keys.len() == 320 {
+                    break;
+                }
+            }
+        }
+        let churn_pool = Http1Pool::new();
+        for (idx, s) in churn_sockets.drain(..64).enumerate() {
+            churn_pool.checkin(&shard_keys[idx], s, 4, Duration::from_secs(30));
+        }
+        let t_churn = Instant::now();
+        for (offset, s) in churn_sockets.drain(..).enumerate() {
+            let new_idx = 64 + offset;
+            // Every checkin runs with total_idle == 64 and triggers shard-wide eviction.
+            churn_pool.checkin(&shard_keys[new_idx], s, 4, Duration::from_secs(30));
+        }
+        let churn_elapsed = t_churn.elapsed();
+
+        println!("\n[bench_http1_pool_stage6_direct]");
+        println!(
+            "cold_dns_120_burst (20x): burst p50={:.2} ms p99={:.2} ms | req p50={:.2} ms p99={:.2} ms",
+            bench_pct_ms(&dns_burst_us, 0.50),
+            bench_pct_ms(&dns_burst_us, 0.99),
+            bench_pct_ms(&dns_req_us, 0.50),
+            bench_pct_ms(&dns_req_us, 0.99),
+        );
+        println!(
+            "chunked_128k_200_burst (6x): burst p50={:.2} ms p99={:.2} ms | req p50={:.2} ms p99={:.2} ms",
+            bench_pct_ms(&chunk_burst_us, 0.50),
+            bench_pct_ms(&chunk_burst_us, 0.99),
+            bench_pct_ms(&chunk_req_us, 0.50),
+            bench_pct_ms(&chunk_req_us, 0.99),
+        );
+        println!(
+            "redirect_302_150_burst (3x): burst p50={:.2} ms p99={:.2} ms | req p50={:.2} ms p99={:.2} ms | new_accepts={}",
+            bench_pct_ms(&redir_burst_us, 0.50),
+            bench_pct_ms(&redir_burst_us, 0.99),
+            bench_pct_ms(&redir_req_us, 0.50),
+            bench_pct_ms(&redir_req_us, 0.99),
+            accepts_after_redir - accepts_before_redir,
+        );
+        println!(
+            "same_shard_checkin_checkout_churn (10x64): {:.2} ms",
+            churn_elapsed.as_secs_f64() * 1000.0
+        );
+
+        server.abort();
     }
 }
