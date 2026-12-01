@@ -544,6 +544,26 @@ impl CachedMaintenanceLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    #[inline]
+    pub fn lock_id(&self) -> u64 {
+        self.entry.id
+    }
+}
+
+/// Lifetime-bound proof token borrowed from a `MaintenanceLockGuard` for scoped
+/// worker threads operating under the parent thread's active batch lease.
+#[derive(Debug, Clone, Copy)]
+pub struct SharedMaintenanceLease<'a> {
+    lock_id: u64,
+    _marker: PhantomData<&'a ()>,
+}
+
+impl SharedMaintenanceLease<'_> {
+    #[inline]
+    pub fn lock_id(self) -> u64 {
+        self.lock_id
+    }
 }
 
 /// Two-tier (in-process + cross-process `fs4`) maintenance lock guard.
@@ -562,6 +582,16 @@ pub struct MaintenanceLockGuard {
 }
 
 impl MaintenanceLockGuard {
+    /// Borrow a scoped `Send + Sync` proof token so parallel worker threads can share
+    /// this active maintenance lease without per-item lock acquisition or `pending_excl` deadlocks.
+    #[inline]
+    pub fn shared_lease(&self) -> SharedMaintenanceLease<'_> {
+        SharedMaintenanceLease {
+            lock_id: self.lock_id,
+            _marker: PhantomData,
+        }
+    }
+
     /// Acquire a shared maintenance lease with the default timeout.
     pub fn acquire_shared(path: &Path) -> Result<Self, std::io::Error> {
         Self::acquire_shared_timeout(path, CacheLock::DEFAULT_TIMEOUT)

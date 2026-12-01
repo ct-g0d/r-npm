@@ -16,7 +16,7 @@ pub mod storage;
 
 pub use error::{CacheError, PackError};
 pub use index::IndexEntry;
-pub use lock::{CacheLock, MaintenanceLockGuard};
+pub use lock::{CacheLock, MaintenanceLockGuard, SharedMaintenanceLease};
 pub use pack_store::{
     CasWriteJob, DecodedPackage, PackFileEntry, PackIndex, PackInputFile,
     PackStore, PackagePack, COUNT_LINK_FAIL, COUNT_LINK_OK, PACK_ALIGNMENT, TIME_CAS_WRITE,

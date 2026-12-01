@@ -1282,6 +1282,22 @@ pub fn is_junction(path: &Path) -> Result<bool, FsError> {
     is_reparse_point_or_symlink(&path_v)
 }
 
+/// Checks whether already-fetched `symlink_metadata` represents a symlink or
+/// (on Windows) a reparse point / NTFS junction, without an extra syscall.
+#[inline]
+pub fn is_reparse_or_symlink_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Fast check for whether a `DirEntry` is a symlink or (on Windows) a reparse point / NTFS junction.
 ///
 /// On Windows, `FileType::is_symlink()` returns `false` for directory junctions, whereas
@@ -1759,5 +1775,38 @@ mod directory_link_tests {
             std::path::PathBuf::from("..")
         );
         assert!(super::junction_points_to(&self_link, dir.path()));
+    }
+
+    #[test]
+    fn reparse_or_symlink_meta_matches_is_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_dir");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("junction_dir");
+        super::create_directory_link(&link, &target).unwrap();
+
+        let target_meta = std::fs::symlink_metadata(&target).unwrap();
+        let link_meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(!super::is_reparse_or_symlink_meta(&target_meta));
+        assert!(super::is_reparse_or_symlink_meta(&link_meta));
+        assert_eq!(
+            super::is_reparse_or_symlink_meta(&target_meta),
+            super::is_junction(&target).unwrap()
+        );
+        assert_eq!(
+            super::is_reparse_or_symlink_meta(&link_meta),
+            super::is_junction(&link).unwrap()
+        );
+
+        // Verify dangling junction/symlink also matches `is_junction` without following target.
+        let dangling_target = dir.path().join("missing_target");
+        let dangling_link = dir.path().join("dangling_junction");
+        super::create_directory_link(&dangling_link, &dangling_target).unwrap();
+        let dangling_meta = std::fs::symlink_metadata(&dangling_link).unwrap();
+        assert!(super::is_reparse_or_symlink_meta(&dangling_meta));
+        assert_eq!(
+            super::is_reparse_or_symlink_meta(&dangling_meta),
+            super::is_junction(&dangling_link).unwrap()
+        );
     }
 }

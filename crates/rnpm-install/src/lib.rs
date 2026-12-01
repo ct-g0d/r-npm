@@ -4209,6 +4209,37 @@ impl Installer {
         }
     }
 
+    fn check_and_warn_unreviewed_scripts_with_hints(
+        &self,
+        lockfile: &LockfileV3,
+        base_dir: &Path,
+        workspace_paths: &HashSet<String>,
+        known_manifests: Option<&HashMap<String, Manifest>>,
+        no_script_locations: Option<&HashSet<String>>,
+        compute_when_suppressed: bool,
+    ) -> bool {
+        let suppressed = self.options.ignore_scripts || self.options.silent;
+        if suppressed && !compute_when_suppressed {
+            return false;
+        }
+        let msg = policy::unreviewed_scripts_warning_with_hints(
+            lockfile,
+            base_dir,
+            workspace_paths,
+            &self.script_policy,
+            self.options.is_global,
+            known_manifests,
+            no_script_locations,
+        );
+        let has_warnings = !self.script_policy.warnings.is_empty() || msg.is_some();
+        if !suppressed {
+            if let Some(message) = msg {
+                eprintln!("{message}");
+            }
+        }
+        has_warnings
+    }
+
     fn writer_cfg_arc_ref(&self) -> &Arc<rnpm_fs::ParallelWriterConfig> {
         self.writer_cfg.get_or_init(|| {
             Arc::new(determine_writer_config(
@@ -8008,12 +8039,24 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             .iter()
             .map(|m| m.relative_path.clone())
             .collect();
-        self.warn_unreviewed_scripts_with_workspaces_and_hints(
+        let has_omit_filter =
+            self.options.omit_dev || self.options.omit_optional || self.options.omit_peer;
+        let has_peer_warnings = reify_report
+            .as_ref()
+            .is_some_and(|r| !r.peer_warnings.is_empty());
+        let will_write_stamp = !self.options.dry_run
+            && !self.options.package_lock_only
+            && !has_peer_warnings
+            && wrote_hidden_lock
+            && !has_omit_filter
+            && fast_path::is_pre_installer_eligible(&self.options);
+        let has_script_warnings = self.check_and_warn_unreviewed_scripts_with_hints(
             &lockfile,
             &loc_base_dir,
             &ws_paths,
             (!in_memory_manifests.is_empty()).then_some(&in_memory_manifests),
             (!no_script_locations.is_empty()).then_some(&no_script_locations),
+            will_write_stamp,
         );
         if let Some(opts) = lifecycle_opts {
             let _life_guard = collector.enter_phase(Phase::Lifecycle);
@@ -8051,9 +8094,14 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             };
 
         if !self.options.dry_run && !self.options.package_lock_only {
-            if let Ok(fingerprint) =
-                compute_project_fingerprint(&self.options.project_dir, &self.options)
-            {
+            let root_bytes_opt = std::fs::read(&manifest_path).ok();
+            let preloaded_root = root_bytes_opt.as_deref().map(|b| (b, &manifest));
+            if let Ok(fingerprint) = fast_path::compute_project_fingerprint_with_inputs(
+                &self.options.project_dir,
+                &self.options,
+                preloaded_root,
+                None,
+            ) {
                 let stored = format_stored_fingerprint(
                     &fingerprint,
                     computed_funding_count,
@@ -8067,13 +8115,15 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 .as_ref()
                 .is_some_and(|r| !r.peer_warnings.is_empty());
             if !has_peer_warnings && wrote_hidden_lock {
-                let _ = fast_path::write_fast_path_stamp(
+                let _ = fast_path::write_fast_path_stamp_with_inputs(
                     &self.options.project_dir,
                     &self.options,
-                    None,
+                    preloaded_root,
+                    Some(&lockfile),
+                    true,
                     None,
                     computed_funding_count,
-                    None,
+                    (!has_omit_filter).then_some(has_script_warnings),
                     Some(false),
                 );
             }
@@ -9492,6 +9542,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let worker_outputs: std::sync::Mutex<Vec<FusedWorkerOut>> =
                 std::sync::Mutex::new(Vec::with_capacity(workers));
 
+            let maint_batch = pack_store_ref
+                .acquire_maintenance_shared()
+                .map_err(|e| anyhow!("Failed to acquire shared pack store lease: {e}"))?;
+            let maint_lease = maint_batch.shared_lease();
             rnpm_fs::run_parallel(workers, &|| {
                 let mut out = FusedWorkerOut {
                     missing: Vec::new(),
@@ -9524,8 +9578,11 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     if integrity_str.is_empty() {
                         continue;
                     }
-                    let pack = match pack_store_ref.get_package_pack_uncached(integrity_str, false)
-                    {
+                    let pack = match pack_store_ref.get_package_pack_uncached_with_lease(
+                        integrity_str,
+                        false,
+                        maint_lease,
+                    ) {
                         Ok(Some(p)) => p,
                         _ => {
                             out.missing.push((
@@ -9545,7 +9602,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         .iter()
                         .all(|entry| pack.get_entry_slice(entry).is_some());
                     if !slices_ok {
-                        let _ = pack_store_ref.purge(integrity_str);
+                        let _ = pack_store_ref.purge_with_lease(integrity_str, maint_lease);
                         out.missing.push((
                             i,
                             pkg_key.clone(),
@@ -9739,6 +9796,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     .unwrap_or_else(|e| e.into_inner())
                     .push(out);
             });
+            drop(maint_batch);
 
             let mut missing_all = Vec::new();
             let mut all_symlinks = Vec::new();
@@ -11719,12 +11777,26 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             .iter()
             .map(|m| m.relative_path.clone())
             .collect();
-        self.warn_unreviewed_scripts_with_workspaces_and_hints(
+        // When `used_fast_path` was taken in `ci()`, `retain_not_omitted` was not applied to
+        // `lockfile`; fall back to `.package-lock.json` for `has_script_warnings` if omit flags are active.
+        let lockfile_is_omit_filtered = !used_fast_path
+            || (!self.options.omit_dev && !self.options.omit_optional && !self.options.omit_peer);
+        let has_peer_warnings = reify_report
+            .as_ref()
+            .is_some_and(|r| !r.peer_warnings.is_empty());
+        let will_write_stamp = !self.options.dry_run
+            && !self.options.package_lock_only
+            && !self.options.is_global
+            && !has_peer_warnings
+            && lockfile_is_omit_filtered
+            && fast_path::is_pre_installer_eligible(&self.options);
+        let has_script_warnings = self.check_and_warn_unreviewed_scripts_with_hints(
             &lockfile,
             &self.options.project_dir,
             &ws_paths,
             (!in_memory_manifests.is_empty()).then_some(&in_memory_manifests),
             (!no_script_locations.is_empty()).then_some(&no_script_locations),
+            will_write_stamp,
         );
         if let Some(opts) = lifecycle_opts {
             let _life_guard = collector.enter_phase(Phase::Lifecycle);
@@ -11739,17 +11811,17 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             || !checked_funding_pkgs.is_empty())
             && !self.options.is_global
         {
-                Some(compute_top_level_funding_count(
-                    &self.options,
-                    &lockfile,
-                    &loc_base_dir,
-                    Some(&platform_skipped_packages),
-                    &checked_funding_pkgs,
-                    &in_memory_manifests,
-                ))
-            } else {
-                None
-            };
+            Some(compute_top_level_funding_count(
+                &self.options,
+                &lockfile,
+                &loc_base_dir,
+                Some(&platform_skipped_packages),
+                &checked_funding_pkgs,
+                &in_memory_manifests,
+            ))
+        } else {
+            None
+        };
         let cached_script_locs: Option<Vec<String>> = if (used_fast_path || !missing_pack_results.is_empty()) && !self.options.is_global {
             Some(
                 lockfile
@@ -11764,9 +11836,15 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         };
 
         if !self.options.dry_run && !self.options.package_lock_only {
-            if let Ok(fingerprint) =
-                compute_project_fingerprint(&self.options.project_dir, &self.options)
-            {
+            let root_bytes_opt = std::fs::read(&manifest_path).ok();
+            let preloaded_root = root_bytes_opt.as_deref().map(|b| (b, &manifest));
+            let preloaded_lock = Some((lockfile_path.as_path(), lockfile_str.as_bytes()));
+            if let Ok(fingerprint) = fast_path::compute_project_fingerprint_with_inputs(
+                &self.options.project_dir,
+                &self.options,
+                preloaded_root,
+                preloaded_lock,
+            ) {
                 let stored = format_stored_fingerprint(
                     &fingerprint,
                     computed_funding_count,
@@ -11776,17 +11854,16 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     .cache()
                     .set_project_fingerprint(&self.options.project_dir, &stored);
             }
-            let has_peer_warnings = reify_report
-                .as_ref()
-                .is_some_and(|r| !r.peer_warnings.is_empty());
             if !has_peer_warnings && !self.options.is_global {
-                let _ = fast_path::write_fast_path_stamp(
+                let _ = fast_path::write_fast_path_stamp_with_inputs(
                     &self.options.project_dir,
                     &self.options,
-                    None,
-                    None,
+                    preloaded_root,
+                    Some(&lockfile),
+                    true,
+                    preloaded_lock,
                     computed_funding_count,
-                    None,
+                    lockfile_is_omit_filtered.then_some(has_script_warnings),
                     Some(false),
                 );
             }
