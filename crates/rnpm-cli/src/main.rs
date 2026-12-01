@@ -11033,7 +11033,7 @@ fn main() {
     let cli_overrides = rnpm_config::get_process_cli_overrides();
     let current_dir = resolve_command_dir(&cli.command, &inv_cwd, cli_overrides.as_ref());
 
-    // Pre-Config::load hot-noop sidecar fast path (`node_modules/.rnpm-fast-noop.v1`).
+    // Pre-Config::load hot-noop sidecar fast path (stored out-of-tree under `<cache_dir>/.rnpm-fast-noop/`).
     // Skips Config::load, Installer::new, Cache, PackStore, ScriptPolicy, and Tokio on hit.
     let mut pre_config_hit: Option<(rnpm_config::Config, rnpm_install::PreConfigHotNoopHit)> = None;
     let reused_ambient = ambient_config
@@ -11125,8 +11125,7 @@ fn main() {
                 && !save_optional
                 && !save_peer
                 && !no_save
-                && current_dir
-                    .join(rnpm_install::FAST_PATH_STAMP_REL_PATH)
+                && rnpm_install::resolve_fast_noop_stamp_path(&current_dir, cache.as_deref())
                     .is_file()
                 && rnpm_config::find_workspace_root(&current_dir).is_none()
             {
@@ -11334,12 +11333,7 @@ fn main() {
                     timing: None,
                     funding_count: hit.funding_count,
                 })
-            } else if !prep_opts.timing_val
-                && prep_opts.report_dir == current_dir
-                && current_dir
-                    .join(rnpm_install::FAST_PATH_STAMP_REL_PATH)
-                    .is_file()
-            {
+            } else if !prep_opts.timing_val && prep_opts.report_dir == current_dir {
                 match rnpm_install::try_pre_installer_hot_noop_sync(&prep_opts.options) {
                     Ok(hit) => hit,
                     Err(err) => finish_cli_error(&err),

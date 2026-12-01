@@ -85,15 +85,27 @@ fn test_pre_config_hot_noop_cli_end_to_end_and_env_invalidations() {
         cmd.output().unwrap()
     };
 
-    // Pass 1: stamps `node_modules/.rnpm-fast-noop.v1`
+    // Pass 1: writes out-of-tree sidecar inside isolated cache and leaves node_modules/ clean
     let first = run_rnpm(&["install", "--offline", "--no-audit", "--no-fund"], &[]);
     assert!(
         first.status.success(),
         "first install failed: {}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let stamp_path = root.join(rnpm_install::FAST_PATH_STAMP_REL_PATH);
-    assert!(stamp_path.is_file(), "sidecar stamp should be written");
+    assert!(
+        !root.join("node_modules/.rnpm-fast-noop.v1").exists(),
+        "node_modules/.rnpm-fast-noop.v1 must NOT exist inside node_modules/"
+    );
+    assert!(
+        !root.join("node_modules/.rnpm-fastpath.stamp").exists(),
+        "no legacy sidecar must exist inside node_modules/"
+    );
+    let stamp_path = rnpm_install::resolve_fast_noop_stamp_path(&root, Some(&cache));
+    assert!(
+        stamp_path.is_file(),
+        "out-of-tree sidecar stamp should be written inside cache_dir: {}",
+        stamp_path.display()
+    );
     let first_stdout = String::from_utf8_lossy(&first.stdout);
     assert!(
         first_stdout.contains("up to date in "),
@@ -342,7 +354,22 @@ fn test_pre_config_hot_noop_omit_aliases_npmrc_env_and_workspace_subdir() {
     std::fs::remove_file(pkg_a.join(".npmrc")).unwrap();
     let p3 = run_in_dir(&pkg_a, &["install", "--offline", "--no-audit", "--no-fund"], &[]);
     assert!(p3.status.success());
-    assert!(pkg_a.join(rnpm_install::FAST_PATH_STAMP_REL_PATH).is_file());
+    assert!(!pkg_a.join("node_modules/.rnpm-fast-noop.v1").exists());
+    assert!(rnpm_install::resolve_fast_noop_stamp_path(&pkg_a, Some(&cache)).is_file());
+
+    // `rnpm cache clean --force` cleans `.rnpm-fast-noop` without error
+    let clean_out = run_in_dir(&pkg_a, &["cache", "clean", "--force"], &[]);
+    assert!(
+        clean_out.status.success(),
+        "cache clean --force failed: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    assert!(!rnpm_install::resolve_fast_noop_stamp_path(&pkg_a, Some(&cache)).exists());
+
+    // Re-stamp before `--omit=development` check
+    let p3_restamp = run_in_dir(&pkg_a, &["install", "--offline", "--no-audit", "--no-fund"], &[]);
+    assert!(p3_restamp.status.success());
+    assert!(rnpm_install::resolve_fast_noop_stamp_path(&pkg_a, Some(&cache)).is_file());
 
     // 2. `--omit=development` must bypass pre_config stamp and prune `dev-dep`
     let omit_dev_out = run_in_dir(

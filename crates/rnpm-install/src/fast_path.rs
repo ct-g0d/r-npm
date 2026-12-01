@@ -1559,9 +1559,102 @@ pub fn enrich_lockfile_from_installed_manifests(
     }
 }
 
-pub const FAST_PATH_STAMP_FILE: &str = ".rnpm-fast-noop.v1";
-pub const FAST_PATH_STAMP_REL_PATH: &str = "node_modules/.rnpm-fast-noop.v1";
-const STAMP_MAGIC: &[u8; 8] = b"RNFNP002";
+const FAST_NOOP_CACHE_SUBDIR: &str = ".rnpm-fast-noop";
+const STAMP_MAGIC: &[u8; 8] = b"RNFNP003";
+static TEMP_STAMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn canonical_project_dir_key(project_dir: &Path) -> String {
+    let resolved = std::fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let cleaned = path_clean::clean(resolved);
+    #[cfg(windows)]
+    {
+        let s = cleaned.to_string_lossy();
+        let stripped = s
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+            .unwrap_or_else(|| s.into_owned());
+        stripped.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        cleaned.to_string_lossy().into_owned()
+    }
+}
+
+fn env_npm_config_cache_dir() -> Option<PathBuf> {
+    let mut fallback: Option<PathBuf> = None;
+    for (k_os, v_os) in std::env::vars_os() {
+        let k = k_os.to_string_lossy();
+        if k.eq_ignore_ascii_case("npm_config_cache") && !v_os.is_empty() {
+            let p = PathBuf::from(v_os);
+            if k == "npm_config_cache" {
+                return Some(p);
+            }
+            if fallback.is_none() {
+                fallback = Some(p);
+            }
+        }
+    }
+    fallback
+}
+
+fn resolve_fast_noop_stamp_path_inner(
+    project_dir: &Path,
+    explicit_cache_dir: Option<&Path>,
+    config: Option<&Config>,
+) -> (PathBuf, String) {
+    let cache_root = explicit_cache_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            rnpm_config::get_process_cli_overrides()
+                .as_ref()
+                .and_then(|o| o.get("cache"))
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            config.and_then(|cfg| {
+                cfg.npmrc
+                    .settings
+                    .get("cache")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+        })
+        .or_else(env_npm_config_cache_dir)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|a| PathBuf::from(a).join("rnpm").join("cache"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join(".rnpm-cache"));
+
+    let key = canonical_project_dir_key(project_dir);
+    let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+    let hex = HEXLOWER.encode(&digest);
+    (
+        cache_root
+            .join(FAST_NOOP_CACHE_SUBDIR)
+            .join(format!("{hex}.v1")),
+        key,
+    )
+}
+
+/// Resolve the out-of-tree sidecar stamp path in rnpm's cache directory for `project_dir`.
+pub fn resolve_fast_noop_stamp_path(project_dir: &Path, cache_dir: Option<&Path>) -> PathBuf {
+    resolve_fast_noop_stamp_path_inner(project_dir, cache_dir, None).0
+}
+
+pub(crate) fn remove_fast_path_stamp(project_dir: &Path, options: &InstallOptions) {
+    let (stamp_path, _) = resolve_fast_noop_stamp_path_inner(
+        project_dir,
+        options.cache_dir.as_deref(),
+        options.config_override.as_ref(),
+    );
+    let _ = std::fs::remove_file(stamp_path);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
@@ -1594,6 +1687,7 @@ struct InstalledPkgStamp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FastPathStamp {
+    canonical_project_dir: String,
     rnpm_version: String,
     host_os: String,
     host_arch: String,
@@ -1780,6 +1874,7 @@ impl<'a> StampReader<'a> {
 impl FastPathStamp {
     fn encode(&self) -> Vec<u8> {
         let mut w = StampWriter::new();
+        w.str(&self.canonical_project_dir);
         w.str(&self.rnpm_version);
         w.str(&self.host_os);
         w.str(&self.host_arch);
@@ -1905,6 +2000,7 @@ impl FastPathStamp {
             return None;
         }
         let mut r = StampReader(&payload[STAMP_MAGIC.len()..]);
+        let canonical_project_dir = r.str()?;
         let rnpm_version = r.str()?;
         let host_os = r.str()?;
         let host_arch = r.str()?;
@@ -2075,6 +2171,7 @@ impl FastPathStamp {
         }
 
         Some(Self {
+            canonical_project_dir,
             rnpm_version,
             host_os,
             host_arch,
@@ -2903,8 +3000,11 @@ pub fn write_fast_path_stamp(
     let (omit_dev, omit_optional, omit_peer) = effective_omit_flags(effective_opts);
     let platform_skipped = crate::lockfile_platform_skipped_packages(actual, &platform);
 
-    let stamp_path = project_dir.join(FAST_PATH_STAMP_REL_PATH);
-    let legacy_stamp_path = node_modules.join(".rnpm-fastpath.stamp");
+    let (stamp_path, canonical_project_dir) = resolve_fast_noop_stamp_path_inner(
+        project_dir,
+        effective_opts.cache_dir.as_deref(),
+        effective_opts.config_override.as_ref(),
+    );
 
     let Ok(nm_meta) = std::fs::symlink_metadata(&node_modules) else {
         return Ok(());
@@ -2918,30 +3018,22 @@ pub fn write_fast_path_stamp(
     let Ok(nm_mtime) = nm_meta.modified() else {
         return Ok(());
     };
-    let Some((mut nm_dir_mtime_secs, mut nm_dir_mtime_nanos)) = system_time_to_pair_opt(nm_mtime)
-    else {
+    let Some((nm_dir_mtime_secs, nm_dir_mtime_nanos)) = system_time_to_pair_opt(nm_mtime) else {
         return Ok(());
     };
     let Ok(hidden_meta) = std::fs::symlink_metadata(&hidden_path) else {
         return Ok(());
     };
-    let Ok(mut hidden_mtime) = hidden_meta.modified() else {
+    let Ok(hidden_mtime) = hidden_meta.modified() else {
         return Ok(());
     };
-    let hidden_readonly = hidden_meta.permissions().readonly();
-    if hidden_readonly && (nm_mtime > hidden_mtime || !stamp_path.exists()) {
+    if nm_mtime > hidden_mtime {
         return Ok(());
     }
-    let Some(mut hidden_lock_stamp) = file_stamp_from_path(&hidden_path) else {
+    let Some(hidden_lock_stamp) = file_stamp_from_path(&hidden_path) else {
         return Ok(());
     };
-    // Compare directory/package mtimes against at least nm_mtime when nm_mtime > hidden_mtime
-    // so clean recovery after transient node_modules updates can proceed safely before final sync.
-    let mtime_ceiling = if nm_mtime > hidden_mtime {
-        nm_mtime
-    } else {
-        hidden_mtime
-    };
+    let mtime_ceiling = hidden_mtime;
 
     // Scan node_modules on disk and match against hidden lockfile entries.
     let mut disk_top_dirs: HashMap<String, (PathBuf, bool)> = HashMap::new();
@@ -3382,40 +3474,8 @@ pub fn write_fast_path_stamp(
         .clone()
         .unwrap_or_else(|| cfg.npmrc.registry.to_string());
 
-    // All read-only checks passed: now clean legacy stamp, align hidden lockfile mtime if needed,
-    // and atomically write the sidecar stamp.
-    if legacy_stamp_path.exists() {
-        let _ = std::fs::remove_file(&legacy_stamp_path);
-    }
-    if let (Ok(nm_now_meta), Ok(hidden_now_meta)) = (
-        std::fs::symlink_metadata(&node_modules),
-        std::fs::symlink_metadata(&hidden_path),
-    ) {
-        if let (Ok(nm_now), Ok(hidden_now)) = (nm_now_meta.modified(), hidden_now_meta.modified()) {
-            if nm_now > hidden_now {
-                if std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&hidden_path)
-                    .and_then(|f| f.set_modified(nm_now))
-                    .is_err()
-                {
-                    return Ok(());
-                }
-                hidden_mtime = nm_now;
-                let Some(hl) = file_stamp_from_path(&hidden_path) else {
-                    return Ok(());
-                };
-                hidden_lock_stamp = hl;
-            }
-            if let Some((secs, nanos)) = system_time_to_pair_opt(nm_now) {
-                nm_dir_mtime_secs = secs;
-                nm_dir_mtime_nanos = nanos;
-            }
-        }
-    }
-    let _ = hidden_mtime;
-
-    let mut stamp = FastPathStamp {
+    let stamp = FastPathStamp {
+        canonical_project_dir,
         rnpm_version: env!("CARGO_PKG_VERSION").to_string(),
         host_os: std::env::consts::OS.to_string(),
         host_arch: std::env::consts::ARCH.to_string(),
@@ -3460,74 +3520,40 @@ pub fn write_fast_path_stamp(
         workspace_targets,
     };
 
-    for attempt in 0..2 {
-        let encoded = stamp.encode();
-        let write_ok = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&stamp_path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                f.write_all(&encoded)?;
-                f.flush()
-            })
-            .is_ok();
-        if !write_ok {
-            let _ = std::fs::remove_file(&stamp_path);
-            return Ok(());
-        }
-        let Ok(nm_after) = std::fs::symlink_metadata(&node_modules).and_then(|m| m.modified())
-        else {
-            let _ = std::fs::remove_file(&stamp_path);
-            return Ok(());
-        };
-        let Some((after_secs, after_nanos)) = system_time_to_pair_opt(nm_after) else {
-            let _ = std::fs::remove_file(&stamp_path);
-            return Ok(());
-        };
-        if after_secs == stamp.nm_dir_mtime_secs && after_nanos == stamp.nm_dir_mtime_nanos {
-            break;
-        }
-        if attempt == 0 {
-            if let Ok(hidden_after) =
-                std::fs::symlink_metadata(&hidden_path).and_then(|m| m.modified())
-            {
-                if nm_after > hidden_after {
-                    if std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&hidden_path)
-                        .and_then(|f| f.set_modified(nm_after))
-                        .is_err()
-                    {
-                        let _ = std::fs::remove_file(&stamp_path);
-                        return Ok(());
-                    }
-                    if let Some(hl) = file_stamp_from_path(&hidden_path) {
-                        stamp.hidden_lock = hl;
-                    }
-                }
-            }
-            stamp.nm_dir_mtime_secs = after_secs;
-            stamp.nm_dir_mtime_nanos = after_nanos;
-        } else {
-            let _ = std::fs::remove_file(&stamp_path);
+    // Never write into node_modules/ — persist atomically under <cache_dir>/.rnpm-fast-noop/.
+    if let Some(parent) = stamp_path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
             return Ok(());
         }
     }
-
-    // Safety invariant: never leave node_modules mtime newer than .package-lock.json mtime.
-    if let (Ok(nm_after), Ok(hidden_after)) = (
-        std::fs::symlink_metadata(&node_modules).and_then(|m| m.modified()),
-        std::fs::symlink_metadata(&hidden_path).and_then(|m| m.modified()),
-    ) {
-        if nm_after > hidden_after {
-            debug!(
-                "write_fast_path_stamp: removing stamp because nm_after ({:?}) > hidden_after ({:?})",
-                nm_after, hidden_after
-            );
-            let _ = std::fs::remove_file(&stamp_path);
-        }
+    let encoded = stamp.encode();
+    let seq = TEMP_STAMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        stamp_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("stamp"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = stamp_path.with_file_name(tmp_name);
+    let write_ok = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&encoded)?;
+            f.flush()
+        })
+        .is_ok();
+    if !write_ok {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Ok(());
+    }
+    if std::fs::rename(&tmp_path, &stamp_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
 
     Ok(())
@@ -3543,6 +3569,7 @@ fn verify_stamp_filesystem_and_inputs(
     if stamp.rnpm_version != env!("CARGO_PKG_VERSION")
         || stamp.host_os != std::env::consts::OS
         || stamp.host_arch != std::env::consts::ARCH
+        || stamp.canonical_project_dir != canonical_project_dir_key(project_dir)
     {
         return None;
     }
@@ -3909,7 +3936,7 @@ fn verify_stamp_filesystem_and_inputs(
     Some((lockfile_version_num, root_bytes))
 }
 
-/// Ultra-lightweight pre-`Config::load` hot-noop sidecar check using `node_modules/.rnpm-fast-noop.v1`.
+/// Ultra-lightweight pre-`Config::load` hot-noop sidecar check stored under `<cache_dir>/.rnpm-fast-noop/`.
 ///
 /// Validates CLI flags, relevant env vars, `.npmrc` chain (including absent files), manifests,
 /// lockfiles, and `node_modules` tree integrity without calling `Config::load`, `Installer::new`,
@@ -3917,7 +3944,7 @@ fn verify_stamp_filesystem_and_inputs(
 pub fn try_pre_config_hot_noop_sync(
     query: &PreConfigNoopQuery<'_>,
 ) -> Result<Option<PreConfigHotNoopHit>> {
-    let stamp_path = query.project_dir.join(FAST_PATH_STAMP_REL_PATH);
+    let stamp_path = resolve_fast_noop_stamp_path(query.project_dir, query.cache_dir);
     let Ok(stamp_bytes) = std::fs::read(&stamp_path) else {
         return Ok(None);
     };
@@ -3982,7 +4009,7 @@ pub fn try_pre_config_hot_noop_sync(
     }))
 }
 
-/// Pre-`Installer::new` hot-noop fast path using `node_modules/.rnpm-fast-noop.v1`.
+/// Pre-`Installer::new` hot-noop fast path using the out-of-tree sidecar in `<cache_dir>/.rnpm-fast-noop/`.
 ///
 /// Validates all project manifests, lockfiles, configs, CLI options, `node_modules` tree,
 /// package manifests, and `.bin` shims without initializing `Installer`, `Cache`, `PackStore`,
@@ -3995,15 +4022,6 @@ pub fn try_pre_installer_hot_noop_sync(
         return Ok(None);
     }
     let project_dir = &options.project_dir;
-    let stamp_path = project_dir.join(FAST_PATH_STAMP_REL_PATH);
-    let Ok(stamp_bytes) = std::fs::read(&stamp_path) else {
-        debug!("Pre-installer fast path miss: stamp unreadable");
-        return Ok(None);
-    };
-    let Some(stamp) = FastPathStamp::decode_and_verify(&stamp_bytes) else {
-        debug!("Pre-installer fast path miss: stamp decode/checksum failed");
-        return Ok(None);
-    };
 
     let mut normalized_opts;
     let effective_opts: &InstallOptions = if options.config_override.is_some() {
@@ -4021,6 +4039,20 @@ pub fn try_pre_installer_hot_noop_sync(
             return Ok(None);
         }
         &normalized_opts
+    };
+
+    let (stamp_path, _) = resolve_fast_noop_stamp_path_inner(
+        project_dir,
+        effective_opts.cache_dir.as_deref(),
+        effective_opts.config_override.as_ref(),
+    );
+    let Ok(stamp_bytes) = std::fs::read(&stamp_path) else {
+        debug!("Pre-installer fast path miss: stamp unreadable");
+        return Ok(None);
+    };
+    let Some(stamp) = FastPathStamp::decode_and_verify(&stamp_bytes) else {
+        debug!("Pre-installer fast path miss: stamp decode/checksum failed");
+        return Ok(None);
     };
 
     if stamp.bin_links_enabled != effective_opts.bin_links {
@@ -4717,14 +4749,18 @@ mod tests {
         lockfile.save_to_file(&root.join("package-lock.json")).unwrap();
         lockfile.save_hidden(root).unwrap();
 
+        let cache_dir = root.join("cache");
         let mut opts = InstallOptions::default();
         opts.project_dir = root.to_path_buf();
+        opts.cache_dir = Some(cache_dir.clone());
         let cfg = Config::default();
         opts.config_override = Some(cfg.clone());
         crate::normalize_install_options_with_config(&mut opts, &cfg).unwrap();
 
         write_fast_path_stamp(root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
-        assert!(root.join(FAST_PATH_STAMP_REL_PATH).is_file());
+        assert!(!root.join("node_modules/.rnpm-fast-noop.v1").exists());
+        let stamp_path = resolve_fast_noop_stamp_path(root, Some(&cache_dir));
+        assert!(stamp_path.is_file());
         assert!(validate_hidden_lockfile(root, Some(&opts)));
 
         let hit = try_pre_installer_hot_noop_sync(&opts).unwrap();
@@ -4732,7 +4768,6 @@ mod tests {
         assert_eq!(hit.unwrap().reify.unwrap().inventory, 2);
 
         // Corrupt stamp -> safe miss
-        let stamp_path = root.join(FAST_PATH_STAMP_REL_PATH);
         let orig_stamp = std::fs::read(&stamp_path).unwrap();
         std::fs::write(&stamp_path, b"corrupt").unwrap();
         assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
@@ -4838,9 +4873,16 @@ mod tests {
         lockfile.save_to_file(&root.join("package-lock.json")).unwrap();
         lockfile.save_hidden(root).unwrap();
 
+        let cache_dir = tmp.path().join("rnpm-cache");
+        let make_query = || {
+            let mut q = PreConfigNoopQuery::new(root);
+            q.cache_dir = Some(&cache_dir);
+            q
+        };
         let make_opts = || {
             let mut opts = InstallOptions::default();
             opts.project_dir = root.to_path_buf();
+            opts.cache_dir = Some(cache_dir.clone());
             opts.cli_flags_fingerprint = Some(cli_flags_fingerprint_from_options(&opts));
             let cfg = Config::load(Some(root)).unwrap_or_default();
             opts.config_override = Some(cfg.clone());
@@ -4850,7 +4892,9 @@ mod tests {
 
         let opts = make_opts();
         write_fast_path_stamp(root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
-        let stamp_path = root.join(FAST_PATH_STAMP_REL_PATH);
+        assert!(!root.join("node_modules/.rnpm-fast-noop.v1").exists());
+        assert!(!root.join("node_modules/.rnpm-fastpath.stamp").exists());
+        let stamp_path = resolve_fast_noop_stamp_path(root, Some(&cache_dir));
         let orig_stamp = std::fs::read(&stamp_path).unwrap();
         let decoded = FastPathStamp::decode_and_verify(&orig_stamp).expect("stamp decode");
         let hidden_path = root.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
@@ -4874,7 +4918,7 @@ mod tests {
             "expected pre-installer fast path hit (stamp={:?})",
             decoded.bin_dir_stamp
         );
-        let hit = try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        let hit = try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .unwrap_or_else(|| {
                 panic!(
@@ -4892,23 +4936,23 @@ mod tests {
         // 2. CLI flag variations miss pre-config check.
         let omit_vec = vec!["dev".to_string()];
         let inc_vec = vec!["optional".to_string()];
-        let mut q_omit = PreConfigNoopQuery::new(root);
+        let mut q_omit = make_query();
         q_omit.omit = &omit_vec;
         assert!(try_pre_config_hot_noop_sync(&q_omit).unwrap().is_none());
 
-        let mut q_inc = PreConfigNoopQuery::new(root);
+        let mut q_inc = make_query();
         q_inc.include = &inc_vec;
         assert!(try_pre_config_hot_noop_sync(&q_inc).unwrap().is_none());
 
-        let mut q_offline = PreConfigNoopQuery::new(root);
+        let mut q_offline = make_query();
         q_offline.offline = true;
         assert!(try_pre_config_hot_noop_sync(&q_offline).unwrap().is_none());
 
-        let mut q_ignore = PreConfigNoopQuery::new(root);
+        let mut q_ignore = make_query();
         q_ignore.ignore_scripts = true;
         assert!(try_pre_config_hot_noop_sync(&q_ignore).unwrap().is_none());
 
-        let mut q_strat = PreConfigNoopQuery::new(root);
+        let mut q_strat = make_query();
         q_strat.install_strategy = Some("nested");
         assert!(try_pre_config_hot_noop_sync(&q_strat).unwrap().is_none());
 
@@ -4918,56 +4962,56 @@ mod tests {
             r#"{"name":"precfg-test","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"foo":"^1.0.1","@scope/bar":"^1.0.0"}}"#,
         )
         .unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::write(root.join("package.json"), root_pkg_orig).unwrap();
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
         // 4. package-lock.json deleted -> miss, restored & re-stamped -> hit.
         let lock_bytes = std::fs::read(root.join("package-lock.json")).unwrap();
         std::fs::remove_file(root.join("package-lock.json")).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::write(root.join("package-lock.json"), &lock_bytes).unwrap();
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
         // 5. npm-shrinkwrap.json added -> miss, removed -> hit.
         std::fs::write(root.join("npm-shrinkwrap.json"), &lock_bytes).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::remove_file(root.join("npm-shrinkwrap.json")).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
         // 6. .npmrc created -> miss; stamped with .npmrc -> hit; edited -> miss; deleted -> miss.
         std::fs::write(root.join(".npmrc"), "fund=false\n").unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
-        let hit_npmrc = try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        let hit_npmrc = try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .expect("expected hit after re-stamping with .npmrc");
         assert!(!hit_npmrc.default_fund);
         std::fs::write(root.join(".npmrc"), "fund=true\n").unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::remove_file(root.join(".npmrc")).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
@@ -4980,18 +5024,18 @@ mod tests {
             r#"{"name":"@ws/a","version":"1.0.1"}"#,
         )
         .unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::write(ws_dir.join("package.json"), &orig_ws_pkg).unwrap();
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
         std::fs::write(ws_dir.join(".npmrc"), "ignore-scripts=true\n").unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::remove_file(ws_dir.join(".npmrc")).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
@@ -4999,19 +5043,20 @@ mod tests {
         let removed_shim = shim_paths[0].clone();
         let shim_bytes = std::fs::read(&removed_shim).unwrap();
         std::fs::remove_file(&removed_shim).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::write(&removed_shim, &shim_bytes).unwrap();
+        lockfile.save_hidden(root).unwrap();
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
         // 9. Deleted scoped package, nested package, or leftover trash -> miss.
         std::fs::remove_dir_all(&scoped_dir).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::create_dir_all(&scoped_dir).unwrap();
@@ -5020,11 +5065,12 @@ mod tests {
             r#"{"name":"@scope/bar","version":"1.0.0"}"#,
         )
         .unwrap();
+        lockfile.save_hidden(root).unwrap();
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
 
         std::fs::remove_dir_all(&nested_dir).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::create_dir_all(&nested_dir).unwrap();
@@ -5033,26 +5079,28 @@ mod tests {
             r#"{"name":"nested-dep","version":"1.0.0"}"#,
         )
         .unwrap();
+        lockfile.save_hidden(root).unwrap();
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
 
         let trash_dir = nm.join(".rnpm-trash-test");
         std::fs::create_dir_all(&trash_dir).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         std::fs::remove_dir_all(&trash_dir).unwrap();
+        lockfile.save_hidden(root).unwrap();
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
 
         // Corrupt / truncated stamp -> miss
-        std::fs::write(&stamp_path, b"RNFNP001").unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        std::fs::write(&stamp_path, b"RNFNP003").unwrap();
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
             .unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
@@ -5062,14 +5110,15 @@ mod tests {
             let real_nm = root.join("node_modules_real");
             std::fs::rename(&nm, &real_nm).unwrap();
             rnpm_fs::create_junction(&nm, &real_nm).unwrap();
-            assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+            assert!(try_pre_config_hot_noop_sync(&make_query())
                 .unwrap()
                 .is_none());
             std::fs::remove_dir(&nm).unwrap();
             std::fs::rename(&real_nm, &nm).unwrap();
+            lockfile.save_hidden(root).unwrap();
             write_fast_path_stamp(root, &make_opts(), None, None, Some(0), Some(false), Some(false))
                 .unwrap();
-            assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+            assert!(try_pre_config_hot_noop_sync(&make_query())
                 .unwrap()
                 .is_some());
         }
@@ -5083,7 +5132,7 @@ mod tests {
         let post_opts = make_opts();
         write_fast_path_stamp(root, &post_opts, None, None, Some(0), Some(false), Some(false))
             .unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         assert!(try_pre_installer_hot_noop_sync(&post_opts).unwrap().is_none());
@@ -5177,9 +5226,16 @@ mod tests {
         lockfile.save_to_file(&root.join("package-lock.json")).unwrap();
         lockfile.save_hidden(&root).unwrap();
 
+        let cache_dir = tmp.path().join("rnpm-cache");
+        let make_query = || {
+            let mut q = PreConfigNoopQuery::new(&root);
+            q.cache_dir = Some(&cache_dir);
+            q
+        };
         let make_opts = || {
             let mut opts = InstallOptions::default();
             opts.project_dir = root.clone();
+            opts.cache_dir = Some(cache_dir.clone());
             opts.cli_flags_fingerprint = Some(cli_flags_fingerprint_from_options(&opts));
             let cfg = Config::load(Some(&root)).unwrap_or_default();
             opts.config_override = Some(cfg.clone());
@@ -5187,7 +5243,7 @@ mod tests {
             opts
         };
 
-        // Ensure early bail in write_fast_path_stamp leaves NO 0-byte stamp on disk.
+        // Ensure early bail in write_fast_path_stamp leaves NO stamp on disk (neither in node_modules nor cache).
         let early_trash = nm.join(".rnpm-trash-early");
         std::fs::create_dir_all(&early_trash).unwrap();
         write_fast_path_stamp(
@@ -5200,24 +5256,27 @@ mod tests {
             Some(false),
         )
         .unwrap();
-        let stamp_path = root.join(FAST_PATH_STAMP_REL_PATH);
+        let stamp_path = resolve_fast_noop_stamp_path(&root, Some(&cache_dir));
         assert!(
             !stamp_path.exists(),
-            "early bail in write_fast_path_stamp must not leave a 0-byte sidecar"
+            "early bail in write_fast_path_stamp must not leave an out-of-tree sidecar"
         );
+        assert!(!root.join("node_modules/.rnpm-fast-noop.v1").exists());
         std::fs::remove_dir_all(&early_trash).unwrap();
 
         let opts = make_opts();
+        lockfile.save_hidden(&root).unwrap();
         write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
+        assert!(!root.join("node_modules/.rnpm-fast-noop.v1").exists());
         assert!(stamp_path.is_file());
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
         // 1.1: `--omit` aliases & case-insensitive tokens must miss pre_config.
         for bad_omit in ["development", "prod", "production", "DEV", "Optional", "Peer"] {
             let omit_arr = vec![bad_omit.to_string()];
-            let mut q = PreConfigNoopQuery::new(&root);
+            let mut q = make_query();
             q.omit = &omit_arr;
             assert!(
                 try_pre_config_hot_noop_sync(&q).unwrap().is_none(),
@@ -5234,14 +5293,14 @@ mod tests {
         let trans_pj = trans_dir.join("package.json");
         let trans_bytes = std::fs::read(&trans_pj).unwrap();
         std::fs::remove_file(&trans_pj).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
         std::fs::write(&trans_pj, &trans_bytes).unwrap();
         lockfile.save_hidden(&root).unwrap();
         write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
@@ -5249,7 +5308,7 @@ mod tests {
         let nested_pj = nested_unscoped.join("package.json");
         let nested_bytes = std::fs::read(&nested_pj).unwrap();
         std::fs::write(&nested_pj, b"").unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
@@ -5259,7 +5318,7 @@ mod tests {
 
         // 1.3: Deleting nested scoped package leaving empty `@nscope` dir must miss BOTH paths.
         std::fs::remove_dir_all(&nested_scope_pkg).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
@@ -5279,13 +5338,13 @@ mod tests {
             r#"{"name":"outer","version":"1.0.0","workspaces":["child"]}"#,
         )
         .unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());
         std::fs::write(parent.join("package.json"), &orig_parent).unwrap();
         write_fast_path_stamp(&root, &opts, None, None, Some(0), Some(false), Some(false)).unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_some());
 
@@ -5293,7 +5352,7 @@ mod tests {
         let broken_ws = ws_glob_dir.join("broken");
         std::fs::create_dir_all(&broken_ws).unwrap();
         std::fs::write(broken_ws.join("package.json"), b"{not valid json").unwrap();
-        assert!(try_pre_config_hot_noop_sync(&PreConfigNoopQuery::new(&root))
+        assert!(try_pre_config_hot_noop_sync(&make_query())
             .unwrap()
             .is_none());
         assert!(try_pre_installer_hot_noop_sync(&opts).unwrap().is_none());

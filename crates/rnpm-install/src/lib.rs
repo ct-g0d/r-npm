@@ -52,9 +52,9 @@ mod legacy_lock;
 pub use legacy_lock::detect_lockfile_version;
 pub use fast_path::{
     compute_cli_flags_fingerprint, compute_input_fingerprint, compute_project_fingerprint,
-    try_pre_config_hot_noop_sync, try_pre_installer_hot_noop_sync, validate_hidden_lockfile,
-    validate_hidden_lockfile_simple, write_fast_path_stamp, PreConfigHotNoopHit,
-    PreConfigNoopQuery, FAST_PATH_STAMP_FILE, FAST_PATH_STAMP_REL_PATH,
+    resolve_fast_noop_stamp_path, try_pre_config_hot_noop_sync, try_pre_installer_hot_noop_sync,
+    validate_hidden_lockfile, validate_hidden_lockfile_simple, write_fast_path_stamp,
+    PreConfigHotNoopHit, PreConfigNoopQuery,
 };
 
 pub mod timing;
@@ -609,20 +609,14 @@ async fn flush_pending_packument_writes(
 }
 
 /// npm never creates node_modules when nothing is reified, so drop one that
-/// holds nothing but the hidden lockfile / fast-path stamp.
+/// holds nothing but the hidden lockfile.
 fn remove_node_modules_if_empty(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
-    if names.iter().all(|n| {
-        n == ".package-lock.json"
-            || n == crate::fast_path::FAST_PATH_STAMP_FILE
-            || n == ".rnpm-fastpath.stamp"
-    }) {
+    if names.iter().all(|n| n == ".package-lock.json") {
         let _ = std::fs::remove_file(dir.join(".package-lock.json"));
-        let _ = std::fs::remove_file(dir.join(crate::fast_path::FAST_PATH_STAMP_FILE));
-        let _ = std::fs::remove_file(dir.join(".rnpm-fastpath.stamp"));
         let _ = std::fs::remove_dir(dir);
     }
 }
@@ -862,6 +856,77 @@ impl ExtractionCleanupGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
+}
+
+/// Ensures every non-dot package directory (including `@scope/<pkg>`) on disk is accounted for
+/// by `hidden.packages`, preventing stale coarse-mtime NTFS/filesystem clock ticks from hiding
+/// recently added extraneous packages during incremental warm installs.
+fn hidden_lockfile_covers_top_level_disk_dirs(
+    node_modules_dir: &Path,
+    hidden: &LockfileV3,
+) -> bool {
+    let hidden_has_pkg = |rel_key: &str| -> bool {
+        if hidden.packages.contains_key(rel_key) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            hidden.packages.keys().any(|k| {
+                if k.contains('\\') {
+                    k.replace('\\', "/").eq_ignore_ascii_case(rel_key)
+                } else {
+                    k.eq_ignore_ascii_case(rel_key)
+                }
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+
+    let Ok(entries) = std::fs::read_dir(node_modules_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        let is_sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&entry, &ft);
+        if name_str.starts_with('@') && ft.is_dir() && !is_sym {
+            let Ok(sub_entries) = std::fs::read_dir(entry.path()) else {
+                return false;
+            };
+            for sub in sub_entries.flatten() {
+                let sub_name = sub.file_name();
+                let sub_str = sub_name.to_string_lossy();
+                if sub_str.starts_with('.') {
+                    continue;
+                }
+                let Ok(sub_ft) = sub.file_type() else {
+                    return false;
+                };
+                let sub_sym = rnpm_fs::is_dir_entry_reparse_or_symlink(&sub, &sub_ft);
+                if sub_ft.is_dir() || sub_sym {
+                    let key = format!("node_modules/{name_str}/{sub_str}");
+                    if !hidden_has_pkg(&key) {
+                        return false;
+                    }
+                }
+            }
+        } else if ft.is_dir() || is_sym {
+            let key = format!("node_modules/{name_str}");
+            if !hidden_has_pkg(&key) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn package_metadata_from_lockfile(name: &str, lf: &LockfileV3) -> Option<PackageMetadata> {
@@ -7929,10 +7994,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 if hidden_path.exists() {
                     let _ = std::fs::remove_file(&hidden_path);
                 }
-                let stamp_path = loc_base_dir.join(fast_path::FAST_PATH_STAMP_REL_PATH);
-                if stamp_path.exists() {
-                    let _ = std::fs::remove_file(&stamp_path);
-                }
+                fast_path::remove_fast_path_stamp(&loc_base_dir, &self.options);
                 let nm_dir = loc_base_dir.join("node_modules");
                 remove_node_modules_if_empty(&nm_dir);
             }
@@ -8566,7 +8628,11 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         .is_none_or(|nm| nm <= hm)
                 });
             let loaded_hidden_for_inc = if hidden_mtime_ok {
-                LockfileV3::load_from_file_readonly(&hidden_path).ok()
+                LockfileV3::load_from_file_readonly(&hidden_path)
+                    .ok()
+                    .filter(|hidden| {
+                        hidden_lockfile_covers_top_level_disk_dirs(&node_modules_dir, hidden)
+                    })
             } else {
                 None
             };
