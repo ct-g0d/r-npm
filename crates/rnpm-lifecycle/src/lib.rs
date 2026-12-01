@@ -37,6 +37,9 @@ pub mod process_guard {
     type BOOL = i32;
     type DWORD = u32;
 
+    pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     #[repr(C)]
     struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
         per_process_user_time_limit: i64,
@@ -70,9 +73,25 @@ pub mod process_guard {
         peak_job_memory_limit: usize,
     }
 
+    #[repr(C)]
+    struct THREADENTRY32 {
+        dw_size: DWORD,
+        cnt_usage: DWORD,
+        th32_thread_id: DWORD,
+        th32_owner_process_id: DWORD,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: DWORD,
+    }
+
+    // Keep KILL_ON_JOB_CLOSE without BREAKAWAY_OK so scripts cannot escape containment
+    // with CREATE_BREAKAWAY_FROM_JOB. Nested Job Objects are supported on Windows 8+/10/11.
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x00002000;
     const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: DWORD = 0x00000008;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const TH32CS_SNAPTHREAD: DWORD = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: DWORD = 0x0002;
+    const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
     extern "system" {
         fn CreateJobObjectW(lpJobAttributes: *const std::ffi::c_void, lpName: *const u16)
@@ -86,6 +105,17 @@ pub mod process_guard {
         fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
         fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) -> BOOL;
         fn CloseHandle(hObject: HANDLE) -> BOOL;
+        fn CreateToolhelp32Snapshot(dwFlags: DWORD, th32ProcessID: DWORD) -> HANDLE;
+        fn Thread32First(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
+        fn Thread32Next(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
+        fn OpenThread(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwThreadId: DWORD) -> HANDLE;
+        fn ResumeThread(hThread: HANDLE) -> DWORD;
+        fn GetConsoleWindow() -> HANDLE;
+    }
+
+    /// Returns `true` when the current process is attached to a Windows console.
+    pub fn has_console_window() -> bool {
+        unsafe { !GetConsoleWindow().is_null() }
     }
 
     pub struct ProcessTreeGuard {
@@ -130,6 +160,14 @@ pub mod process_guard {
             }
         }
 
+        #[cfg(test)]
+        pub(crate) fn with_invalid_handle_for_test() -> Self {
+            Self {
+                job_handle: std::ptr::null_mut(),
+                terminated: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
         pub fn assign_process(&self, process_handle: RawHandle) -> bool {
             unsafe {
                 if self.job_handle.is_null() {
@@ -163,6 +201,96 @@ pub mod process_guard {
                     CloseHandle(self.job_handle);
                     self.job_handle = std::ptr::null_mut();
                 }
+            }
+        }
+    }
+
+    /// Resumes all threads belonging to a process spawned with `CREATE_SUSPENDED`.
+    pub fn resume_process_threads(pid: u32) -> std::io::Result<()> {
+        struct HandleGuard(HANDLE);
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        const ERROR_NO_MORE_FILES: i32 = 18;
+        const ERROR_BAD_LENGTH: i32 = 24;
+
+        unsafe {
+            let mut snapshot = INVALID_HANDLE_VALUE;
+            for _ in 0..8 {
+                snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if !snapshot.is_null() && snapshot != INVALID_HANDLE_VALUE {
+                    break;
+                }
+                if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_BAD_LENGTH) {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _snap_guard = HandleGuard(snapshot);
+
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<THREADENTRY32>() as DWORD;
+
+            if Thread32First(snapshot, &mut entry) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+
+            let mut resumed_any = false;
+            let mut first_err: Option<std::io::Error> = None;
+
+            loop {
+                if entry.th32_owner_process_id == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
+                    if thread.is_null() {
+                        if first_err.is_none() {
+                            first_err = Some(std::io::Error::last_os_error());
+                        }
+                    } else {
+                        let prev_suspend_count = ResumeThread(thread);
+                        let resume_err = if prev_suspend_count == u32::MAX {
+                            Some(std::io::Error::last_os_error())
+                        } else {
+                            None
+                        };
+                        CloseHandle(thread);
+                        if let Some(err) = resume_err {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        } else {
+                            resumed_any = true;
+                        }
+                    }
+                }
+
+                entry.dw_size = std::mem::size_of::<THREADENTRY32>() as DWORD;
+                if Thread32Next(snapshot, &mut entry) == 0 {
+                    let next_err = std::io::Error::last_os_error();
+                    if next_err.raw_os_error() != Some(ERROR_NO_MORE_FILES) && first_err.is_none() {
+                        first_err = Some(next_err);
+                    }
+                    break;
+                }
+            }
+
+            if let Some(err) = first_err {
+                Err(err)
+            } else if !resumed_any {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("No threads found for suspended process {pid}"),
+                ))
+            } else {
+                Ok(())
             }
         }
     }
@@ -221,24 +349,25 @@ pub mod process_guard {
 
         pub fn terminate(&self, exit_code: u32) -> bool {
             self.terminated.store(true, Ordering::SeqCst);
-            let pid = self.pgid.load(Ordering::SeqCst);
+            let pid = self.pgid.swap(0, Ordering::SeqCst);
             if pid > 0 {
                 // Send signal according to exit_code then SIGKILL to entire process group
+                #[cfg(unix)]
                 unsafe {
-                    #[cfg(unix)]
-                    {
-                        let sig = match exit_code {
-                            130 => libc::SIGINT,
-                            143 => libc::SIGTERM,
-                            _ => libc::SIGTERM,
-                        };
-                        libc::kill(-pid, sig);
-                        libc::kill(-pid, libc::SIGKILL) == 0
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        false
-                    }
+                    let sig = match exit_code {
+                        130 => libc::SIGINT,
+                        143 => libc::SIGTERM,
+                        _ => libc::SIGTERM,
+                    };
+                    libc::kill(-pid, sig);
+                    let kill_res = libc::kill(-pid, libc::SIGKILL);
+                    kill_res == 0
+                        || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = exit_code;
+                    false
                 }
             } else {
                 true
@@ -1543,9 +1672,14 @@ pub fn node_version_for(path: &Path) -> String {
     if let Some(version) = read_official_node_pe_version(path) {
         return version;
     }
-    std::process::Command::new(path)
-        .arg("--version")
-        .output()
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(process_guard::CREATE_NO_WINDOW);
+    }
+    cmd.output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -2546,6 +2680,7 @@ fn apply_context_overrides_to_precomputed_env(
     env: &mut HashMap<String, String>,
     ctx: &LifecycleContext,
 ) {
+    env.retain(|k, _| !is_sensitive_credential_key(k));
     let cmd = match ctx.event.as_str() {
         "preinstall" | "install" | "postinstall" => "install",
         "prepack" | "postpack" => "pack",
@@ -2574,9 +2709,6 @@ fn apply_context_overrides_to_precomputed_env(
             "npm_config_node_gyp".to_string(),
             gyp.to_string_lossy().to_string(),
         );
-    }
-    if let Some(script) = ctx.extra_env.get("npm_lifecycle_script") {
-        env.insert("npm_lifecycle_script".into(), script.clone());
     }
 }
 
@@ -2632,6 +2764,11 @@ pub fn precompute_lifecycle_env_with_manifest(
 /// The process environment follows npm's current package-field contract. Keep
 /// build_lifecycle_env's full manifest expansion available to existing callers.
 fn build_process_env(ctx: &LifecycleContext) -> HashMap<String, String> {
+    if let Some(ref precomputed) = ctx.precomputed_env {
+        let mut env = precomputed.clone();
+        apply_context_overrides_to_precomputed_env(&mut env, ctx);
+        return env;
+    }
     if let Some(ref cfg) = ctx.config {
         build_script_env_with_config(ctx, cfg)
     } else {
@@ -3069,12 +3206,93 @@ pub(crate) fn create_shell_command(ctx: &LifecycleContext) -> Command {
     } else {
         cmd.arg("-c").arg(&ctx.script_cmd);
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     cmd
+}
+
+/// Spawns `cmd` inside a pre-created Windows Job Object using `CREATE_SUSPENDED` (plus
+/// `CREATE_NO_WINDOW` only when the parent process has no console window, so children with
+/// inherited stdin never lose their parent console handle while headless runs never flash
+/// a console popup).
+/// Note: `CommandExt::creation_flags` replaces any previously set flags on `cmd`.
+/// Assigns the process to the Job Object before resuming its primary thread so fast scripts cannot
+/// spawn grandchildren outside the Job Object. Fails closed if assignment or thread resume fails.
+#[cfg(windows)]
+pub(crate) fn spawn_contained_command_with_guard(
+    cmd: &mut Command,
+    guard: &process_guard::ProcessTreeGuard,
+    context_label: &str,
+) -> Result<std::process::Child> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+
+    let flags = if process_guard::has_console_window() {
+        process_guard::CREATE_SUSPENDED
+    } else {
+        process_guard::CREATE_SUSPENDED | process_guard::CREATE_NO_WINDOW
+    };
+    cmd.creation_flags(flags);
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn {context_label}"))?;
+
+    if !guard.assign_process(child.as_raw_handle()) {
+        let os_err = std::io::Error::last_os_error();
+        let pid = child.id();
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!(
+            "Failed to assign {context_label} (pid {pid}) to Windows Job Object: {os_err}"
+        );
+    }
+
+    if let Err(err) = process_guard::resume_process_threads(child.id()) {
+        let pid = child.id();
+        let _ = guard.terminate(1);
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!(
+            "Failed to resume suspended {context_label} (pid {pid}) after Job Object assignment: {err}"
+        );
+    }
+
+    Ok(child)
+}
+
+/// Spawns `cmd` under process-tree containment (Windows suspended Job Object attachment with
+/// `CREATE_NO_WINDOW` only when the parent has no console window, or Unix process-group
+/// tracking via `cmd.process_group(0)`).
+fn spawn_contained_command(
+    cmd: &mut Command,
+    active_process_limit: Option<u32>,
+    context_label: &str,
+) -> Result<(std::process::Child, process_guard::ProcessTreeGuard)> {
+    #[cfg(windows)]
+    {
+        let guard = process_guard::ProcessTreeGuard::new_with_limits(active_process_limit)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Failed to create Windows Job Object for {context_label}")
+            })?;
+        let child = spawn_contained_command_with_guard(cmd, &guard, context_label)?;
+        Ok((child, guard))
+    }
+    #[cfg(not(windows))]
+    {
+        let guard = process_guard::ProcessTreeGuard::new_with_limits(active_process_limit)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Failed to create process tree guard for {context_label}")
+            })?;
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn {context_label}"))?;
+        guard.assign_process(child.id());
+        Ok((child, guard))
+    }
 }
 
 fn load_config_for_context(ctx: &LifecycleContext) -> rnpm_config::Config {
@@ -3142,27 +3360,11 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
         cmd.stderr(std::process::Stdio::inherit());
     }
 
-    let guard =
-        process_guard::ProcessTreeGuard::new_with_limits(ctx.sandbox_policy.max_active_processes);
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to spawn lifecycle script for {}", ctx.package_name))?;
-
-    #[cfg(windows)]
-    if let Some(ref g) = guard {
-        use std::os::windows::io::AsRawHandle;
-        if !g.assign_process(child.as_raw_handle()) {
-            warn!(
-                "Failed to assign process to Windows Job Object for {}",
-                ctx.package_name
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    if let Some(ref g) = guard {
-        g.assign_process(child.id());
-    }
+    let (mut child, guard) = spawn_contained_command(
+        &mut cmd,
+        ctx.sandbox_policy.max_active_processes,
+        &format!("lifecycle script for {}", ctx.package_name),
+    )?;
 
     // Drain piped stdout and stderr concurrently using dedicated worker threads
     let child_stdout = child.stdout.take();
@@ -3190,9 +3392,7 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
                     "Lifecycle script '{}' timed out after {:?}; terminating process tree for {}",
                     ctx.event, timeout, ctx.package_name
                 );
-                if let Some(ref g) = guard {
-                    g.terminate(124);
-                }
+                guard.terminate(124);
                 let _ = child.kill();
                 let _ = child.wait();
                 if let Some(handle) = stdout_handle {
@@ -3231,9 +3431,7 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
                                 "Lifecycle script '{}' timed out after {:?}; terminating process tree for {}",
                                 ctx.event, timeout, ctx.package_name
                             );
-                            if let Some(ref g) = guard {
-                                g.terminate(124);
-                            }
+                            guard.terminate(124);
                             let _ = child.kill();
                             let _ = child.wait();
                             if let Some(handle) = stdout_handle {
@@ -3268,9 +3466,7 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
 
     // Descendants may inherit the pipe handles after the shell exits. Reap the
     // process tree before waiting for EOF, just as the async executor does.
-    if let Some(ref g) = guard {
-        g.terminate(0);
-    }
+    guard.terminate(0);
 
     let stdout_str = stdout_handle
         .and_then(|h| h.join().ok())
@@ -3294,11 +3490,6 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
             ctx.package_name,
             status.code()
         );
-    }
-
-    // Explicitly guarantee cleanup of any remaining grandchild processes on exit
-    if let Some(ref g) = guard {
-        g.terminate(0);
     }
 
     Ok(status)
@@ -3371,28 +3562,12 @@ where
         cmd.stderr(std::process::Stdio::inherit());
     }
 
-    let guard = std::sync::Arc::new(process_guard::ProcessTreeGuard::new_with_limits(
+    let (mut child, guard) = spawn_contained_command(
+        &mut cmd,
         ctx.sandbox_policy.max_active_processes,
-    ));
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to spawn lifecycle script for {}", ctx.package_name))?;
-
-    #[cfg(windows)]
-    if let Some(ref g) = *guard {
-        use std::os::windows::io::AsRawHandle;
-        if !g.assign_process(child.as_raw_handle()) {
-            warn!(
-                "Failed to assign process to Windows Job Object for {}",
-                ctx.package_name
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    if let Some(ref g) = *guard {
-        g.assign_process(child.id());
-    }
+        &format!("lifecycle script for {}", ctx.package_name),
+    )?;
+    let guard = Arc::new(guard);
 
     // Drain piped stdout and stderr concurrently using tokio worker tasks
     let child_stdout = child.stdout.take();
@@ -3411,15 +3586,13 @@ where
 
     // Cancellation guard to ensure immediate termination if future is dropped/aborted
     struct CancellationGuard {
-        guard: std::sync::Arc<Option<process_guard::ProcessTreeGuard>>,
+        guard: Arc<process_guard::ProcessTreeGuard>,
         completed: bool,
     }
     impl Drop for CancellationGuard {
         fn drop(&mut self) {
             if !self.completed {
-                if let Some(ref g) = *self.guard {
-                    g.terminate(1);
-                }
+                self.guard.terminate(1);
             }
         }
     }
@@ -3434,13 +3607,13 @@ where
         (child, res)
     });
 
-    let timeout_fut = async {
-        let effective_timeout = ctx.timeout.or(ctx.sandbox_policy.max_execution_time);
+    let effective_timeout = ctx.timeout.or(ctx.sandbox_policy.max_execution_time);
+    let timeout_fut = async move {
         if let Some(timeout) = effective_timeout {
             tokio::time::sleep(timeout).await;
-            true
+            timeout
         } else {
-            std::future::pending::<bool>().await
+            std::future::pending::<std::time::Duration>().await
         }
     };
 
@@ -3474,11 +3647,12 @@ where
                 .map_err(|e| anyhow::anyhow!("Lifecycle execution task for {pkg_name} interrupted: {e}"))?;
             wait_res
         }
-        _ = timeout_fut => {
-            warn!("Lifecycle script '{}' timed out after {:?}; terminating process tree for {pkg_name}", ctx.event, ctx.timeout.unwrap_or_default());
-            if let Some(ref g) = *guard_clone {
-                g.terminate(124);
-            }
+        timed_out_after = timeout_fut => {
+            warn!(
+                "Lifecycle script '{}' timed out after {:?}; terminating process tree for {pkg_name}",
+                ctx.event, timed_out_after
+            );
+            guard_clone.terminate(124);
             cancel_guard.completed = true;
             await_terminated_task(&mut wait_handle).await;
             if let Some(ref mut t) = stdout_task {
@@ -3489,15 +3663,16 @@ where
             }
             return Err(anyhow::Error::from(ScriptExitError {
                 exit_code: 124,
-                message: format!("Lifecycle script '{}' timed out after {:?}", ctx.event, ctx.timeout.unwrap_or_default()),
+                message: format!(
+                    "Lifecycle script '{}' timed out after {:?}",
+                    ctx.event, timed_out_after
+                ),
             }));
         }
         sig = signal_fut => {
             warn!("Received {sig}; terminating lifecycle process tree for {pkg_name}");
             let exit_code = if sig == "SIGINT" { 130 } else { 143 };
-            if let Some(ref g) = *guard_clone {
-                g.terminate(exit_code);
-            }
+            guard_clone.terminate(exit_code);
             cancel_guard.completed = true;
             await_terminated_task(&mut wait_handle).await;
             if let Some(ref mut t) = stdout_task {
@@ -3513,9 +3688,7 @@ where
         }
         _ = abort_fut => {
             warn!("Abort signal triggered; terminating lifecycle process tree for {pkg_name}");
-            if let Some(ref g) = *guard_clone {
-                g.terminate(143);
-            }
+            guard_clone.terminate(143);
             cancel_guard.completed = true;
             await_terminated_task(&mut wait_handle).await;
             if let Some(ref mut t) = stdout_task {
@@ -3532,9 +3705,7 @@ where
     };
 
     // Guarantee cleanup of any remaining grandchild processes on exit
-    if let Some(ref g) = *guard {
-        g.terminate(0);
-    }
+    guard.terminate(0);
 
     let status = status_res.with_context(|| {
         format!(
@@ -3963,22 +4134,11 @@ fn build_binary_command_windows(
     }
 }
 
-/// Spawns and executes a standalone binary or command with full TTY stdin/stdout forwarding,
-/// process tree guard containment (Windows Job Object or Unix process group),
-/// signal propagation, and non-zero exit code fidelity.
-pub fn execute_binary(
-    binary_path: &Path,
-    args: &[String],
+fn build_binary_env(
     current_dir: &Path,
     path_entries: &[PathBuf],
     extra_env: &HashMap<String, String>,
-) -> Result<ExitStatus> {
-    info!(
-        "Executing binary {} in {}",
-        binary_path.display(),
-        current_dir.display()
-    );
-
+) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = HashMap::new();
     for (k, v) in std::env::vars() {
         if !is_sensitive_credential_key(&k) {
@@ -4021,15 +4181,39 @@ pub fn execute_binary(
             .unwrap_or_else(|| current_dir.to_string_lossy().to_string()),
     );
 
+    env
+}
+
+/// Spawns and executes a standalone binary or command with full TTY stdin/stdout forwarding,
+/// process tree guard containment (Windows Job Object or Unix process group),
+/// signal propagation, and non-zero exit code fidelity.
+pub fn execute_binary(
+    binary_path: &Path,
+    args: &[String],
+    current_dir: &Path,
+    path_entries: &[PathBuf],
+    extra_env: &HashMap<String, String>,
+) -> Result<ExitStatus> {
+    info!(
+        "Executing binary {} in {}",
+        binary_path.display(),
+        current_dir.display()
+    );
+
+    let env = build_binary_env(current_dir, path_entries, extra_env);
+
     #[cfg(windows)]
     let mut cmd = build_binary_command_windows(binary_path, args, current_dir, &env);
 
     #[cfg(not(windows))]
     let mut cmd = {
-        use std::os::unix::process::CommandExt;
         let mut c = Command::new(binary_path);
         c.args(args);
-        c.process_group(0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
         c
     };
 
@@ -4041,35 +4225,18 @@ pub fn execute_binary(
     cmd.stdout(std::process::Stdio::inherit());
     cmd.stderr(std::process::Stdio::inherit());
 
-    let guard = process_guard::ProcessTreeGuard::new();
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to spawn binary '{}'", binary_path.display()))?;
-
-    #[cfg(windows)]
-    if let Some(ref g) = guard {
-        use std::os::windows::io::AsRawHandle;
-        if !g.assign_process(child.as_raw_handle()) {
-            warn!(
-                "Failed to assign process to Windows Job Object for {}",
-                binary_path.display()
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    if let Some(ref g) = guard {
-        g.assign_process(child.id());
-    }
+    let (mut child, guard) = spawn_contained_command(
+        &mut cmd,
+        None,
+        &format!("binary '{}'", binary_path.display()),
+    )?;
 
     let status = child
         .wait()
         .with_context(|| format!("Failed to wait for binary '{}'", binary_path.display()))?;
 
-    if let Some(ref g) = guard {
-        let code = status.code().unwrap_or(0) as u32;
-        g.terminate(code);
-    }
+    let code = status.code().unwrap_or(0) as u32;
+    guard.terminate(code);
 
     Ok(status)
 }
@@ -4092,57 +4259,20 @@ where
         current_dir.display()
     );
 
-    let mut env: HashMap<String, String> = HashMap::new();
-    for (k, v) in std::env::vars() {
-        if !is_sensitive_credential_key(&k) {
-            env.insert(k, v);
-        }
-    }
-    for (k, v) in extra_env {
-        if !is_sensitive_credential_key(k) {
-            env.insert(k.clone(), v.clone());
-        }
-    }
-
-    let existing_path = std::env::var("PATH")
-        .or_else(|_| std::env::var("Path"))
-        .unwrap_or_default();
-    let joined_custom = std::env::join_paths(path_entries)
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let final_path = if joined_custom.is_empty() {
-        existing_path
-    } else if existing_path.is_empty() {
-        joined_custom
-    } else {
-        format!(
-            "{joined_custom}{}{existing_path}",
-            if cfg!(windows) { ";" } else { ":" }
-        )
-    };
-    env.remove("Path");
-    env.remove("path");
-    env.insert("PATH".to_string(), final_path.clone());
-    #[cfg(windows)]
-    env.insert("Path".to_string(), final_path);
-
-    env.insert(
-        "INIT_CWD".to_string(),
-        extra_env
-            .get("INIT_CWD")
-            .cloned()
-            .unwrap_or_else(|| current_dir.to_string_lossy().to_string()),
-    );
+    let env = build_binary_env(current_dir, path_entries, extra_env);
 
     #[cfg(windows)]
     let mut cmd = build_binary_command_windows(binary_path, args, current_dir, &env);
 
     #[cfg(not(windows))]
     let mut cmd = {
-        use std::os::unix::process::CommandExt;
         let mut c = Command::new(binary_path);
         c.args(args);
-        c.process_group(0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            c.process_group(0);
+        }
         c
     };
 
@@ -4154,40 +4284,24 @@ where
     cmd.stdout(std::process::Stdio::inherit());
     cmd.stderr(std::process::Stdio::inherit());
 
-    let guard = std::sync::Arc::new(process_guard::ProcessTreeGuard::new());
-
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Failed to spawn binary '{}'", binary_path.display()))?;
-
-    #[cfg(windows)]
-    if let Some(ref g) = *guard {
-        use std::os::windows::io::AsRawHandle;
-        if !g.assign_process(child.as_raw_handle()) {
-            warn!(
-                "Failed to assign process to Windows Job Object for {}",
-                binary_path.display()
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    if let Some(ref g) = *guard {
-        g.assign_process(child.id());
-    }
+    let (mut child, guard) = spawn_contained_command(
+        &mut cmd,
+        None,
+        &format!("binary '{}'", binary_path.display()),
+    )?;
+    let guard = Arc::new(guard);
 
     let bin_display = binary_path.display().to_string();
     let guard_clone = guard.clone();
 
     struct CancellationGuard {
-        guard: std::sync::Arc<Option<process_guard::ProcessTreeGuard>>,
+        guard: Arc<process_guard::ProcessTreeGuard>,
         completed: bool,
     }
     impl Drop for CancellationGuard {
         fn drop(&mut self) {
             if !self.completed {
-                if let Some(ref g) = *self.guard {
-                    g.terminate(1);
-                }
+                self.guard.terminate(1);
             }
         }
     }
@@ -4235,9 +4349,7 @@ where
         sig = signal_fut => {
             warn!("Received {sig}; terminating process tree for {bin_display}");
             let exit_code = if sig == "SIGINT" { 130 } else { 143 };
-            if let Some(ref g) = *guard_clone {
-                g.terminate(exit_code);
-            }
+            guard_clone.terminate(exit_code);
             cancel_guard.completed = true;
             await_terminated_task(&mut wait_handle).await;
             return Err(anyhow::Error::from(ScriptExitError {
@@ -4247,9 +4359,7 @@ where
         }
         _ = abort_fut => {
             warn!("Abort signal triggered; terminating process tree for {bin_display}");
-            if let Some(ref g) = *guard_clone {
-                g.terminate(143);
-            }
+            guard_clone.terminate(143);
             cancel_guard.completed = true;
             await_terminated_task(&mut wait_handle).await;
             return Err(anyhow::Error::from(ScriptExitError {
@@ -4259,9 +4369,7 @@ where
         }
     };
 
-    if let Some(ref g) = *guard {
-        g.terminate(0);
-    }
+    guard.terminate(0);
 
     let status =
         status_res.with_context(|| format!("Failed to wait for binary '{bin_display}'"))?;
@@ -4296,8 +4404,69 @@ pub async fn execute_topological_with_abort(
     opts: &LifecycleOptions,
     abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
-    execute_dependency_hooks_with_abort(nodes, opts, abort_rx.clone()).await?;
-    execute_root_hooks_with_abort(root_manifest, opts, abort_rx).await
+    if opts.ignore_scripts || opts.sandbox_policy.level == SandboxLevel::Disabled {
+        return Ok(());
+    }
+
+    if let Some(ref rx) = abort_rx {
+        if *rx.borrow() {
+            return Err(anyhow::anyhow!(
+                "Topological lifecycle execution aborted by signal"
+            ));
+        }
+    }
+
+    let has_dep_hooks = nodes.iter().any(|node| {
+        node.source
+            .lifecycle_hooks()
+            .iter()
+            .any(|h| node.manifest.scripts.get(*h).is_some_and(|cmd| !cmd.is_empty()))
+    });
+    let has_root_hooks = ROOT_INSTALL_HOOKS.iter().any(|&hook| {
+        root_manifest
+            .scripts
+            .get(hook)
+            .is_some_and(|cmd| !cmd.is_empty())
+    });
+
+    if !has_dep_hooks && !has_root_hooks {
+        return Ok(());
+    }
+
+    let trusted_cfg = get_trusted_config();
+    let reused_trusted = trusted_cfg.is_some();
+    let root_config = Arc::new(trusted_cfg.unwrap_or_else(|| {
+        rnpm_config::Config::load(Some(&opts.root_dir)).unwrap_or_default()
+    }));
+    let base_env = Arc::new(ScriptBaseEnv::build(
+        &opts.root_dir,
+        &root_config,
+        None,
+        None,
+        None,
+    ));
+
+    if has_dep_hooks {
+        execute_dependency_hooks_with_shared_env(
+            nodes,
+            opts,
+            abort_rx.clone(),
+            Some((Arc::clone(&root_config), Arc::clone(&base_env))),
+        )
+        .await?;
+    }
+    if has_root_hooks {
+        // Reuse the precomputed env when the caller supplied a trusted config or no
+        // dependency hooks ran; otherwise reload so `.npmrc` changes written by a
+        // dependency hook are visible to root hooks.
+        let root_shared = if reused_trusted || !has_dep_hooks {
+            Some((root_config.as_ref(), base_env.as_ref()))
+        } else {
+            None
+        };
+        execute_root_hooks_with_shared_env(root_manifest, opts, abort_rx, root_shared).await?;
+    }
+    Ok(())
 }
 
 /// Build dependencies before persisting the reified tree's metadata.
@@ -4312,6 +4481,15 @@ async fn execute_dependency_hooks_with_abort(
     nodes: &[LifecyclePackageNode],
     opts: &LifecycleOptions,
     abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<()> {
+    execute_dependency_hooks_with_shared_env(nodes, opts, abort_rx, None).await
+}
+
+async fn execute_dependency_hooks_with_shared_env(
+    nodes: &[LifecyclePackageNode],
+    opts: &LifecycleOptions,
+    abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    shared_env: Option<(Arc<rnpm_config::Config>, Arc<ScriptBaseEnv>)>,
 ) -> Result<()> {
     if opts.ignore_scripts || opts.sandbox_policy.level == SandboxLevel::Disabled {
         return Ok(());
@@ -4489,16 +4667,22 @@ async fn execute_dependency_hooks_with_abort(
         return Ok(());
     }
 
-    let root_config = Arc::new(get_trusted_config().unwrap_or_else(|| {
-        rnpm_config::Config::load(Some(&opts.root_dir)).unwrap_or_default()
-    }));
-    let base_env = Arc::new(ScriptBaseEnv::build(
-        &opts.root_dir,
-        &root_config,
-        None,
-        None,
-        None,
-    ));
+    let (root_config, base_env) = match shared_env {
+        Some(pair) => pair,
+        None => {
+            let cfg = Arc::new(get_trusted_config().unwrap_or_else(|| {
+                rnpm_config::Config::load(Some(&opts.root_dir)).unwrap_or_default()
+            }));
+            let env = Arc::new(ScriptBaseEnv::build(
+                &opts.root_dir,
+                &cfg,
+                None,
+                None,
+                None,
+            ));
+            (cfg, env)
+        }
+    };
 
     let mut ready_hooks = std::collections::VecDeque::new();
     let mut zero_queue = std::collections::VecDeque::new();
@@ -4602,7 +4786,7 @@ async fn execute_dependency_hooks_with_abort(
                     script_cmd,
                     (*root_config).clone(),
                 );
-                let mut hook_env = if i == last_i {
+                let hook_env = if i == last_i {
                     std::mem::take(&mut precomputed)
                 } else {
                     precomputed.clone()
@@ -4621,7 +4805,6 @@ async fn execute_dependency_hooks_with_abort(
                 ctx.capture_output = opts.capture_output && !opts.foreground_scripts;
                 ctx.node_gyp = opts.node_gyp.clone();
                 ctx.offline = opts.offline;
-                apply_context_overrides_to_precomputed_env(&mut hook_env, &ctx);
                 ctx.precomputed_env = Some(hook_env);
 
                 let mut rx_caller_wait = caller_rx.clone();
@@ -4783,6 +4966,7 @@ fn prepare_root_hook_contexts(
     root_manifest: &Manifest,
     opts: &LifecycleOptions,
     trusted_config: Option<&rnpm_config::Config>,
+    shared_base_env: Option<&ScriptBaseEnv>,
 ) -> (Vec<LifecycleContext>, bool) {
     if opts.ignore_scripts || opts.sandbox_policy.level == SandboxLevel::Disabled {
         return (Vec::new(), true);
@@ -4813,15 +4997,29 @@ fn prepare_root_hook_contexts(
             opts.init_cwd.to_string_lossy().to_string(),
         );
     }
-    let mut root_precomputed = Some(precompute_lifecycle_env_with_manifest(
-        &opts.root_dir,
-        &opts.root_dir,
-        root_manifest.name.as_deref().unwrap_or("root"),
-        root_manifest.version.as_deref(),
-        &root_config,
-        Some(&base_extra),
-        Some(root_manifest),
-    ));
+    let pkg_name = root_manifest.name.as_deref().unwrap_or("root");
+    let mut root_precomputed = Some(if let Some(base) = shared_base_env {
+        base.build_package_env_with_manifest(
+            &opts.root_dir,
+            pkg_name,
+            root_manifest.version.as_deref(),
+            "run",
+            "",
+            Some(&base_extra),
+            None,
+            Some(root_manifest),
+        )
+    } else {
+        precompute_lifecycle_env_with_manifest(
+            &opts.root_dir,
+            &opts.root_dir,
+            pkg_name,
+            root_manifest.version.as_deref(),
+            &root_config,
+            Some(&base_extra),
+            Some(root_manifest),
+        )
+    });
     let is_silent = root_config.get("loglevel") == Some("silent");
     let last_idx = active_hooks.len() - 1;
     let mut contexts = Vec::with_capacity(active_hooks.len());
@@ -4830,7 +5028,7 @@ fn prepare_root_hook_contexts(
         let mut ctx = LifecycleContext::new_with_config(
             &opts.root_dir,
             &opts.root_dir,
-            root_manifest.name.as_deref().unwrap_or("root"),
+            pkg_name,
             hook,
             script_cmd,
             root_config.clone(),
@@ -4896,7 +5094,8 @@ pub fn execute_root_hooks_sync_with_config(
     opts: &LifecycleOptions,
     trusted_config: Option<&rnpm_config::Config>,
 ) -> Result<()> {
-    let (contexts, is_silent) = prepare_root_hook_contexts(root_manifest, opts, trusted_config);
+    let (contexts, is_silent) =
+        prepare_root_hook_contexts(root_manifest, opts, trusted_config, None);
     for ctx in &contexts {
         if !is_silent {
             print_root_hook_banner(root_manifest, &ctx.event, &ctx.script_cmd);
@@ -4921,7 +5120,21 @@ async fn execute_root_hooks_with_abort(
     opts: &LifecycleOptions,
     abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
-    let (contexts, is_silent) = prepare_root_hook_contexts(root_manifest, opts, None);
+    execute_root_hooks_with_shared_env(root_manifest, opts, abort_rx, None).await
+}
+
+async fn execute_root_hooks_with_shared_env(
+    root_manifest: &Manifest,
+    opts: &LifecycleOptions,
+    abort_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    shared_env: Option<(&rnpm_config::Config, &ScriptBaseEnv)>,
+) -> Result<()> {
+    let (trusted_config, shared_base_env) = match shared_env {
+        Some((cfg, base)) => (Some(cfg), Some(base)),
+        None => (None, None),
+    };
+    let (contexts, is_silent) =
+        prepare_root_hook_contexts(root_manifest, opts, trusted_config, shared_base_env);
     for ctx in &contexts {
         if let Some(ref rx) = abort_rx {
             if *rx.borrow() {
@@ -5172,6 +5385,7 @@ pub async fn execute_workspace_scripts_topological_with_abort(
         rnpm_config::Config::load(Some(root_dir)).unwrap_or_default()
     });
     let root_base_env = ScriptBaseEnv::build(root_dir, &root_config, None, None, None);
+    let inherited_npm_command = std::env::var("npm_command").ok();
 
     let pre_hook_name = format!("pre{}", opts.script);
     let post_hook_name = format!("post{}", opts.script);
@@ -5227,13 +5441,13 @@ pub async fn execute_workspace_scripts_topological_with_abort(
         let member_config;
         let member_base_storage;
         let use_member_config = !has_trusted_config && member.path.join(".npmrc").is_file();
-        let base_ref = if use_member_config {
+        let (active_config, base_ref) = if use_member_config {
             member_config = rnpm_config::Config::load(Some(&member.path))
                 .unwrap_or_else(|_| root_config.clone());
             member_base_storage = ScriptBaseEnv::build(root_dir, &member_config, None, None, None);
-            &member_base_storage
+            (&member_config, &member_base_storage)
         } else {
-            &root_base_env
+            (&root_config, &root_base_env)
         };
         let mut precomputed = if hooks_to_run.len() > 1 {
             Some(base_ref.build_package_env_with_manifest(
@@ -5273,21 +5487,17 @@ pub async fn execute_workspace_scripts_topological_with_abort(
             );
             println!("> {full_cmd}\n");
 
-            let mut ctx = if use_member_config {
-                LifecycleContext::new(root_dir, &member.path, &member.name, hook_name, &full_cmd)
-            } else {
-                LifecycleContext::new_with_config(
-                    root_dir,
-                    &member.path,
-                    &member.name,
-                    hook_name,
-                    &full_cmd,
-                    root_config.clone(),
-                )
-            };
+            let mut ctx = LifecycleContext::new_with_config(
+                root_dir,
+                &member.path,
+                &member.name,
+                hook_name,
+                &full_cmd,
+                active_config.clone(),
+            );
             ctx.package_version = member.manifest.version.clone();
-            if let Ok(command) = std::env::var("npm_command") {
-                ctx.extra_env.insert("npm_command".to_string(), command);
+            if let Some(ref command) = inherited_npm_command {
+                ctx.extra_env.insert("npm_command".to_string(), command.clone());
             }
             ctx.precomputed_env = match precomputed.as_mut() {
                 Some(p) if hook_i == last_hook_idx => Some(std::mem::take(p)),
