@@ -4101,7 +4101,20 @@ impl PackStore {
         target_dir: &Path,
         pkg_key: &str,
     ) -> Result<DecodedPackage, CacheError> {
-        let limits = rnpm_fs::TarLimits::default();
+        Self::decode_package_tarball_with_limits(
+            tarball_bytes,
+            target_dir,
+            pkg_key,
+            rnpm_fs::TarLimits::default(),
+        )
+    }
+
+    pub fn decode_package_tarball_with_limits(
+        tarball_bytes: &[u8],
+        target_dir: &Path,
+        pkg_key: &str,
+        limits: rnpm_fs::TarLimits,
+    ) -> Result<DecodedPackage, CacheError> {
         let verbatim_dest = rnpm_fs::to_verbatim_path(target_dir);
         let clean_dest = clean(&verbatim_dest);
         let dest_exists = verbatim_dest.symlink_metadata().is_ok();
@@ -4136,43 +4149,15 @@ impl PackStore {
         let entries = archive.entries().map_err(CacheError::Io)?;
         for entry_res in entries {
             let mut entry = entry_res.map_err(CacheError::Io)?;
-            let entry_type = entry.header().entry_type();
-
-            if entry_type == tar::EntryType::XGlobalHeader || entry_type.as_byte() == b'g' {
+            let Some((entry_type, _)) =
+                rnpm_fs::tarball::checked_archive_entry(&entry, &mut entry_count, &limits)?
+            else {
                 continue;
-            }
-
-            entry_count += 1;
-            if entry_count > limits.max_entries {
-                return Err(CacheError::Fs(rnpm_fs::FsError::TarBombLimitExceeded {
-                    limit_type: "entry count".to_string(),
-                    detail: format!(
-                        "Tarball exceeded maximum allowed entries: {}",
-                        limits.max_entries
-                    ),
-                }));
-            }
-
-            let mode = entry.header().mode().unwrap_or(0);
-            if mode & 0o4000 != 0 || mode & 0o2000 != 0 {
-                return Err(CacheError::Fs(rnpm_fs::FsError::ForbiddenModeBits {
-                    mode,
-                    path: entry.path().unwrap_or_default().to_path_buf(),
-                }));
-            }
+            };
 
             let (fast_ok, raw_err_path, raw_str_owned): (bool, Option<PathBuf>, Option<String>) = {
                 let path_bytes = entry.path_bytes();
-                if path_bytes.contains(&0) {
-                    return Err(CacheError::Fs(rnpm_fs::FsError::PathTraversal {
-                        path: PathBuf::from(String::from_utf8_lossy(&path_bytes).into_owned()),
-                    }));
-                }
-                let s = std::str::from_utf8(&path_bytes).map_err(|_| {
-                    CacheError::Fs(rnpm_fs::FsError::InvalidUtf8Path {
-                        path: PathBuf::from(String::from_utf8_lossy(&path_bytes).into_owned()),
-                    })
-                })?;
+                let s = rnpm_fs::tarball::checked_archive_path(&path_bytes)?;
                 let fast_ok = s.is_ascii()
                     && !s.contains('\\')
                     && !s.contains("..")

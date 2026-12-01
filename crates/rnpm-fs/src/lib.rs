@@ -148,7 +148,9 @@ pub use node_writer::{
     RustWriterPool, RustWriterSender, WriteTask,
 };
 
-pub use atomic::{extract_and_replace, recover_atomic_writes, replace_dir_with_retries};
+pub use atomic::{
+    extract_and_replace, recover_atomic_writes, recover_dir_replacement, replace_dir_with_retries,
+};
 pub use block_clone::{
     block_clones_performed, clone_file_from_pack, clone_or_write_pack_file, duplicate_extents,
     get_volume_cluster_size, get_volume_details, get_volume_filesystem_name, get_volume_guid,

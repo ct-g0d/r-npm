@@ -1964,41 +1964,15 @@ pub fn decode_tar_entries<R: Read>(
 
     for entry_res in entries {
         let mut entry = entry_res.map_err(FsError::Io)?;
-        let entry_type = entry.header().entry_type();
-
-        if entry_type == tar::EntryType::XGlobalHeader || entry_type.as_byte() == b'g' {
+        let Some((entry_type, _)) =
+            crate::tarball::checked_archive_entry(&entry, &mut entry_count, &limits)?
+        else {
             continue;
-        }
-
-        entry_count += 1;
-        if entry_count > limits.max_entries {
-            return Err(FsError::TarBombLimitExceeded {
-                limit_type: "entry count".to_string(),
-                detail: format!(
-                    "Tarball exceeded maximum allowed entries: {}",
-                    limits.max_entries
-                ),
-            });
-        }
-
-        let mode = entry.header().mode().unwrap_or(0);
-        if mode & 0o4000 != 0 || mode & 0o2000 != 0 {
-            return Err(FsError::ForbiddenModeBits {
-                mode,
-                path: entry.path().unwrap_or_default().to_path_buf(),
-            });
-        }
+        };
 
         let path_ascii_result: Result<Option<(String, usize)>, ()> = {
             let path_bytes = entry.path_bytes();
-            if path_bytes.contains(&0) {
-                return Err(FsError::PathTraversal {
-                    path: PathBuf::from(String::from_utf8_lossy(&path_bytes).into_owned()),
-                });
-            }
-            let s = std::str::from_utf8(&path_bytes).map_err(|_| FsError::InvalidUtf8Path {
-                path: PathBuf::from(String::from_utf8_lossy(&path_bytes).into_owned()),
-            })?;
+            let s = crate::tarball::checked_archive_path(&path_bytes)?;
             match fast_validate_and_strip_ascii(s) {
                 Ok(None) => Ok(None),
                 Ok(Some((rel, depth))) => Ok(Some((rel.to_string(), depth))),

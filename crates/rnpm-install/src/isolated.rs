@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 use rnpm_lockfile::{LockfilePackage, LockfileV3};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
 // SHAKE256 (FIPS 202), the XOF arborist keys store folders with.
@@ -469,6 +470,7 @@ struct KeyComputer<'a> {
     epoch: u32,
     branch_buf: String,
     entries: Vec<String>,
+    walk_stack: Vec<(usize, usize, usize)>,
 }
 
 impl<'a> KeyComputer<'a> {
@@ -501,19 +503,29 @@ impl<'a> KeyComputer<'a> {
             epoch: 0,
             branch_buf: String::with_capacity(256),
             entries: Vec::with_capacity(num_nodes),
+            walk_stack: Vec::new(),
         }
     }
 
     fn compute_key(&mut self, start_idx: usize) -> String {
+        let digest = self.compute_digest(start_idx);
+        self.format_key(start_idx, &digest)
+    }
+
+    fn format_key(&self, start_idx: usize, digest: &[u8]) -> String {
+        let node = &self.node_data[start_idx];
+        let hash = data_encoding::BASE64URL_NOPAD.encode(digest);
+        format!("{}@{}-{}", node.name, node.version, hash)
+    }
+
+    fn compute_digest(&mut self, start_idx: usize) -> [u8; 16] {
         let node = &self.node_data[start_idx];
         if node.children.is_empty() {
             let mut entry = String::with_capacity(node.pkg_id.len() + 2 + node.resolved.len());
             entry.push_str(&node.pkg_id);
             entry.push_str("::");
             entry.push_str(node.resolved);
-            let digest = shake256_16(entry.as_bytes());
-            let hash = data_encoding::BASE64URL_NOPAD.encode(&digest);
-            return format!("{}@{}-{}", node.name, node.version, hash);
+            return shake256_16(entry.as_bytes());
         }
 
         self.epoch += 1;
@@ -533,13 +545,26 @@ impl<'a> KeyComputer<'a> {
             }
             hasher.update(entry.as_bytes());
         }
-        let digest = hasher.finalize();
-        let hash = data_encoding::BASE64URL_NOPAD.encode(&digest);
-        let node = &self.node_data[start_idx];
-        format!("{}@{}-{}", node.name, node.version, hash)
+        hasher.finalize()
     }
 
     fn dfs(&mut self, node_idx: usize, current_epoch: u32) {
+        self.enter_node(node_idx);
+        while let Some((node, next, branch_len)) = self.walk_stack.last_mut() {
+            if let Some(&child) = self.node_data[*node].children.get(*next) {
+                *next += 1;
+                if self.seen_epoch[child] != current_epoch {
+                    self.seen_epoch[child] = current_epoch;
+                    self.enter_node(child);
+                }
+            } else {
+                self.branch_buf.truncate(*branch_len);
+                self.walk_stack.pop();
+            }
+        }
+    }
+
+    fn enter_node(&mut self, node_idx: usize) {
         let prev_len = self.branch_buf.len();
         let node = &self.node_data[node_idx];
         if !self.branch_buf.is_empty() {
@@ -553,16 +578,23 @@ impl<'a> KeyComputer<'a> {
         entry.push_str(node.resolved);
         self.entries.push(entry);
 
-        let num_children = self.node_data[node_idx].children.len();
-        for c_i in 0..num_children {
-            let child_idx = self.node_data[node_idx].children[c_i];
-            if self.seen_epoch[child_idx] != current_epoch {
-                self.seen_epoch[child_idx] = current_epoch;
-                self.dfs(child_idx, current_epoch);
+        self.walk_stack.push((node_idx, 0, prev_len));
+    }
+
+    fn digest_cache_key(&self, nodes: &[Target]) -> String {
+        let mut hasher = Sha256::new();
+        for (target, data) in nodes.iter().zip(&self.node_data) {
+            hasher.update([u8::from(matches!(target, Target::External(_)))]);
+            for value in [&data.pkg_id, data.resolved] {
+                hasher.update((value.len() as u64).to_le_bytes());
+                hasher.update(value.as_bytes());
+            }
+            hasher.update((data.children.len() as u64).to_le_bytes());
+            for &child in &data.children {
+                hasher.update((child as u64).to_le_bytes());
             }
         }
-
-        self.branch_buf.truncate(prev_len);
+        format!("rnpm:linked-key-digests:v1:{:x}", hasher.finalize())
     }
 }
 
@@ -576,6 +608,15 @@ fn join(folder: &str, name: &str) -> String {
 
 /// Builds npm's isolated tree from the hoisted lockfile.
 pub fn plan(lock: &LockfileV3, omit: Omit, manifests: &HashMap<String, Value>) -> IsolatedPlan {
+    plan_with_cache(lock, omit, manifests, None)
+}
+
+fn plan_with_cache(
+    lock: &LockfileV3,
+    omit: Omit,
+    manifests: &HashMap<String, Value>,
+    cache: Option<&rnpm_cache::Cache>,
+) -> IsolatedPlan {
     let mut builder = Builder {
         lock,
         omit,
@@ -601,12 +642,34 @@ pub fn plan(lock: &LockfileV3, omit: Omit, manifests: &HashMap<String, Value>) -
     let target_to_idx: HashMap<&Target, usize> =
         nodes.iter().enumerate().map(|(i, t)| (t, i)).collect();
     let mut key_computer = KeyComputer::new(&builder, &nodes, &target_to_idx);
+    let cache_key = cache.filter(|_| nodes.len() >= 64).map(|cache| {
+        let key = key_computer.digest_cache_key(&nodes);
+        let hit = cache.get(&key).ok().flatten().map(|(_, bytes)| bytes)
+            .filter(|bytes| bytes.len() == nodes.len() * 16);
+        (cache, key, hit)
+    });
+    let cached_digests = cache_key.as_ref().and_then(|(_, _, bytes)| bytes.as_deref());
+    let mut output_digests = cache_key.as_ref().filter(|_| cached_digests.is_none())
+        .map(|_| vec![0u8; nodes.len() * 16]);
 
     let mut keys: HashMap<Target, String> = HashMap::with_capacity(nodes.len());
     for (idx, node) in nodes.iter().enumerate() {
         if let Target::External(_) = node {
-            keys.insert(node.clone(), key_computer.compute_key(idx));
+            let offset = idx * 16;
+            let key = if let Some(bytes) = cached_digests {
+                key_computer.format_key(idx, &bytes[offset..offset + 16])
+            } else {
+                let digest = key_computer.compute_digest(idx);
+                if let Some(bytes) = &mut output_digests {
+                    bytes[offset..offset + 16].copy_from_slice(&digest);
+                }
+                key_computer.format_key(idx, &digest)
+            };
+            keys.insert(node.clone(), key);
         }
+    }
+    if let (Some((cache, key, _)), Some(bytes)) = (cache_key, output_digests) {
+        let _ = cache.put(&key, &bytes, None);
     }
 
     let mut store: BTreeMap<String, StoreEntry> = BTreeMap::new();
@@ -949,7 +1012,7 @@ impl crate::Installer {
                 }
             }
         }
-        let plan = plan(
+        let plan = plan_with_cache(
             lock,
             Omit {
                 dev: self.options.omit_dev,
@@ -958,6 +1021,7 @@ impl crate::Installer {
                 skipped,
             },
             &manifests,
+            Some(self.cache()),
         );
         let nm = project.join("node_modules");
         if !self.options.is_global

@@ -791,6 +791,18 @@ impl<K: Eq + Hash, T> Drop for LeaderGuard<K, T> {
     }
 }
 
+fn parse_tarball_url(tarball_url: &str) -> Result<Url, RegistryError> {
+    let url = Url::parse(tarball_url)?;
+    let scheme = url.scheme();
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(RegistryError::SecurityViolation(format!(
+            "Invalid tarball URL scheme '{}': only http and https are allowed",
+            scheme.to_ascii_lowercase()
+        )));
+    }
+    Ok(url)
+}
+
 /// Default chunk idle timeout for streaming sockets (10 seconds).
 pub const DEFAULT_CHUNK_IDLE_TIMEOUT_SECS: u64 = 10;
 
@@ -4277,33 +4289,27 @@ impl RegistryClient {
             package_name: package_name.to_owned(),
         });
 
-        match self.in_flight_metadata.join_or_lead(Arc::clone(&key)) {
-            Ok(leader) => {
-                let res = self
-                    .get_package_metadata_from_url_conditional_with_accept_inner(
-                        package_name,
-                        &key.url,
-                        if_none_match,
-                        accept_header,
-                    )
-                    .await;
-                leader.finish(&res, Clone::clone);
-                return res;
-            }
-            Err(slot) => {
-                if let Some(coalesced) = wait_for_coalesced(&slot, Clone::clone).await {
-                    return coalesced;
+        loop {
+            match self.in_flight_metadata.join_or_lead(Arc::clone(&key)) {
+                Ok(leader) => {
+                    let res = self
+                        .get_package_metadata_from_url_conditional_with_accept_inner(
+                            package_name,
+                            &key.url,
+                            if_none_match,
+                            accept_header,
+                        )
+                        .await;
+                    leader.finish(&res, Clone::clone);
+                    return res;
+                }
+                Err(slot) => {
+                    if let Some(coalesced) = wait_for_coalesced(&slot, Clone::clone).await {
+                        return coalesced;
+                    }
                 }
             }
         }
-        // Leader dropped before publishing or returned a non-clonable error: fall back cleanly.
-        self.get_package_metadata_from_url_conditional_with_accept_inner(
-            package_name,
-            &key.url,
-            if_none_match,
-            accept_header,
-        )
-        .await
     }
 
     async fn get_package_metadata_from_url_conditional_with_accept_inner(
@@ -5025,45 +5031,51 @@ impl RegistryClient {
         }
     }
 
+    /// Download a speculative tarball without buffering more than the caller's limit.
+    pub async fn download_tarball_bytes_limited(
+        &self,
+        tarball_url: &str,
+        max_size: u64,
+    ) -> Result<Vec<u8>, RegistryError> {
+        let url = parse_tarball_url(tarball_url)?;
+        match self.download_tarball_bytes_core(&url, tarball_url, None, false, max_size).await? {
+            (BytesFetchResult::Fresh { bytes, .. }, _) => Ok(bytes),
+            _ => Err(RegistryError::Other(
+                "Unexpected 304 Not Modified response for unconditional tarball request".into(),
+            )),
+        }
+    }
+
     /// Download tarball directly to memory bytes with ETag conditional validation.
     pub async fn download_tarball_bytes_conditional(
         &self,
         tarball_url: &str,
         if_none_match: Option<&str>,
     ) -> Result<BytesFetchResult, RegistryError> {
-        let url = Url::parse(tarball_url)?;
-        let scheme = url.scheme();
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return Err(RegistryError::SecurityViolation(format!(
-                "Invalid tarball URL scheme '{}': only http and https are allowed",
-                scheme.to_ascii_lowercase()
-            )));
-        }
+        let url = parse_tarball_url(tarball_url)?;
 
         let key = Arc::new(TarballInFlightKey {
             url,
             if_none_match: if_none_match.map(str::to_owned),
         });
 
-        match self.in_flight_tarballs.join_or_lead(Arc::clone(&key)) {
-            Ok(leader) => {
-                let res = self
-                    .download_tarball_bytes_core(&key.url, tarball_url, if_none_match, false)
-                    .await
-                    .map(|(result, _)| result);
-                leader.finish(&res, Clone::clone);
-                return res;
-            }
-            Err(slot) => {
-                if let Some(coalesced) = wait_for_coalesced(&slot, Clone::clone).await {
-                    return coalesced;
+        loop {
+            match self.in_flight_tarballs.join_or_lead(Arc::clone(&key)) {
+                Ok(leader) => {
+                    let res = self
+                        .download_tarball_bytes_core(&key.url, tarball_url, if_none_match, false, self.config.max_package_size)
+                        .await
+                        .map(|(result, _)| result);
+                    leader.finish(&res, Clone::clone);
+                    return res;
+                }
+                Err(slot) => {
+                    if let Some(coalesced) = wait_for_coalesced(&slot, Clone::clone).await {
+                        return coalesced;
+                    }
                 }
             }
         }
-
-        self.download_tarball_bytes_core(&key.url, tarball_url, if_none_match, false)
-            .await
-            .map(|(result, _)| result)
     }
 
     /// Download tarball directly to memory while computing its `sha512-...` SRI digest in a single streaming pass.
@@ -5071,16 +5083,9 @@ impl RegistryClient {
         &self,
         tarball_url: &str,
     ) -> Result<(Vec<u8>, String), RegistryError> {
-        let url = Url::parse(tarball_url)?;
-        let scheme = url.scheme();
-        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-            return Err(RegistryError::SecurityViolation(format!(
-                "Invalid tarball URL scheme '{}': only http and https are allowed",
-                scheme.to_ascii_lowercase()
-            )));
-        }
+        let url = parse_tarball_url(tarball_url)?;
         match self
-            .download_tarball_bytes_core(&url, tarball_url, None, true)
+            .download_tarball_bytes_core(&url, tarball_url, None, true, self.config.max_package_size)
             .await?
         {
             (BytesFetchResult::Fresh { bytes, .. }, Some(integrity)) => Ok((bytes, integrity)),
@@ -5096,7 +5101,9 @@ impl RegistryClient {
         tarball_url: &str,
         if_none_match: Option<&str>,
         compute_sha512: bool,
+        max_size: u64,
     ) -> Result<(BytesFetchResult, Option<String>), RegistryError> {
+        let max_size = max_size.min(self.config.max_package_size);
         let mut resume_state: ResumeReqwestState = None;
         if self.can_use_http1_pool(url) {
             match self
@@ -5107,7 +5114,7 @@ impl RegistryClient {
                     if_none_match,
                     false,
                     FastBodyKind::TarballBytes {
-                        max_size: self.config.max_package_size.min(usize::MAX as u64) as usize,
+                        max_size: max_size.min(usize::MAX as u64) as usize,
                         compute_sha512,
                         not_found_label: tarball_url,
                     },
@@ -5244,9 +5251,9 @@ impl RegistryClient {
                 .or_else(|| resp.content_length());
 
             if let Some(content_length) = expected_content_length {
-                if content_length > self.config.max_package_size {
+                if content_length > max_size {
                     return Err(RegistryError::SizeLimitExceeded {
-                        limit: self.config.max_package_size,
+                        limit: max_size,
                         actual: content_length,
                         message: format!(
                             "Tarball Content-Length for '{tarball_url}' exceeds maximum package size"
@@ -5280,10 +5287,10 @@ impl RegistryClient {
                 match chunk_opt {
                     Some(chunk) => {
                         if (bytes.len() as u64) + (chunk.len() as u64)
-                            > self.config.max_package_size
+                            > max_size
                         {
                             stream_err = Some(RegistryError::SizeLimitExceeded {
-                                limit: self.config.max_package_size,
+                                limit: max_size,
                                 actual: (bytes.len() as u64) + (chunk.len() as u64),
                                 message: format!(
                                     "Tarball payload for '{tarball_url}' exceeds maximum package size"

@@ -1500,17 +1500,17 @@ fn read_file_win32_once(path: &Path) -> std::io::Result<Vec<u8>> {
 
 /// Helper to reliably read a file with retries on Windows transient file sharing locks.
 fn read_file_with_retries(path: &Path) -> std::io::Result<Vec<u8>> {
-    let read_once = |p: &Path| -> std::io::Result<Vec<u8>> {
-        #[cfg(windows)]
-        {
-            read_file_win32_once(p)
-        }
-        #[cfg(not(windows))]
-        {
-            fs::read(p)
-        }
-    };
+    #[cfg(windows)]
+    let read_once = read_file_win32_once;
+    #[cfg(not(windows))]
+    let read_once = |p: &Path| fs::read(p);
+    with_file_read_retries(path, read_once)
+}
 
+fn with_file_read_retries<T>(
+    path: &Path,
+    read_once: impl Fn(&Path) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     match read_once(path) {
         Ok(bytes) => return Ok(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
@@ -1538,6 +1538,30 @@ fn read_file_with_retries(path: &Path) -> std::io::Result<Vec<u8>> {
                 }
             }
         }
+    }
+}
+
+fn digest_file_with_retries(path: &Path) -> std::io::Result<([u8; 64], u64)> {
+    with_file_read_retries(path, |path| {
+        let mut file = fs::File::open(rnpm_fs::to_verbatim_path(path))?;
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA512);
+        let bytes = std::io::copy(&mut file, &mut DigestWriter(&mut hasher))?;
+        let mut digest = [0u8; 64];
+        digest.copy_from_slice(hasher.finish().as_ref());
+        Ok((digest, bytes))
+    })
+}
+
+struct DigestWriter<'a>(&'a mut ring::digest::Context);
+
+impl Write for DigestWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
@@ -2488,7 +2512,7 @@ impl Cache {
             "Corrupt or mismatched index entry at {}. Purging corrupt index.",
             index_path.display()
         );
-        self.purge_key_index_files(key);
+        let _ = self.purge_key_index_files(key);
         Ok(None)
     }
 
@@ -2639,13 +2663,14 @@ impl Cache {
         Ok(entry)
     }
 
-    fn purge_key_index_files(&self, key: &str) {
+    fn purge_key_index_files(&self, key: &str) -> std::io::Result<()> {
         let mut hex_buf = [0u8; 64];
         let hash = sha256_hex_stack(key.as_bytes(), &mut hex_buf);
         let npm_path = npm_index_path_from_hash(&self.root, hash);
         let legacy_path = legacy_index_path_from_npm(&npm_path, hash);
-        let _ = remove_file_with_retries(&npm_path);
-        let _ = remove_file_with_retries(&legacy_path);
+        let npm_result = remove_file_with_retries(&npm_path);
+        let legacy_result = remove_file_with_retries(&legacy_path);
+        npm_result.and(legacy_result)
     }
 
     fn purge_blob_files(&self, sha512_hex: &str) {
@@ -2681,7 +2706,7 @@ impl Cache {
                         "SSRI integrity mismatch for key '{}'. Auto-purging corrupt entry and treating as cache miss.",
                         entry.key
                     );
-                    self.purge_key_index_files(&entry.key);
+                    let _ = self.purge_key_index_files(&entry.key);
                     self.purge_blob_files(&entry.sha512_hex);
                     return Ok(None);
                 }
@@ -2694,7 +2719,7 @@ impl Cache {
             ParsedIntegrity::Sha512(_) => match Integrity::parse(&entry.integrity) {
                 Ok(p) => p,
                 Err(_) => {
-                    self.purge_key_index_files(&entry.key);
+                    let _ = self.purge_key_index_files(&entry.key);
                     return Ok(None);
                 }
             },
@@ -2703,7 +2728,7 @@ impl Cache {
             return Ok(Some((entry, bytes)));
         }
 
-        self.purge_key_index_files(&entry.key);
+        let _ = self.purge_key_index_files(&entry.key);
         warn!(
             "Blob for index key '{}' was corrupted or missing. Stale index purged.",
             entry.key
@@ -3054,13 +3079,10 @@ impl Cache {
         Ok(None)
     }
 
-    /// Purge a specific key and its blob from the cache.
+    /// Remove the URL index entry. Other URLs can still reference its blob.
     pub fn purge_key(&self, key: &str) -> Result<(), CacheError> {
-        let _key_lock = self.lock_key(key);
-        if let Some(entry) = self.get_index_entry(key)? {
-            self.purge_blob_files(&entry.sha512_hex);
-        }
-        self.purge_key_index_files(key);
+        let _key_lock = self.lock_key(key)?;
+        self.purge_key_index_files(key)?;
         Ok(())
     }
 
@@ -3239,27 +3261,17 @@ impl Cache {
     /// Clean up any orphaned temporary files in `<cache_root>/tmp` older than `max_age`.
     pub fn clean_stale_temp_files(&self, max_age: Duration) -> Result<usize, CacheError> {
         let mut count = 0;
-        let pid = std::process::id();
-        let in_flight_blob = format!("blob_{pid}_");
-        let in_flight_idx = format!("index_{pid}_");
-        let in_flight_pk = format!("pk_{pid}_");
-
         let clean_entry = |path: &Path, now: SystemTime| -> bool {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if Self::has_live_temp_owner(file_name) {
+                return false;
+            }
             let Ok(meta) = fs::metadata(path) else {
                 return false;
             };
             let mtime = meta.modified().unwrap_or(now);
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
-            let should_remove = if max_age.is_zero() {
-                !((file_name.starts_with(&in_flight_blob)
-                    || file_name.starts_with(&in_flight_idx)
-                    || file_name.starts_with(&in_flight_pk))
-                    && age < Duration::from_millis(5000))
-            } else {
-                age >= max_age
-            };
-            if !should_remove {
+            if age < max_age {
                 return false;
             }
             if path.is_dir() {
@@ -3366,6 +3378,20 @@ impl Cache {
             && (name.starts_with(".b_") || name.starts_with(".i_") || name.starts_with(".p_"))
     }
 
+    fn has_live_temp_owner(name: &str) -> bool {
+        let Some(stem) = name.strip_suffix(".tmp") else {
+            return false;
+        };
+        let mut parts = stem.split('_');
+        if !matches!(parts.next(), Some("blob" | "index" | "pk" | ".b" | ".i" | ".p")) {
+            return false;
+        }
+        parts
+            .next()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(|pid| pid != 0 && crate::lock::is_process_alive(pid))
+    }
+
     fn handle_sibling_temp_file(path: &Path) -> bool {
         if !Self::is_sibling_temp_file(path) {
             return false;
@@ -3375,7 +3401,11 @@ impl Cache {
             .ok()
             .and_then(|mt| SystemTime::now().duration_since(mt).ok())
             .is_some_and(|age| age >= Duration::from_secs(5));
-        if stale {
+        let has_owner = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(Self::has_live_temp_owner);
+        if stale && !has_owner {
             let _ = remove_file_with_retries(path);
         }
         true
@@ -3394,11 +3424,10 @@ impl Cache {
             return (0, 1, 0, None);
         };
 
-        match read_file_with_retries(path) {
-            Ok(bytes) => {
-                let actual = sha512_digest(&bytes);
+        match digest_file_with_retries(path) {
+            Ok((actual, bytes)) => {
                 if actual == expected {
-                    (1, 0, bytes.len() as u64, Some(actual))
+                    (1, 0, bytes, Some(actual))
                 } else {
                     let mut exp_buf = [0u8; 128];
                     let mut act_buf = [0u8; 128];
@@ -3470,17 +3499,16 @@ impl Cache {
                 return (1, 0, 0, None);
             }
             let npm_path = self.npm_blob_path_for_algo(Algorithm::Sha512, &entry.sha512_hex);
-            let bytes_res = match read_file_with_retries(&npm_path) {
-                Ok(b) => Ok(b),
+            let digest_res = match digest_file_with_retries(&npm_path) {
+                Ok(result) => Ok(result),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_path_not_found(&e) => {
                     let legacy_path =
                         Self::legacy_blob_path_from_npm(&npm_path, &entry.sha512_hex);
-                    read_file_with_retries(&legacy_path)
+                    digest_file_with_retries(&legacy_path)
                 }
                 Err(e) => Err(e),
             };
-            if let Ok(blob_bytes) = bytes_res {
-                let actual = sha512_digest(&blob_bytes);
+            if let Ok((actual, _)) = digest_res {
                 if actual == digest {
                     return (1, 0, 0, Some(digest));
                 }

@@ -690,6 +690,13 @@ pub fn extract_package_name_from_path(posix_path: &str) -> String {
 /// Executes pruning: removes all extraneous packages from disk, cleans shims from `.bin`,
 /// cleans empty scope folders, and updates `package-lock.json` if present.
 pub fn execute_prune(project_dir: &Path, extraneous: &[ExtraneousPackage]) -> Result<PruneSummary> {
+    check_lockfile_writable(project_dir)?;
+    let (lockfile_path, _) = crate::resolve_lockfile_path(project_dir);
+    let existing_lockfile = lockfile_path
+        .is_file()
+        .then(|| LockfileV3::load_from_file_readonly(&lockfile_path))
+        .transpose()
+        .with_context(|| format!("Failed to load {}", lockfile_path.display()))?;
     let node_modules_dir = project_dir.join("node_modules");
     let bin_dir = node_modules_dir.join(".bin");
     let mut removed_packages = Vec::new();
@@ -815,18 +822,15 @@ pub fn execute_prune(project_dir: &Path, extraneous: &[ExtraneousPackage]) -> Re
     }
 
     // Update lockfile if present
-    let (lockfile_path, _) = crate::resolve_lockfile_path(project_dir);
-    let updated_lockfile_path = if lockfile_path.is_file() {
-        if let Ok(mut lockfile) = LockfileV3::load_from_file(&lockfile_path) {
-            let manifest_path = project_dir.join("package.json");
-            if let Ok(manifest) = Manifest::from_file_readonly(&manifest_path) {
-                crate::prune_lockfile(&mut lockfile, &manifest);
-                let _ = lockfile.save_to_file(&lockfile_path);
-                let _ = lockfile.save_hidden(project_dir);
-                Some(lockfile_path)
-            } else {
-                None
-            }
+    let updated_lockfile_path = if let Some(mut lockfile) = existing_lockfile {
+        let manifest_path = project_dir.join("package.json");
+        if let Ok(manifest) = Manifest::from_file_readonly(&manifest_path) {
+            crate::prune_lockfile(&mut lockfile, &manifest);
+            lockfile.save_to_file(&lockfile_path)
+                .with_context(|| format!("Failed to save {}", lockfile_path.display()))?;
+            lockfile.save_hidden(project_dir)
+                .context("Failed to save hidden lockfile after pruning")?;
+            Some(lockfile_path)
         } else {
             None
         }
@@ -852,11 +856,58 @@ pub fn execute_prune(project_dir: &Path, extraneous: &[ExtraneousPackage]) -> Re
     })
 }
 
+/// Check before reifying or deleting packages so a read-only lockfile leaves the project intact.
+pub fn check_lockfile_writable(project_dir: &Path) -> Result<()> {
+    let (path, _) = crate::resolve_lockfile_path(project_dir);
+    for path in [path, project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH)] {
+        match std::fs::metadata(&path) {
+            Ok(_) => crate::save::check_file_writable(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to read {}", path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn invalid_or_read_only_lockfile_stops_prune_before_removing_packages() {
+        let project = tempdir().unwrap();
+        let path = "node_modules/extra".to_owned();
+        let full_path = project.path().join(&path);
+        fs::create_dir_all(&full_path).unwrap();
+        let lockfile = project.path().join("package-lock.json");
+        let packages = [ExtraneousPackage {
+            name: "extra".to_owned(),
+            path,
+            full_path: full_path.clone(),
+            version: None,
+        }];
+        fs::write(&lockfile, "{").unwrap();
+        assert!(execute_prune(project.path(), &packages).is_err());
+        assert!(full_path.is_dir());
+        assert_eq!(fs::read_to_string(&lockfile).unwrap(), "{");
+
+        fs::write(&lockfile, "{}").unwrap();
+        let original_permissions = fs::metadata(&lockfile).unwrap().permissions();
+        let mut read_only = original_permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&lockfile, read_only).unwrap();
+
+        let result = execute_prune(project.path(), &packages);
+
+        fs::set_permissions(&lockfile, original_permissions).unwrap();
+        assert!(result.is_err());
+        assert!(full_path.is_dir());
+        assert_eq!(fs::read_to_string(lockfile).unwrap(), "{}");
+    }
 
     #[test]
     fn test_candidate_paths_root() {
