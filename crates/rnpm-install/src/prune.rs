@@ -419,31 +419,42 @@ fn analyze_reachability_internal(
 /// Handles standard packages, `@scope/*` namespaces, and nested `node_modules`.
 /// Skips dot-entries (such as `.bin`, `.cache`, `.package-lock.json`).
 pub fn scan_node_modules(project_dir: &Path) -> Result<Vec<String>> {
-    Ok(scan_node_modules_with_junctions(project_dir)?.0)
+    Ok(scan_node_modules_with_links(project_dir)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+/// Walks `<project_dir>/node_modules` on disk and returns `(relative_posix_path, is_link)`
+/// for all discovered package directories, avoiding a second per-package re-stat.
+pub fn scan_node_modules_with_links(project_dir: &Path) -> Result<Vec<(String, bool)>> {
+    let mut discovered = Vec::new();
+    let root_nm = project_dir.join("node_modules");
+    if !root_nm.is_dir() {
+        return Ok(discovered);
+    }
+
+    scan_nm_directory_with_links(project_dir, "node_modules", &mut discovered)?;
+    Ok(discovered)
 }
 
 fn scan_node_modules_with_junctions(project_dir: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let mut discovered = Vec::new();
+    let entries = scan_node_modules_with_links(project_dir)?;
+    let mut discovered = Vec::with_capacity(entries.len());
     let mut junction_prefixes = Vec::new();
-    let root_nm = project_dir.join("node_modules");
-    if !root_nm.is_dir() {
-        return Ok((discovered, junction_prefixes));
+    for (pkg_rel, is_junc) in entries {
+        if is_junc {
+            junction_prefixes.push(pkg_rel.clone());
+        }
+        discovered.push(pkg_rel);
     }
-
-    scan_nm_directory(
-        project_dir,
-        "node_modules",
-        &mut discovered,
-        &mut junction_prefixes,
-    )?;
     Ok((discovered, junction_prefixes))
 }
 
-fn scan_nm_directory(
+fn scan_nm_directory_with_links(
     project_dir: &Path,
     nm_rel_posix: &str,
-    discovered: &mut Vec<String>,
-    junction_prefixes: &mut Vec<String>,
+    discovered: &mut Vec<(String, bool)>,
 ) -> Result<()> {
     let full_nm_path = project_dir.join(nm_rel_posix);
     let entries = match std::fs::read_dir(&full_nm_path) {
@@ -495,42 +506,28 @@ fn scan_nm_directory(
                 let sub_path = scope_entry.path();
 
                 let pkg_rel = format!("{nm_rel_posix}/{name_str}/{sub_name_str}");
-                discovered.push(pkg_rel.clone());
+                discovered.push((pkg_rel.clone(), sub_junc));
 
                 // Check for nested node_modules inside this scoped package
-                if sub_junc {
-                    junction_prefixes.push(pkg_rel);
-                } else {
+                if !sub_junc {
                     let nested_nm = sub_path.join("node_modules");
                     if nested_nm.is_dir() {
                         let nested_rel = format!("{pkg_rel}/node_modules");
-                        scan_nm_directory(
-                            project_dir,
-                            &nested_rel,
-                            discovered,
-                            junction_prefixes,
-                        )?;
+                        scan_nm_directory_with_links(project_dir, &nested_rel, discovered)?;
                     }
                 }
             }
         } else {
             // Standard package
             let pkg_rel = format!("{nm_rel_posix}/{name_str}");
-            discovered.push(pkg_rel.clone());
+            discovered.push((pkg_rel.clone(), is_junc));
 
             // Check for nested node_modules inside this package
-            if is_junc {
-                junction_prefixes.push(pkg_rel);
-            } else {
+            if !is_junc {
                 let nested_nm = entry_path.join("node_modules");
                 if nested_nm.is_dir() {
                     let nested_rel = format!("{pkg_rel}/node_modules");
-                    scan_nm_directory(
-                        project_dir,
-                        &nested_rel,
-                        discovered,
-                        junction_prefixes,
-                    )?;
+                    scan_nm_directory_with_links(project_dir, &nested_rel, discovered)?;
                 }
             }
         }

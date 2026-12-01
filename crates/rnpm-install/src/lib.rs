@@ -42,8 +42,8 @@ pub use rebuild::{execute_rebuild, matches_rebuild_filter, RebuildOptions, Rebui
 
 pub mod dedupe;
 pub use dedupe::{
-    execute_dedupe, version_matches_range, DedupeAction, DedupeActionType, DedupeOptions,
-    DedupeSummary,
+    execute_dedupe, execute_dedupe_with_report, version_matches_range, DedupeAction,
+    DedupeActionType, DedupeExecution, DedupeOptions, DedupeSummary,
 };
 
 mod bundled;
@@ -13022,6 +13022,15 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             opts.project_dir = self.options.project_dir.clone();
         }
         dedupe::execute_dedupe(&opts)
+    }
+
+    /// Single-scan deduplication returning summary, derived `ReifyReport`, and lockfile.
+    pub fn dedupe_with_report(&self, options: &DedupeOptions) -> Result<DedupeExecution> {
+        let mut opts = options.clone();
+        if opts.project_dir.as_os_str().is_empty() || opts.project_dir == Path::new(".") {
+            opts.project_dir = self.options.project_dir.clone();
+        }
+        dedupe::execute_dedupe_with_report(&opts)
     }
 
     /// Inspects and reports duplicate packages without modifying the filesystem or lockfile.

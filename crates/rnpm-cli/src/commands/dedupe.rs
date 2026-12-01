@@ -12,11 +12,11 @@ pub(crate) async fn run_dedupe(
     let dry_run = dry_run || config.get_bool("dry-run").unwrap_or(false);
     let json = config.get_bool("json").unwrap_or(false);
     let start_time = std::time::Instant::now();
-    let before = crate::reify_output::snapshot(&current_dir);
     let nm_dir = current_dir.join("node_modules");
     let needs_reify = !nm_dir.exists() && has_declared_dependencies(&current_dir)?;
 
-    let mut report = rnpm_install::ReifyReport::default();
+    let mut install_report: Option<rnpm_install::ReifyReport> = None;
+    let mut install_lockfile: Option<rnpm_lockfile::LockfileV3> = None;
     if needs_reify {
         let mut installer = Installer::new(InstallOptions {
             project_dir: current_dir.clone(),
@@ -24,8 +24,9 @@ pub(crate) async fn run_dedupe(
             ..Default::default()
         })?;
         if let Some(r) = installer.run().await?.reify {
-            report = r;
+            install_report = Some(r);
         }
+        install_lockfile = installer.last_lockfile().cloned();
     }
 
     let dedupe_options = rnpm_install::DedupeOptions {
@@ -33,45 +34,57 @@ pub(crate) async fn run_dedupe(
         dry_run,
         packages,
     };
-    let installer = Installer::new(InstallOptions {
-        project_dir: current_dir.clone(),
-        dry_run,
-        ..Default::default()
-    })?;
-    let summary = installer.dedupe(&dedupe_options)?;
+    let dedupe_exec = rnpm_install::dedupe::execute_dedupe_with_report(&dedupe_options)?;
 
-    if dry_run {
-        for action in &summary.actions {
-            let entry = |location: &str| rnpm_install::ReifyEntry {
-                name: action.package_name.clone(),
-                version: action.version.clone(),
-                location: location.to_string(),
-            };
-            report.changes.push(rnpm_install::ReifyChange::Remove(entry(
-                &action.original_path,
-            )));
-            if action.action_type == rnpm_install::DedupeActionType::HoistAndDedupe
-                && !before.contains_key(&action.target_path)
-            {
-                report
-                    .changes
-                    .push(rnpm_install::ReifyChange::Add(entry(&action.target_path)));
+    let report = match install_report {
+        Some(mut base) => {
+            if !dedupe_exec.report.changes.is_empty() {
+                let mut removed_locs = std::collections::HashSet::new();
+                let mut extra_changes = Vec::new();
+                for change in dedupe_exec.report.changes {
+                    match change {
+                        rnpm_install::ReifyChange::Remove(entry) => {
+                            removed_locs.insert(entry.location.clone());
+                            extra_changes.push(rnpm_install::ReifyChange::Remove(entry));
+                        }
+                        other => extra_changes.push(other),
+                    }
+                }
+                let mut cancelled_locs = std::collections::HashSet::new();
+                base.changes.retain(|c| {
+                    if let rnpm_install::ReifyChange::Add(a) = c {
+                        if removed_locs.contains(&a.location) {
+                            cancelled_locs.insert(a.location.clone());
+                            return false;
+                        }
+                    }
+                    true
+                });
+                for change in extra_changes {
+                    if let rnpm_install::ReifyChange::Remove(ref entry) = change {
+                        if cancelled_locs.contains(&entry.location) {
+                            continue;
+                        }
+                    }
+                    base.changes.push(change);
+                }
+                base.inventory = dedupe_exec.report.inventory;
             }
+            base
         }
-        report.inventory = before.keys().filter(|k| !k.is_empty()).count() + 1;
-    } else {
-        report = crate::reify_output::report_between(
-            &before,
-            &crate::reify_output::snapshot(&current_dir),
-        );
-    }
-    crate::reify_output::finish(
+        None => dedupe_exec.report,
+    };
+    let lockfile = dedupe_exec.lockfile.or(install_lockfile);
+
+    crate::reify_output::finish_with_config_and_lockfile(
         &current_dir,
         &report,
         json,
         dry_run,
         false,
         start_time.elapsed(),
+        Some(&config),
+        lockfile.as_ref(),
     )
     .await
 }
