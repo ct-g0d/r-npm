@@ -3402,14 +3402,14 @@ impl Cache {
                 }
             }
             if !verified {
-                let staged_bytes = match fs::read(&temp_blob) {
-                    Ok(b) => b,
+                let staged_file = match fs::File::open(&temp_blob) {
+                    Ok(f) => f,
                     Err(e) => {
                         let _ = remove_file_with_retries(&temp_blob);
                         return Err(CacheError::Io(e));
                     }
                 };
-                if let Err(e) = expected.verify(&staged_bytes) {
+                if let Err(e) = expected.verify_reader(std::io::BufReader::new(staged_file)) {
                     let _ = remove_file_with_retries(&temp_blob);
                     return Err(CacheError::IntegrityMismatch {
                         key: key.to_string(),
@@ -3681,12 +3681,24 @@ impl Cache {
                 }
             };
             if let Err(err) = integrity.verify_reader(std::io::BufReader::new(staged_file)) {
+                // Confirm corruption against the blob's own cache-key digest before purging so a
+                // weaker digest matching its own key (or a transient staging I/O error) never
+                // deletes a valid cached blob.
+                let own_integrity = Integrity {
+                    entries: vec![entry.clone()],
+                };
+                let staged_matches_own = fs::File::open(dest).is_ok_and(|f| {
+                    own_integrity
+                        .verify_reader(std::io::BufReader::new(f))
+                        .is_ok()
+                });
                 let _ = fs::remove_file(dest);
-                // Confirm corruption in the source cache blob itself before purging so a
-                // transient staging I/O error can never delete a valid cached blob.
+                if staged_matches_own {
+                    continue;
+                }
                 let src_corrupt = fs::File::open(&src_path).is_ok_and(|sf| {
                     matches!(
-                        integrity.verify_reader(std::io::BufReader::new(sf)),
+                        own_integrity.verify_reader(std::io::BufReader::new(sf)),
                         Err(rnpm_core::error::IntegrityError::Mismatch { ref actual, .. })
                             if !actual.starts_with("i/o error reading stream:")
                     )

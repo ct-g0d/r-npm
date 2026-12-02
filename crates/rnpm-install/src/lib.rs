@@ -8321,8 +8321,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                     }
                                 };
 
-                                // Large tarballs (> 64 MiB) decode directly from the staged file
-                                // reader without allocating a full in-memory copy.
+                                // Large tarballs (> 64 MiB) use bounded streaming extraction into
+                                // a private sibling directory and publish only after extraction
+                                // succeeds, keeping memory bounded and leaving live packages
+                                // untouched if opening or extraction fails.
                                 if file_len > MAX_BARRIER_MEMORY_BYTES as u64 {
                                     let _cpu_permit = Arc::clone(&cpu_sem)
                                         .acquire_owned()
@@ -8331,7 +8333,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                     let stream_path = path.clone();
                                     let stream_dest = dest_dir.clone();
                                     let stream_loc = loc.clone();
-                                    let stream_cfg = Arc::clone(&pkg_writer_cfg);
                                     let stream_cleanup_token = Arc::clone(&cleanup_token);
                                     let stream_tree_diff = worker_tree_diff.clone();
                                     let stream_colliding = colliding_removal.clone();
@@ -8354,6 +8355,37 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                                 stream_path.display()
                                             )
                                         })?;
+                                        let stage_parent = stream_dest
+                                            .parent()
+                                            .unwrap_or(stream_proj_dir.as_path());
+                                        std::fs::create_dir_all(stage_parent).map_err(|e| {
+                                            anyhow!(
+                                                "Failed to create parent directory '{}': {e}",
+                                                stage_parent.display()
+                                            )
+                                        })?;
+                                        let stage_dir = tempfile::Builder::new()
+                                            .prefix(".rnpm-stage-")
+                                            .tempdir_in(stage_parent)
+                                            .map_err(|e| {
+                                                anyhow!(
+                                                    "Failed to create sibling staging dir for {stream_loc}: {e}"
+                                                )
+                                            })?;
+
+                                        rnpm_fs::extract_tar_gz(
+                                            std::io::BufReader::new(file),
+                                            stage_dir.path(),
+                                            None,
+                                        )
+                                        .map_err(|e| {
+                                            anyhow!(
+                                                "Failed to stream-extract package {stream_loc}: {e}"
+                                            )
+                                        })?;
+
+                                        // Publish only after extraction into the private sibling
+                                        // directory has completely succeeded.
                                         if let Some(ref rem_loc) = stream_colliding {
                                             prepare_case_colliding_target(
                                                 &stream_proj_dir,
@@ -8377,17 +8409,42 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         {
                                             let _ = rnpm_fs::remove_junction(&stream_dest);
                                         }
-                                        extract_tarball_direct(
-                                            std::io::BufReader::new(file),
-                                            &stream_dest,
-                                            None,
-                                            Some(&stream_cfg),
-                                        )
-                                        .map_err(|e| {
-                                            anyhow!(
-                                                "Failed to stream-extract package {stream_loc}: {e}"
+
+                                        if !stream_dest.exists() {
+                                            rnpm_fs::replace_dir_with_retries(
+                                                stage_dir.path(),
+                                                &stream_dest,
+                                                10,
                                             )
-                                        })?;
+                                            .map_err(|e| {
+                                                anyhow!(
+                                                    "Failed to publish staged package {stream_loc}: {e}"
+                                                )
+                                            })?;
+                                            let _ = stage_dir.keep();
+                                        } else {
+                                            // `stream_dest` still holds preserved nested
+                                            // `node_modules`: move extracted top-level entries
+                                            // into `stream_dest` without touching nested dirs.
+                                            for entry in std::fs::read_dir(stage_dir.path())
+                                                .map_err(|e| anyhow!("Failed to read stage dir: {e}"))?
+                                            {
+                                                let entry = entry.map_err(|e| {
+                                                    anyhow!("Failed to iterate stage dir: {e}")
+                                                })?;
+                                                let dst = stream_dest.join(entry.file_name());
+                                                if dst.exists() {
+                                                    let _ = rnpm_fs::remove_dir_all_safe(&dst);
+                                                    let _ = std::fs::remove_file(&dst);
+                                                }
+                                                std::fs::rename(entry.path(), &dst).map_err(|e| {
+                                                    anyhow!(
+                                                        "Failed to publish entry '{}' for {stream_loc}: {e}",
+                                                        dst.display()
+                                                    )
+                                                })?;
+                                            }
+                                        }
                                         stream_collector
                                             .record_phase(Phase::Materialize, t_mat.elapsed());
 
@@ -8487,7 +8544,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                                     "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to extract staged package {}: {}",
                                                     loc, e
                                                 );
-                                                let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
                                                 return Ok(None);
                                             }
                                             return Err(e);
