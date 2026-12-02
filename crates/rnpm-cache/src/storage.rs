@@ -3901,6 +3901,10 @@ impl Cache {
     /// Clean up any orphaned temporary files in `<cache_root>/tmp` older than `max_age`.
     pub fn clean_stale_temp_files(&self, max_age: Duration) -> Result<usize, CacheError> {
         let _maint = self.acquire_maintenance_shared()?;
+        self.clean_stale_temp_files_unlocked(max_age)
+    }
+
+    fn clean_stale_temp_files_unlocked(&self, max_age: Duration) -> Result<usize, CacheError> {
         let mut count = 0;
         let clean_entry = |path: &Path, now: SystemTime| -> bool {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -4181,7 +4185,7 @@ impl Cache {
     /// scan `index-v5` entries, purge corrupted indices or orphaned indices pointing to missing blobs,
     /// clean stale temporary files in `tmp`, and return a detailed `VerifyReport`.
     pub fn verify(&self) -> Result<VerifyReport, CacheError> {
-        let _maint = self.acquire_maintenance_shared()?;
+        let _maint = self.acquire_maintenance_exclusive()?;
         let mut report = VerifyReport::default();
         let mut valid_blobs: HashSet<[u8; 64]> = HashSet::new();
 
@@ -4293,7 +4297,8 @@ impl Cache {
         }
 
         // 3. Clean stale temporary files in tmp
-        report.stale_temp_files_cleaned = self.clean_stale_temp_files(Duration::from_secs(0))?;
+        report.stale_temp_files_cleaned =
+            self.clean_stale_temp_files_unlocked(Duration::from_secs(0))?;
 
         Ok(report)
     }
