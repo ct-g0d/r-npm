@@ -1532,7 +1532,9 @@ pub fn repair_cas_file(path: &Path, data: &[u8], mode: u32, prealloc_threshold: 
             }
             // Check if another concurrent thread already placed a valid file
             if let Ok(meta) = std::fs::metadata(&path_v) {
-                if meta.len() == data.len() as u64 {
+                if meta.len() == data.len() as u64
+                    && std::fs::read(&path_v).is_ok_and(|existing| existing == data)
+                {
                     let _ = std::fs::remove_file(&tmp_path);
                     return;
                 }
@@ -3585,5 +3587,22 @@ mod write_wide_raw_tests {
         let err =
             write_file_fast_wide_raw(&unterminated, &hint, b"hi", 0o644, 0, false).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn repair_cas_file_replaces_readonly_same_length_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = dir.path().join("cas_blob");
+        let valid = b"expected-valid-bytes";
+        let corrupt = b"CORRUPT!-valid-bytes";
+        assert_eq!(valid.len(), corrupt.len());
+
+        std::fs::write(&cas, corrupt).unwrap();
+        let mut perms = std::fs::metadata(&cas).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&cas, perms).unwrap();
+
+        repair_cas_file(&cas, valid, 0o644, 0);
+        assert_eq!(std::fs::read(&cas).unwrap(), valid);
     }
 }

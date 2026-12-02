@@ -208,8 +208,81 @@ fn clean_trash_in_dir(parent: &Path) {
     }
 }
 
+fn parse_staging_owner_pid(name: &str) -> Option<u32> {
+    let (_, after) = name.split_once(".tmp-p")?;
+    let digits = after.split('-').next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn OpenProcess(
+                dwDesiredAccess: u32,
+                bInheritHandle: i32,
+                dwProcessId: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
+            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+            fn GetLastError() -> u32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const EPERM: i32 = 1;
+        let Ok(pid_i32) = i32::try_from(pid) else {
+            return false;
+        };
+        let rc = unsafe { kill(pid_i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn should_clean_store_staging_entry(name: &str) -> bool {
+    if !name.starts_with('.') || !name.contains(".tmp-") {
+        return false;
+    }
+    if let Some(pid) = parse_staging_owner_pid(name) {
+        return !is_process_alive(pid);
+    }
+    true
+}
+
 /// Removes interrupted `.store` staging temporary directories (`.*.tmp-*`) left behind by
-/// crashed isolated extractions, checking both top-level `store_dir` and `@scope` directories.
+/// crashed isolated extractions, skipping staging dirs owned by live processes and checking
+/// both top-level `store_dir` and `@scope` directories.
 pub fn cleanup_leftover_store_staging(store_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(store_dir) else {
         return;
@@ -217,14 +290,14 @@ pub fn cleanup_leftover_store_staging(store_dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') && name_str.contains(".tmp-") {
+        if should_clean_store_staging_entry(&name_str) {
             let _ = rnpm_fs::remove_dir_all_safe(&entry.path());
         } else if name_str.starts_with('@') && entry.file_type().is_ok_and(|t| t.is_dir()) {
             if let Ok(sub_entries) = std::fs::read_dir(entry.path()) {
                 for sub_entry in sub_entries.flatten() {
                     let s_name = sub_entry.file_name();
                     let s_str = s_name.to_string_lossy();
-                    if s_str.starts_with('.') && s_str.contains(".tmp-") {
+                    if should_clean_store_staging_entry(&s_str) {
                         let _ = rnpm_fs::remove_dir_all_safe(&sub_entry.path());
                     }
                 }

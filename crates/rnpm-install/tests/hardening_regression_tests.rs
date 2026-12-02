@@ -424,21 +424,37 @@ fn test_broken_junction_and_store_staging_cleanup() {
         "fast_trash_wipe_dir must unlink dangling junctions"
     );
 
-    // Store staging leftovers (.pkg.tmp-*) cleaned while preserving real store folders.
+    // Store staging leftovers (.pkg.tmp-*) cleaned while preserving real store folders and
+    // staging dirs owned by live processes.
     let store = nm.join(".store");
     let tmp1 = store.join(".foo@1.0.0.tmp-123");
     let tmp2 = store.join("@scope/.bar@1.0.0.tmp-456");
+    let live_pid = std::process::id();
+    let live_tmp = store.join(format!(".live@1.0.0.tmp-p{live_pid}-abc"));
+    let dead_tmp = store.join(".dead@1.0.0.tmp-p4294967294-abc");
     let valid = store.join("valid@1.0.0/node_modules/valid");
     fs::create_dir_all(&tmp1).unwrap();
     fs::create_dir_all(&tmp2).unwrap();
+    fs::create_dir_all(&live_tmp).unwrap();
+    fs::create_dir_all(&dead_tmp).unwrap();
     fs::create_dir_all(&valid).unwrap();
     fs::write(tmp1.join("partial"), b"partial").unwrap();
     fs::write(tmp2.join("partial"), b"partial").unwrap();
+    fs::write(live_tmp.join("partial"), b"in-flight").unwrap();
+    fs::write(dead_tmp.join("partial"), b"crashed").unwrap();
     fs::write(valid.join("package.json"), b"{}").unwrap();
 
     cleanup_leftover_store_staging(&store);
     assert!(!tmp1.exists(), "top-level .store staging temp must be removed");
     assert!(!tmp2.exists(), "scoped .store staging temp must be removed");
+    assert!(
+        !dead_tmp.exists(),
+        "staging dir owned by exited PID must be removed"
+    );
+    assert!(
+        live_tmp.join("partial").is_file(),
+        "staging dir owned by a live process must be preserved"
+    );
     assert!(
         valid.join("package.json").is_file(),
         "valid store package must be preserved"
@@ -862,4 +878,110 @@ async fn test_fast_path_stamp_heals_corrupt_stamp_during_sync_noop() {
         try_pre_installer_hot_noop_sync(&opts).unwrap().is_some(),
         "sidecar stamp must be healed after try_hot_noop_sync"
     );
+}
+
+#[tokio::test]
+async fn test_sibling_replacement_untouched_when_another_required_fetch_fails() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let routes = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_mock_registry(Arc::clone(&routes)).await;
+
+    let (fast_v1_tgz, fast_v1_sri) = build_tarball(&[
+        ("package.json", br#"{"name":"fast-pkg","version":"1.0.0"}"#, 0o644),
+        ("v1.txt", b"original-v1", 0o644),
+    ]);
+    let (fast_v2_tgz, fast_v2_sri) = build_tarball(&[
+        ("package.json", br#"{"name":"fast-pkg","version":"2.0.0"}"#, 0o644),
+        ("v2.txt", b"replaced-v2", 0o644),
+    ]);
+    let (fail_v1_tgz, fail_v1_sri) = build_tarball(&[
+        ("package.json", br#"{"name":"fail-pkg","version":"1.0.0"}"#, 0o644),
+        ("v1.txt", b"fail-v1", 0o644),
+    ]);
+    let (fail_v2_tgz, fail_v2_sri) = build_tarball(&[
+        ("package.json", br#"{"name":"fail-pkg","version":"2.0.0"}"#, 0o644),
+    ]);
+
+    {
+        let mut map = routes.lock().unwrap();
+        map.insert(
+            "/fast-pkg".to_string(),
+            MockRoute::Json(packument_bytes(
+                "fast-pkg",
+                &base_url,
+                &[("1.0.0", &fast_v1_sri, None), ("2.0.0", &fast_v2_sri, None)],
+            )),
+        );
+        map.insert("/fast-pkg/-/fast-pkg-1.0.0.tgz".to_string(), MockRoute::Tarball(fast_v1_tgz));
+        map.insert("/fast-pkg/-/fast-pkg-2.0.0.tgz".to_string(), MockRoute::Tarball(fast_v2_tgz));
+        map.insert(
+            "/fail-pkg".to_string(),
+            MockRoute::Json(packument_bytes(
+                "fail-pkg",
+                &base_url,
+                &[("1.0.0", &fail_v1_sri, None), ("2.0.0", &fail_v2_sri, None)],
+            )),
+        );
+        map.insert("/fail-pkg/-/fail-pkg-1.0.0.tgz".to_string(), MockRoute::Tarball(fail_v1_tgz));
+    }
+
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"atomic-app","version":"1.0.0","dependencies":{"fast-pkg":"1.0.0","fail-pkg":"1.0.0"}}"#,
+    )
+    .unwrap();
+    Installer::new(base_options(&project_dir, &cache_dir, &base_url))
+        .unwrap()
+        .install()
+        .await
+        .unwrap();
+    wait_all_trash_deletions();
+    assert!(project_dir.join("node_modules/fast-pkg/v1.txt").is_file());
+
+    // Upgrade both: fast-pkg@2.0.0 is valid, fail-pkg@2.0.0 returns 404.
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"atomic-app","version":"1.0.0","dependencies":{"fast-pkg":"2.0.0","fail-pkg":"2.0.0"}}"#,
+    )
+    .unwrap();
+    let err_404 = Installer::new(base_options(&project_dir, &cache_dir, &base_url))
+        .unwrap()
+        .install()
+        .await;
+    assert!(err_404.is_err());
+    assert!(
+        project_dir.join("node_modules/fast-pkg/v1.txt").is_file(),
+        "fast-pkg v1 must remain intact when sibling replacement gets 404"
+    );
+    assert!(
+        !project_dir.join("node_modules/fast-pkg/v2.txt").exists(),
+        "fast-pkg v2 must not be published when sibling replacement gets 404"
+    );
+
+    // Now serve a corrupt fail-pkg@2.0.0 tarball triggering SRI mismatch.
+    {
+        let mut map = routes.lock().unwrap();
+        let mut bad = fail_v2_tgz.clone();
+        bad[0] ^= 0xff;
+        map.insert("/fail-pkg/-/fail-pkg-2.0.0.tgz".to_string(), MockRoute::Tarball(bad));
+    }
+    let err_sri = Installer::new(base_options(&project_dir, &cache_dir, &base_url))
+        .unwrap()
+        .install()
+        .await;
+    assert!(err_sri.is_err());
+    assert!(
+        project_dir.join("node_modules/fast-pkg/v1.txt").is_file(),
+        "fast-pkg v1 must remain intact when sibling replacement fails SRI"
+    );
+    assert!(
+        !project_dir.join("node_modules/fast-pkg/v2.txt").exists(),
+        "fast-pkg v2 must not be published when sibling replacement fails SRI"
+    );
+
+    server_handle.abort();
 }

@@ -2203,7 +2203,7 @@ pub fn unpack_store_package(
         .and_then(|n| n.to_str())
         .unwrap_or("pkg");
     let staging_temp = tempfile::Builder::new()
-        .prefix(&format!(".{pkg_name}.tmp-"))
+        .prefix(&format!(".{pkg_name}.tmp-p{}-", std::process::id()))
         .tempdir_in(parent)?;
     let staging_path = staging_temp.path();
 

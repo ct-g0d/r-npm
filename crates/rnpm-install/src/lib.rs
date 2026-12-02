@@ -6807,6 +6807,315 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
         let mut handled_case_removals: HashSet<String> = HashSet::new();
         if !missing_downloads.is_empty() {
+            const MAX_COMPRESSED_TARBALL_BYTES: usize = 256 * 1024 * 1024;
+
+            enum PrefetchedMissingSource {
+                WarmPack,
+                Prefetched(Box<PrefetchedPackage>),
+                Tarball {
+                    bytes: Arc<Vec<u8>>,
+                    was_hit: bool,
+                },
+                SkipOptional,
+                UnlockedExisting,
+            }
+
+            let has_destructive_targets = clean_existing_on_none
+                || missing_downloads.iter().any(|(loc, _)| {
+                    deferred_replaces.contains(loc)
+                        || (cfg!(any(windows, target_os = "macos"))
+                            && deferred_removals
+                                .iter()
+                                .any(|(rem, _)| rem != loc && rem.eq_ignore_ascii_case(loc)))
+                });
+
+            let mut prefetched_missing: Vec<Option<PrefetchedMissingSource>> =
+                (0..missing_downloads.len()).map(|_| None).collect();
+
+            // When any missing download replaces or case-collides with an existing installed
+            // package, complete every required tarball fetch and SRI check in parallel BEFORE
+            // any worker mutates `node_modules` on disk so a sibling 404 or SRI error never
+            // leaves an already-installed package erased or overwritten.
+            if has_destructive_targets {
+                let unlocked_packages_pre = self.options.unlocked_packages.clone();
+                let active_sem_pre = Arc::new(tokio::sync::Semaphore::new(48));
+                let mut fetch_set = tokio::task::JoinSet::new();
+
+                for (idx, (loc, node)) in missing_downloads.iter().enumerate() {
+                    let sem = Arc::clone(&semaphore);
+                    let active_sem = Arc::clone(&active_sem_pre);
+                    let cache = self.cache().clone();
+                    let pack_store = self.pack_store_arc();
+                    let registry_client = self.registry_client().clone();
+                    let project_dir = loc_base_dir.clone();
+                    let worker_unlocked = unlocked_packages_pre.clone();
+                    let offline = self.options.offline;
+                    let worker_collector = collector.clone();
+                    let loc = loc.clone();
+                    let node = node.clone();
+                    let prefetched_map = prefetched_tarballs.clone();
+
+                    fetch_set.spawn(async move {
+                        let _active_permit = Arc::clone(&active_sem)
+                            .acquire_owned()
+                            .await
+                            .map_err(|e| anyhow!("{e}"))?;
+                        let dest_dir = project_dir.join(&loc);
+
+                        if let Some(ref integ_str) = node.integrity {
+                            if had_existing_packs
+                                && !integ_str.is_empty()
+                                && pack_store.has_package_pack(integ_str)
+                            {
+                                let ps_check = Arc::clone(&pack_store);
+                                let integ_check = integ_str.clone();
+                                let loc_check = loc.clone();
+                                let pack_ok = tokio::task::spawn_blocking(move || {
+                                    match ps_check.get_package_pack(&integ_check) {
+                                        Ok(Some(_)) => Ok(true),
+                                        Ok(None) => Ok(false),
+                                        Err(e) if e.is_pack_corruption() => {
+                                            let _ = ps_check.purge(&integ_check);
+                                            Ok(false)
+                                        }
+                                        Err(e) => Err(anyhow!(
+                                            "Failed to materialize package {loc_check} from pack: {e}"
+                                        )),
+                                    }
+                                })
+                                .await
+                                .map_err(|e| anyhow!("pack precheck worker panicked: {e}"))??;
+                                if pack_ok {
+                                    return Ok::<(usize, PrefetchedMissingSource), anyhow::Error>(
+                                        (idx, PrefetchedMissingSource::WarmPack),
+                                    );
+                                }
+                            }
+                        }
+
+                        let resolved_url = node
+                            .resolved
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("Missing resolved URL for package at {loc}"))?
+                            .clone();
+
+                        let expected_integrity: Option<Integrity> =
+                            if let Some(ref integ_str) = node.integrity {
+                                if !integ_str.is_empty() {
+                                    match integ_str.parse::<Integrity>() {
+                                        Ok(i) => Some(i),
+                                        Err(e) => {
+                                            let location_name = loc
+                                                .strip_prefix("node_modules/")
+                                                .unwrap_or(&loc)
+                                                .rsplit("/node_modules/")
+                                                .next()
+                                                .unwrap_or(&loc);
+                                            if !worker_unlocked.is_empty()
+                                                && !worker_unlocked.contains(location_name)
+                                                && dest_dir.join("package.json").exists()
+                                            {
+                                                return Ok((
+                                                    idx,
+                                                    PrefetchedMissingSource::UnlockedExisting,
+                                                ));
+                                            }
+                                            if node.flags.optional {
+                                                warn!(
+                                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Invalid integrity for {}: {}",
+                                                    loc, e
+                                                );
+                                                return Ok((
+                                                    idx,
+                                                    PrefetchedMissingSource::SkipOptional,
+                                                ));
+                                            }
+                                            return Err(anyhow!(
+                                                "Invalid integrity string for {loc}: {e}"
+                                            ));
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                        let t_fetch = std::time::Instant::now();
+                        let prefetched_handle = (!offline && !had_cached_blobs)
+                            .then(|| {
+                                prefetched_map.as_ref().and_then(|m| {
+                                    m.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&resolved_url)
+                                })
+                            })
+                            .flatten();
+                        if let Some(pf_handle) = prefetched_handle {
+                            if let Ok(Ok(pf)) = pf_handle.await {
+                                if node.integrity.as_deref() == Some(pf.integrity.as_str()) {
+                                    worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
+                                    return Ok((
+                                        idx,
+                                        PrefetchedMissingSource::Prefetched(Box::new(pf)),
+                                    ));
+                                }
+                            }
+                        }
+
+                        let cached_blob = had_cached_blobs
+                            .then(|| {
+                                cache
+                                    .get_by_integrity(expected_integrity.as_ref()?)
+                                    .ok()
+                                    .flatten()
+                            })
+                            .flatten();
+                        let cached_url = if cached_blob.is_none() && had_cached_indices {
+                            let started = std::time::Instant::now();
+                            let result = cached_tarball_by_url(
+                                &cache,
+                                &resolved_url,
+                                expected_integrity.as_ref(),
+                            );
+                            if !matches!(result, CachedTarball::Miss) {
+                                worker_collector.record_phase(Phase::Verify, started.elapsed());
+                            }
+                            result
+                        } else {
+                            CachedTarball::Miss
+                        };
+                        let (bytes_arc, was_hit) = match (cached_blob, cached_url) {
+                            (Some(data), _) => (Arc::new(data), true),
+                            (None, CachedTarball::Hit(data)) => {
+                                debug!("Cache hit for {}", resolved_url);
+                                (Arc::new(data), true)
+                            }
+                            (None, miss) => {
+                                if matches!(miss, CachedTarball::Invalid) {
+                                    debug!(
+                                        "Cached blob for {} failed integrity, purging and re-fetching",
+                                        resolved_url
+                                    );
+                                    let _ = cache.purge_key(&resolved_url);
+                                    if offline {
+                                        if node.flags.optional {
+                                            return Ok((
+                                                idx,
+                                                PrefetchedMissingSource::SkipOptional,
+                                            ));
+                                        }
+                                        return Err(anyhow!(
+                                            "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {loc}"
+                                        ));
+                                    }
+                                } else if offline {
+                                    if node.flags.optional {
+                                        warn!(
+                                            "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {} not found in local cache (--offline)",
+                                            loc
+                                        );
+                                        return Ok((idx, PrefetchedMissingSource::SkipOptional));
+                                    }
+                                    return Err(anyhow!(
+                                        "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
+                                    ));
+                                } else {
+                                    info!("Downloading {}", resolved_url);
+                                }
+                                let _io_permit =
+                                    sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
+                                let dl_res =
+                                    registry_client.download_tarball_bytes(&resolved_url).await;
+                                drop(_io_permit);
+                                match dl_res {
+                                    Ok(dl_bytes) => {
+                                        let t_v = std::time::Instant::now();
+                                        if let Some(ref exp) = expected_integrity {
+                                            if let Err(e) = exp.verify(&dl_bytes) {
+                                                if node.flags.optional {
+                                                    warn!(
+                                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {}: {}",
+                                                        loc, e
+                                                    );
+                                                    return Ok((
+                                                        idx,
+                                                        PrefetchedMissingSource::SkipOptional,
+                                                    ));
+                                                }
+                                                return Err(anyhow!(
+                                                    "Integrity verification failed for {loc}: {e}"
+                                                ));
+                                            }
+                                        }
+                                        worker_collector.record_phase(Phase::Verify, t_v.elapsed());
+                                        (Arc::new(dl_bytes), false)
+                                    }
+                                    Err(e) => {
+                                        if node.flags.optional {
+                                            warn!(
+                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
+                                                resolved_url, e
+                                            );
+                                            return Ok((
+                                                idx,
+                                                PrefetchedMissingSource::SkipOptional,
+                                            ));
+                                        }
+                                        return Err(anyhow!(
+                                            "Failed to download tarball from {resolved_url}: {e}"
+                                        ));
+                                    }
+                                }
+                            }
+                        };
+                        worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
+
+                        if bytes_arc.len() > MAX_COMPRESSED_TARBALL_BYTES {
+                            return Err(anyhow!(
+                                "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
+                                loc,
+                                MAX_COMPRESSED_TARBALL_BYTES
+                            ));
+                        }
+
+                        Ok((
+                            idx,
+                            PrefetchedMissingSource::Tarball {
+                                bytes: bytes_arc,
+                                was_hit,
+                            },
+                        ))
+                    });
+                }
+
+                let mut prefetch_err: Option<anyhow::Error> = None;
+                while let Some(res) = fetch_set.join_next().await {
+                    match res {
+                        Ok(Ok((idx, source))) => {
+                            prefetched_missing[idx] = Some(source);
+                        }
+                        Ok(Err(e)) => {
+                            if prefetch_err.is_none() {
+                                prefetch_err = Some(e);
+                                fetch_set.abort_all();
+                            }
+                        }
+                        Err(e) if !e.is_cancelled() => {
+                            if prefetch_err.is_none() {
+                                prefetch_err = Some(anyhow!("Tarball prefetch worker panicked: {e}"));
+                                fetch_set.abort_all();
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if let Some(e) = prefetch_err {
+                    return Err(e);
+                }
+            }
+
             let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
             // Pre-create only `node_modules`, `.bin`, and unique parent directories (e.g. `@scope`)
             // before spawning downloads so HTTP tarball fetches begin immediately instead of
@@ -6941,8 +7250,32 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         None
                     };
                     let cleanup_token = extraction_guard.worker_token();
+                    let mut prefetched_source = prefetched_missing[idx].take();
 
                     join_set.spawn(async move {
+                        if matches!(
+                            prefetched_source,
+                            Some(PrefetchedMissingSource::SkipOptional)
+                        ) {
+                            return Ok(None);
+                        }
+                        if matches!(
+                            prefetched_source,
+                            Some(PrefetchedMissingSource::UnlockedExisting)
+                        ) {
+                            return Ok(Some((
+                                loc,
+                                true,
+                                None,
+                                None,
+                                false,
+                                None,
+                                Vec::new(),
+                                None,
+                                None,
+                            )));
+                        }
+
                         let _active_permit = Arc::clone(&active_sem)
                             .acquire_owned()
                             .await
@@ -6951,6 +7284,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let dest_dir = project_dir.join(&loc);
 
                         // Warm Pack Store fast path: if package pack already exists, materialize without downloading/parsing.
+                        let try_warm_pack = prefetched_source.is_none()
+                            || matches!(prefetched_source, Some(PrefetchedMissingSource::WarmPack));
+                        if try_warm_pack {
                         if let Some(ref integ_str) = node.integrity {
                             if had_existing_packs
                                 && !integ_str.is_empty()
@@ -7107,6 +7443,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 }
                             }
                         }
+                        }
 
                     let resolved_url = node
                         .resolved
@@ -7165,19 +7502,46 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
                     let t_fetch = std::time::Instant::now();
                     let _fetch_span = tracing::info_span!("fetch", package = %loc);
-                    let prefetched_handle = (!offline && !had_cached_blobs)
-                        .then(|| {
-                            prefetched_map.as_ref().and_then(|m| {
-                                m.lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&resolved_url)
+                    let prefetched_pkg = if matches!(
+                        prefetched_source,
+                        Some(PrefetchedMissingSource::Prefetched(_))
+                    ) {
+                        match prefetched_source.take() {
+                            Some(PrefetchedMissingSource::Prefetched(pf)) => Some(*pf),
+                            _ => None,
+                        }
+                    } else if matches!(
+                        prefetched_source,
+                        Some(PrefetchedMissingSource::Tarball { .. })
+                    ) {
+                        None
+                    } else {
+                        let prefetched_handle = (!offline && !had_cached_blobs)
+                            .then(|| {
+                                prefetched_map.as_ref().and_then(|m| {
+                                    m.lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&resolved_url)
+                                })
                             })
-                        })
-                        .flatten();
-                    if let Some(pf_handle) = prefetched_handle {
-                        if let Ok(Ok(pf)) = pf_handle.await {
-                            if node.integrity.as_deref() == Some(pf.integrity.as_str()) {
-                                worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
+                            .flatten();
+                        if let Some(pf_handle) = prefetched_handle {
+                            match pf_handle.await {
+                                Ok(Ok(pf))
+                                    if node.integrity.as_deref()
+                                        == Some(pf.integrity.as_str()) =>
+                                {
+                                    worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
+                                    Some(pf)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pf) = prefetched_pkg {
+                            {
                                 let loc_clean = if cfg!(windows) && loc.contains('/') {
                                     loc.replace('/', "\\")
                                 } else {
@@ -7438,9 +7802,15 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                     }
                                 }
                             }
-                        }
                     }
 
+                    let (bytes_arc, was_hit) = if let Some(PrefetchedMissingSource::Tarball {
+                        bytes,
+                        was_hit,
+                    }) = prefetched_source.take()
+                    {
+                        (bytes, was_hit)
+                    } else {
                     let cached_blob = had_cached_blobs
                         .then(|| cache.get_by_integrity(expected_integrity.as_ref()?).ok().flatten())
                         .flatten();
@@ -7528,7 +7898,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     };
                     worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
 
-                    const MAX_COMPRESSED_TARBALL_BYTES: usize = 256 * 1024 * 1024;
                     if bytes_arc.len() > MAX_COMPRESSED_TARBALL_BYTES {
                         return Err(anyhow!(
                             "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
@@ -7536,6 +7905,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             MAX_COMPRESSED_TARBALL_BYTES
                         ));
                     }
+                    (bytes_arc, was_hit)
+                    };
 
                     let cache_persist = (!was_hit).then(|| {
                         (

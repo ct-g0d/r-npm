@@ -1080,14 +1080,6 @@ pub(crate) fn write_create_new_wide_set_mtime_parts(
 }
 
 #[cfg(windows)]
-pub(crate) fn write_create_new_wide_with_mtime(
-    wide_target_null: &[u16],
-    data: &[u8],
-) -> std::io::Result<Option<u64>> {
-    write_create_new_wide_impl(wide_target_null, &[data], true, None)
-}
-
-#[cfg(windows)]
 fn write_create_new_wide_impl(
     wide_target_null: &[u16],
     parts: &[&[u8]],
@@ -1313,10 +1305,11 @@ fn append_existing_if_small_wide(
     }
 
     // Compact instead of appending if the existing file is non-UTF-8, ends without `\n`,
-    // contains a tombstone, or has a crash-truncated/corrupt line that `verify()` would purge.
+    // is a pretty-printed legacy JSON object, contains a tombstone, or has a crash-truncated/corrupt
+    // line that `verify()` would purge.
     let existing_slice = &existing[..total_read];
     if !existing_slice.ends_with(b"\n")
-        || parse_index_content_bytes(existing_slice, None, true).is_none()
+        || parse_index_bytes(existing_slice, None, true).is_none()
     {
         unsafe { CloseHandle(handle) };
         return Ok(false);
@@ -3080,7 +3073,7 @@ impl Cache {
                         let mut existing = [0u8; 4096];
                         if f.read_exact(&mut existing[..existing_len]).is_ok()
                             && existing[..existing_len].ends_with(b"\n")
-                            && parse_index_content_bytes(&existing[..existing_len], None, true)
+                            && parse_index_bytes(&existing[..existing_len], None, true)
                                 .is_some()
                             && f.write_all(&buf).is_ok()
                         {
@@ -4205,7 +4198,7 @@ impl Cache {
     /// Audit and purge all corrupted entries in the cache (blobs and index entries).
     /// Returns the number of purged corrupted files.
     pub fn purge_corrupted(&self) -> Result<usize, CacheError> {
-        let _maint = self.acquire_maintenance_shared()?;
+        let _maint = self.acquire_maintenance_exclusive()?;
         let mut purged = 0;
 
         // 1. Audit content blobs in parallel using streaming SHA-512 verification

@@ -1019,7 +1019,15 @@ fn validate_hidden_lockfile_loaded_inner(
             let disk_pkg = disk_packages.get(normalized_key.as_ref());
             #[cfg(any(windows, target_os = "macos"))]
             let disk_pkg = disk_pkg.or_else(|| {
-                get_disk_packages_lower().get(&normalized_key.to_ascii_lowercase()).and_then(|k| disk_packages.get(k))
+                get_disk_packages_lower()
+                    .get(&normalized_key.to_ascii_lowercase())
+                    .filter(|_| {
+                        // On case-sensitive volumes (e.g. case-sensitive APFS on macOS or
+                        // per-dir case-sensitive NTFS on Windows), only accept a case-folded
+                        // match if the OS actually resolves the requested casing.
+                        std::fs::symlink_metadata(project_dir.join(normalized_key.as_ref())).is_ok()
+                    })
+                    .and_then(|k| disk_packages.get(k))
             });
 
             if let Some(entry) = disk_pkg {

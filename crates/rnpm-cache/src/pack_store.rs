@@ -2154,34 +2154,14 @@ impl PackStore {
                 }
             }
 
-            let _ = cas_may_exist;
             crate::storage::encode_verbatim_wide_into(cas_path, wide_cas);
-            match crate::storage::write_create_new_wide_with_mtime(wide_cas, data) {
-                Ok(mt) => return Ok(mt),
-                Err(e) if e.raw_os_error() == Some(3) => {
-                    if let Some(parent) = cas_path.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    if let Ok(mt) = crate::storage::write_create_new_wide_with_mtime(wide_cas, data)
+            if cas_may_exist {
+                if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
+                    if sz == data.len() as u64
+                        && crate::storage::read_file_with_retries(cas_path)
+                            .is_ok_and(|e| e == data)
                     {
                         return Ok(mt);
-                    }
-                }
-                Err(e) if matches!(e.raw_os_error(), Some(80 | 183)) => {
-                    if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
-                        if sz == data.len() as u64
-                            && crate::storage::read_file_with_retries(cas_path)
-                                .is_ok_and(|e| e == data)
-                        {
-                            return Ok(mt);
-                        }
-                    }
-                }
-                Err(_) => {
-                    if !parent_created {
-                        if let Some(parent) = cas_path.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
                     }
                 }
             }
@@ -2204,14 +2184,29 @@ impl PackStore {
             push_u64_utf16(wide_tmp, count);
             wide_tmp.push(0);
 
-            if let Ok(mt) = crate::storage::write_and_rename_atomic_wide_with_mtime(
+            match crate::storage::write_and_rename_atomic_wide_with_mtime(
                 wide_tmp,
                 wide_cas,
                 cas_path,
                 cas_path,
                 data,
             ) {
-                return Ok(mt);
+                Ok(mt) => return Ok(mt),
+                Err(e) if e.raw_os_error() == Some(3) || !parent_created => {
+                    if let Some(parent) = cas_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Ok(mt) = crate::storage::write_and_rename_atomic_wide_with_mtime(
+                        wide_tmp,
+                        wide_cas,
+                        cas_path,
+                        cas_path,
+                        data,
+                    ) {
+                        return Ok(mt);
+                    }
+                }
+                Err(_) => {}
             }
             if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
                 if sz == data.len() as u64
@@ -2514,7 +2509,19 @@ impl PackStore {
                     let pid = std::process::id();
                     let tmp_path = dst.with_extension(format!("tmp_{pid}_{count}"));
                     if rnpm_fs::copy_file_fast(src, &tmp_path).is_ok() {
-                        if rename_atomic_cas(&tmp_path, dst, expected_len).is_ok() {
+                        let staged_valid = tmp_path
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() == expected_len)
+                            && match dst.file_name().and_then(|n| n.to_str()) {
+                                Some(name)
+                                    if name.len() == 64
+                                        && name.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                                {
+                                    sha256_file_matches_hex(&tmp_path, name)
+                                }
+                                _ => true,
+                            };
+                        if staged_valid && rename_atomic_cas(&tmp_path, dst, expected_len).is_ok() {
                             any_ok.store(true, Ordering::Relaxed);
                             if let Ok(meta) = dst.metadata() {
                                 if let Some(mt) = mtime_to_timestamp(&meta) {
@@ -7175,7 +7182,7 @@ mod tests {
         let full_content = b"const msg = 'hello world from complete file payload!';\nexport default msg;\n";
         fs::write(&src_file, full_content).unwrap();
 
-        let cas_dst = store.cas_file_path("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+        let cas_dst = store.cas_file_path(&sha256_hex_string(full_content));
         let cas_parent = cas_dst.parent().unwrap();
         fs::create_dir_all(cas_parent).unwrap();
 
@@ -7210,7 +7217,7 @@ mod tests {
             let src = source_dir.join(format!("file_{i}.js"));
             let content = format!("console.log('file payload {i}');");
             fs::write(&src, content.as_bytes()).unwrap();
-            let dst = store.cas_dir().join(format!("c{i}")).join(format!("{i:064x}"));
+            let dst = store.cas_file_path(&sha256_hex_string(content.as_bytes()));
             batch.push((src, dst));
         }
         store.populate_cas_from_installed(&batch);
@@ -8211,6 +8218,30 @@ mod tests {
         rename_atomic_cas(&staged, &cas_dst, valid_bytes.len() as u64).unwrap();
         assert_eq!(fs::read(&cas_dst).unwrap(), valid_bytes);
         assert!(!staged.exists());
+    }
+
+    #[test]
+    fn test_populate_cas_from_installed_rejects_same_length_tampered_source() {
+        let dir = tempdir().unwrap();
+        let store = PackStore::new(dir.path()).unwrap();
+        let valid_bytes = b"authentic cas file payload 987654";
+        let sha = sha256_hex_string(valid_bytes);
+        let cas_dst = store.cas_file_path(&sha);
+
+        let mut tampered_bytes = valid_bytes.to_vec();
+        tampered_bytes[0] ^= 0xff;
+        let installed_src = dir.path().join("tampered.js");
+        fs::write(&installed_src, &tampered_bytes).unwrap();
+
+        store.populate_cas_from_installed(&[(installed_src, cas_dst.clone())]);
+        assert!(
+            !cas_dst.exists(),
+            "same-length tampered installed file must not be published under original CAS digest"
+        );
+        assert!(
+            store.get_cas_stamp(&cas_dst).is_none(),
+            "tampered installed file must not record a verified CAS stamp"
+        );
     }
 
     #[test]
