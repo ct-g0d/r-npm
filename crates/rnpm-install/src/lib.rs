@@ -6050,10 +6050,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     continue;
                 }
                 let is_nm_cycle_link = node.flags.link
-                    && node
-                        .resolved
-                        .as_deref()
-                        .is_some_and(|r| r.starts_with("node_modules/"));
+                    && node.resolved.as_deref().is_some_and(is_in_tree_nm_slot);
                 let is_early_local = (node.flags.link && !is_nm_cycle_link)
                     || node
                         .resolved
@@ -6172,7 +6169,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 if let Some(res) = node
                     .resolved
                     .as_deref()
-                    .filter(|r| r.starts_with("node_modules/"))
+                    .filter(|r| is_in_tree_nm_slot(r))
                 {
                     deferred_nm_links.push((link_target, loc_base_dir.join(res)));
                     continue;
@@ -7810,25 +7807,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             rnpm_fs::materialize_package_links(&all_pending_symlinks)
                 .context("Failed to materialize package links")?;
         }
-        for (link_target, source_path) in &deferred_nm_links {
-            if let Some(parent) = link_target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if link_target.exists() || rnpm_fs::is_junction(link_target).unwrap_or(false) {
-                let _ = rnpm_fs::remove_junction(link_target);
-                if link_target.exists() && !rnpm_fs::is_junction(link_target).unwrap_or(false) {
-                    let _ = rnpm_fs::remove_dir_all_safe(link_target);
-                }
-            }
-            rnpm_fs::create_junction(link_target, source_path).map_err(|e| {
-                anyhow!(
-                    "Failed to link package at '{}' -> '{}': {e}",
-                    link_target.display(),
-                    source_path.display()
-                )
-            })?;
-            packages_installed += 1;
-        }
+        materialize_deferred_nm_links(&mut deferred_nm_links, &mut packages_installed)?;
         extraction_guard.disarm();
 
         // Link all package bins across the tree in shallowest-first order with first-writer-wins
@@ -9027,7 +9006,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
                 if incremental_skip_packages.contains(pkg_key) {
                     packages_installed += 1;
-                } else if target_rel.starts_with("node_modules/") {
+                } else if is_in_tree_nm_slot(target_rel) {
                     deferred_nm_links.push((link_path, target_dir.clone()));
                 } else if stage_non_pack_mutations {
                     pending_links.push((link_path, target_dir.clone(), pkg_key.clone()));
@@ -11055,6 +11034,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         // 3. Recreate symlinks (directories via junctions, files via symlink or copy)
                         rnpm_fs::materialize_package_links(&all_symlinks)
                             .context("Failed to materialize cached package links")?;
+                        materialize_deferred_nm_links(
+                            &mut deferred_nm_links,
+                            &mut packages_installed,
+                        )?;
                         let pack_map: HashMap<&str, &rnpm_cache::PackagePack> = loaded_packs
                             .iter()
                             .map(|(k, _, p)| (k.as_str(), p.as_ref()))
@@ -11662,25 +11645,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 }
             }
         }
-        for (link_path, target_dir) in &deferred_nm_links {
-            if let Some(parent) = link_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if link_path.exists() || rnpm_fs::is_junction(link_path).unwrap_or(false) {
-                let _ = rnpm_fs::remove_junction(link_path);
-                if link_path.exists() && !rnpm_fs::is_junction(link_path).unwrap_or(false) {
-                    let _ = rnpm_fs::remove_dir_all_safe(link_path);
-                }
-            }
-            rnpm_fs::junction::create_directory_link(link_path, target_dir).map_err(|e| {
-                anyhow!(
-                    "Failed to link package at '{}' -> '{}': {e}",
-                    link_path.display(),
-                    target_dir.display()
-                )
-            })?;
-            packages_installed += 1;
-        }
+        materialize_deferred_nm_links(&mut deferred_nm_links, &mut packages_installed)?;
         extraction_guard.disarm();
 
         if !used_fast_path
@@ -14632,9 +14597,10 @@ fn is_trusted_link_target(
     }
 
     // 5. In-tree cycle-closing link from a nested `node_modules/` slot to an existing non-link
-    //    `node_modules/` package entry for the same package inside `project_dir`.
+    //    `node_modules/` package entry (at root or under a workspace) for the same package inside
+    //    `project_dir`.
     if pkg_key.contains("/node_modules/")
-        && target_rel.starts_with("node_modules/")
+        && is_in_tree_nm_slot(target_rel)
         && !target_rel.contains("..")
         && cleaned_target.starts_with(&clean_proj)
         && has_no_symlink_components(&clean_proj, &cleaned_target, true)
@@ -14662,6 +14628,37 @@ fn is_trusted_link_target(
     }
 
     false
+}
+
+#[inline]
+fn is_in_tree_nm_slot(rel: &str) -> bool {
+    rel.starts_with("node_modules/") || rel.contains("/node_modules/")
+}
+
+fn materialize_deferred_nm_links(
+    deferred: &mut Vec<(PathBuf, PathBuf)>,
+    packages_installed: &mut usize,
+) -> Result<()> {
+    for (link_path, target_dir) in deferred.drain(..) {
+        if let Some(parent) = link_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if link_path.exists() || rnpm_fs::is_junction(&link_path).unwrap_or(false) {
+            let _ = rnpm_fs::remove_junction(&link_path);
+            if link_path.exists() && !rnpm_fs::is_junction(&link_path).unwrap_or(false) {
+                let _ = rnpm_fs::remove_dir_all_safe(&link_path);
+            }
+        }
+        rnpm_fs::junction::create_directory_link(&link_path, &target_dir).map_err(|e| {
+            anyhow!(
+                "Failed to link package at '{}' -> '{}': {e}",
+                link_path.display(),
+                target_dir.display()
+            )
+        })?;
+        *packages_installed += 1;
+    }
+    Ok(())
 }
 
 /// BFS reachability over `scope_dir/node_modules` for lockfile-less `rnpm uninstall`:
