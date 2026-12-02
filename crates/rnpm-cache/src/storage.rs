@@ -3673,18 +3673,32 @@ impl Cache {
                     ),
                 )));
             }
-            let verify_res = fs::File::open(dest)
-                .map_err(|e| format!("{e}"))
-                .and_then(|f| {
-                    integrity
-                        .verify_reader(std::io::BufReader::new(f))
-                        .map_err(|e| format!("{e}"))
-                });
-            if let Err(err) = verify_res {
+            let staged_file = match fs::File::open(dest) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = fs::remove_file(dest);
+                    return Err(CacheError::Io(e));
+                }
+            };
+            if let Err(err) = integrity.verify_reader(std::io::BufReader::new(staged_file)) {
                 let _ = fs::remove_file(dest);
-                warn!("SSRI verification failed for blob {hex}: {err}. Auto-purging.");
-                let _ = remove_file_with_retries(&src_path);
-                continue;
+                // Confirm corruption in the source cache blob itself before purging so a
+                // transient staging I/O error can never delete a valid cached blob.
+                let src_corrupt = fs::File::open(&src_path).is_ok_and(|sf| {
+                    matches!(
+                        integrity.verify_reader(std::io::BufReader::new(sf)),
+                        Err(rnpm_core::error::IntegrityError::Mismatch { ref actual, .. })
+                            if !actual.starts_with("i/o error reading stream:")
+                    )
+                });
+                if src_corrupt {
+                    warn!("SSRI verification failed for blob {hex}: {err}. Auto-purging.");
+                    let _ = remove_file_with_retries(&src_path);
+                    continue;
+                }
+                return Err(CacheError::Io(std::io::Error::other(format!(
+                    "Failed to verify staged copy of cached blob {hex}: {err}"
+                ))));
             }
             return Ok(Some(copied));
         }

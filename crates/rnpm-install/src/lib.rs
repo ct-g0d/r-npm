@@ -6995,24 +6995,45 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         }
                                     }
                                     let entry_integrity = entry.integrity.parse::<Integrity>().ok();
-                                    let verify_ok = std::fs::File::open(&spill_bg)
-                                        .ok()
-                                        .is_some_and(|f| {
-                                            let verify_exp = exp_bg.as_ref().or(entry_integrity.as_ref());
-                                            match verify_exp {
-                                                Some(exp) => exp
-                                                    .verify_reader(std::io::BufReader::new(f))
-                                                    .is_ok(),
-                                                None => true,
-                                            }
-                                        });
+                                    let staged_file = match std::fs::File::open(&spill_bg) {
+                                        Ok(f) => f,
+                                        Err(e) => {
+                                            let _ = std::fs::remove_file(&spill_bg);
+                                            return Err(anyhow!(
+                                                "Failed to open staged cached tarball for {loc_bg}: {e}"
+                                            ));
+                                        }
+                                    };
+                                    let verify_exp = exp_bg.as_ref().or(entry_integrity.as_ref());
+                                    let verify_res = match verify_exp {
+                                        Some(exp) => exp.verify_reader(std::io::BufReader::new(staged_file)),
+                                        None => Ok(()),
+                                    };
                                     collector_bg.record_phase(Phase::Verify, started.elapsed());
-                                    if verify_ok {
-                                        debug!("Cache hit for {}", url_bg);
-                                        return Ok(CachedStageOutcome::Hit);
+                                    match verify_res {
+                                        Ok(()) => {
+                                            debug!("Cache hit for {}", url_bg);
+                                            return Ok(CachedStageOutcome::Hit);
+                                        }
+                                        Err(err) => {
+                                            let _ = std::fs::remove_file(&spill_bg);
+                                            let src_corrupt = verify_exp.is_some_and(|exp| {
+                                                std::fs::File::open(&blob_path).is_ok_and(|sf| {
+                                                    matches!(
+                                                        exp.verify_reader(std::io::BufReader::new(sf)),
+                                                        Err(rnpm_core::error::IntegrityError::Mismatch { ref actual, .. })
+                                                            if !actual.starts_with("i/o error reading stream:")
+                                                    )
+                                                })
+                                            });
+                                            if src_corrupt {
+                                                return Ok(CachedStageOutcome::Invalid);
+                                            }
+                                            return Err(anyhow!(
+                                                "Failed to verify staged cached tarball for {loc_bg}: {err}"
+                                            ));
+                                        }
                                     }
-                                    let _ = std::fs::remove_file(&spill_bg);
-                                    return Ok(CachedStageOutcome::Invalid);
                                 }
                             }
                             Ok(CachedStageOutcome::Miss)
@@ -8282,9 +8303,198 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 path,
                                 was_hit: orig_was_hit,
                             }) => {
-                                let file_len = std::fs::metadata(&path)
-                                    .map(|m| m.len())
-                                    .unwrap_or(STAGED_READ_BUDGET_UNIT_BYTES);
+                                let file_len = match std::fs::metadata(&path) {
+                                    Ok(m) => m.len(),
+                                    Err(e) => {
+                                        let _ = std::fs::remove_file(&path);
+                                        if node.flags.optional {
+                                            warn!(
+                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to stat staged tarball for {}: {}",
+                                                loc, e
+                                            );
+                                            return Ok(None);
+                                        }
+                                        return Err(anyhow!(
+                                            "Failed to stat staged tarball for {loc} at '{}': {e}",
+                                            path.display()
+                                        ));
+                                    }
+                                };
+
+                                // Large tarballs (> 64 MiB) decode directly from the staged file
+                                // reader without allocating a full in-memory copy.
+                                if file_len > MAX_BARRIER_MEMORY_BYTES as u64 {
+                                    let _cpu_permit = Arc::clone(&cpu_sem)
+                                        .acquire_owned()
+                                        .await
+                                        .map_err(|e| anyhow!("{e}"))?;
+                                    let stream_path = path.clone();
+                                    let stream_dest = dest_dir.clone();
+                                    let stream_loc = loc.clone();
+                                    let stream_cfg = Arc::clone(&pkg_writer_cfg);
+                                    let stream_cleanup_token = Arc::clone(&cleanup_token);
+                                    let stream_tree_diff = worker_tree_diff.clone();
+                                    let stream_colliding = colliding_removal.clone();
+                                    let stream_proj_dir = project_dir.clone();
+                                    let stream_nm_dir = nm_dir_for_worker.clone();
+                                    let stream_bin_dir = bin_dir_for_worker.clone();
+                                    let stream_written = Arc::clone(&worker_written);
+                                    let stream_cache = cache.clone();
+                                    let stream_url = resolved_url.clone();
+                                    let stream_exp = expected_integrity.clone();
+                                    let stream_collector = worker_collector.clone();
+
+                                    let stream_res = tokio::task::spawn_blocking(move || {
+                                        let _hold_cleanup = stream_cleanup_token;
+                                        let _hold_cpu = _cpu_permit;
+                                        let t_mat = std::time::Instant::now();
+                                        let file = std::fs::File::open(&stream_path).map_err(|e| {
+                                            anyhow!(
+                                                "Failed to open staged tarball '{}': {e}",
+                                                stream_path.display()
+                                            )
+                                        })?;
+                                        if let Some(ref rem_loc) = stream_colliding {
+                                            prepare_case_colliding_target(
+                                                &stream_proj_dir,
+                                                &stream_nm_dir,
+                                                &stream_bin_dir,
+                                                rem_loc,
+                                                &stream_loc,
+                                                stream_tree_diff.as_deref(),
+                                                Some(&stream_written),
+                                            );
+                                        } else if is_replace {
+                                            clean_stale_package_dir_preserving(
+                                                &stream_dest,
+                                                &stream_loc,
+                                                stream_tree_diff.as_deref(),
+                                                Some(&stream_written),
+                                            );
+                                        } else if !(nm_clean_slate
+                                            && stream_loc.starts_with("node_modules/"))
+                                            && rnpm_fs::is_junction(&stream_dest).unwrap_or(false)
+                                        {
+                                            let _ = rnpm_fs::remove_junction(&stream_dest);
+                                        }
+                                        extract_tarball_direct(
+                                            std::io::BufReader::new(file),
+                                            &stream_dest,
+                                            None,
+                                            Some(&stream_cfg),
+                                        )
+                                        .map_err(|e| {
+                                            anyhow!(
+                                                "Failed to stream-extract package {stream_loc}: {e}"
+                                            )
+                                        })?;
+                                        stream_collector
+                                            .record_phase(Phase::Materialize, t_mat.elapsed());
+
+                                        if !orig_was_hit {
+                                            let t_sw = std::time::Instant::now();
+                                            let _ = stream_cache.put_file_with_integrity(
+                                                &stream_url,
+                                                &stream_path,
+                                                stream_exp.as_ref(),
+                                                None,
+                                            );
+                                            stream_collector
+                                                .record_phase(Phase::StoreWrite, t_sw.elapsed());
+                                        }
+                                        let _ = std::fs::remove_file(&stream_path);
+
+                                        let pkg_json_path = stream_dest.join("package.json");
+                                        let pkg_json_bytes = std::fs::read(&pkg_json_path).ok();
+                                        let has_binding_gyp =
+                                            stream_dest.join("binding.gyp").exists();
+                                        let has_funding = is_top_level_nm_pkg(&stream_loc)
+                                            && pkg_json_bytes
+                                                .as_deref()
+                                                .is_some_and(bytes_has_funding_field);
+                                        let has_no_scripts = !has_binding_gyp
+                                            && pkg_json_bytes.as_deref().is_some_and(|b| {
+                                                !policy::may_have_install_scripts(
+                                                    b,
+                                                    pkg_is_registry,
+                                                )
+                                            });
+                                        let in_mem = pkg_json_bytes.as_deref().and_then(|b| {
+                                            Manifest::from_slice_readonly(b).ok().map(|m| {
+                                                let cacheable = !m.engines.is_empty()
+                                                    || !b.windows(9).any(|w| w == b"\"engines\"");
+                                                (m, cacheable)
+                                            })
+                                        });
+                                        Ok::<_, anyhow::Error>((
+                                            in_mem,
+                                            has_no_scripts,
+                                            has_funding,
+                                        ))
+                                    })
+                                    .await
+                                    .map_err(|e| anyhow!("stream decode worker panicked: {e}"))?;
+
+                                    match stream_res {
+                                        Ok((mem_pair, has_no_scripts, has_funding)) => {
+                                            let mut lifecycle_node = None;
+                                            let mut cacheable_manifest = None;
+                                            if let Some((pkg_manifest, cacheable)) = mem_pair {
+                                                if cacheable {
+                                                    cacheable_manifest = Some(pkg_manifest.clone());
+                                                }
+                                                let has_install_script = pkg_manifest
+                                                    .scripts
+                                                    .contains_key("preinstall")
+                                                    || pkg_manifest.scripts.contains_key("install")
+                                                    || pkg_manifest
+                                                        .scripts
+                                                        .contains_key("postinstall");
+                                                if has_install_script {
+                                                    lifecycle_node = Some(LifecyclePackageNode {
+                                                        package_path: loc.clone(),
+                                                        disk_path: dest_dir.clone(),
+                                                        manifest: pkg_manifest,
+                                                        source: PackageSource::Registry,
+                                                        dependencies: node
+                                                            .dependencies
+                                                            .keys()
+                                                            .cloned()
+                                                            .collect(),
+                                                        optional: node.flags.optional,
+                                                    });
+                                                }
+                                            }
+                                            let funding_entry = is_top_level_nm_pkg(&loc)
+                                                .then_some((loc.clone(), has_funding));
+                                            drop(_active_permit);
+                                            return Ok(Some((
+                                                loc,
+                                                orig_was_hit,
+                                                lifecycle_node,
+                                                cacheable_manifest,
+                                                has_no_scripts,
+                                                funding_entry,
+                                                Vec::new(),
+                                                None,
+                                                colliding_removal,
+                                            )));
+                                        }
+                                        Err(e) => {
+                                            let _ = std::fs::remove_file(&path);
+                                            if node.flags.optional {
+                                                warn!(
+                                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to extract staged package {}: {}",
+                                                    loc, e
+                                                );
+                                                let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
+                                                return Ok(None);
+                                            }
+                                            return Err(e);
+                                        }
+                                    }
+                                }
+
                                 let units = (file_len.div_ceil(STAGED_READ_BUDGET_UNIT_BYTES) as u32)
                                     .clamp(1, STAGED_READ_BUDGET_UNITS as u32);
                                 let permit = Arc::clone(&staged_read_sem)
@@ -8293,19 +8503,29 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                     .map_err(|e| anyhow!("{e}"))?;
                                 staged_budget_permit = Some(permit);
                                 let read_path = path.clone();
-                                let data = tokio::task::spawn_blocking(move || {
+                                let read_res = tokio::task::spawn_blocking(move || {
                                     let res = std::fs::read(&read_path);
                                     let _ = std::fs::remove_file(&read_path);
                                     res
                                 })
                                 .await
-                                .map_err(|e| anyhow!("staged tarball reader panicked: {e}"))?
-                                .map_err(|e| {
-                                    anyhow!(
-                                        "Failed to read staged tarball for {loc} from '{}': {e}",
-                                        path.display()
-                                    )
-                                })?;
+                                .map_err(|e| anyhow!("staged tarball reader panicked: {e}"))?;
+                                let data = match read_res {
+                                    Ok(d) => d,
+                                    Err(e) => {
+                                        if node.flags.optional {
+                                            warn!(
+                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to read staged tarball for {}: {}",
+                                                loc, e
+                                            );
+                                            return Ok(None);
+                                        }
+                                        return Err(anyhow!(
+                                            "Failed to read staged tarball for {loc} from '{}': {e}",
+                                            path.display()
+                                        ));
+                                    }
+                                };
                                 (Arc::new(data), orig_was_hit, orig_was_hit)
                             }
                             _ => {
