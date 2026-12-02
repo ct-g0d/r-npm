@@ -177,107 +177,227 @@ pub fn cleanup_leftover_trash(project_dir: &Path) {
     }
 }
 
-fn parse_restore_or_stage_entry<'a>(name: &'a str, prefix: &str) -> Option<(&'a str, u32)> {
-    let rest = name.strip_prefix(prefix)?;
-    let (pkg_name, after_p) = rest.rsplit_once(".p")?;
-    if pkg_name.is_empty() || pkg_name.contains('/') || pkg_name.contains('\\') || pkg_name == "." || pkg_name == ".." {
-        return None;
-    }
-    let pid_digits = after_p.split('-').next()?;
-    let pid = pid_digits.parse::<u32>().ok()?;
-    Some((pkg_name, pid))
+/// Crash-recovery journal for oversized-package publication.
+/// Written atomically before moving preserved nested `node_modules` children into staging,
+/// marked `committed: true` only after directory publication and Windows junction recreation
+/// both succeed, and deleted once cleanup finishes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PublishTransactionJournal {
+    pub pid: u32,
+    pub backup_name: Option<String>,
+    pub orig_name: Option<String>,
+    pub dest_name: String,
+    pub stage_name: String,
+    pub preserved_moves: Vec<String>,
+    pub committed: bool,
 }
 
-fn restore_preserved_children_from_stage(stage_path: &Path, backup_path: &Path) -> bool {
-    let stage_nm = stage_path.join("node_modules");
-    if !std::fs::symlink_metadata(&stage_nm)
-        .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
-    {
-        return true;
+pub(crate) fn write_publish_journal_atomic(
+    journal_path: &Path,
+    journal: &PublishTransactionJournal,
+) -> std::io::Result<()> {
+    let data = serde_json::to_vec(journal)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp_path = journal_path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &data)?;
+    if let Err(e) = std::fs::rename(&tmp_path, journal_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    let backup_nm = backup_path.join("node_modules");
-    let Ok(entries) = std::fs::read_dir(&stage_nm) else {
+    Ok(())
+}
+
+fn is_safe_single_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn is_safe_preserved_rel(rel: &str) -> bool {
+    let Some(rest) = rel.strip_prefix("node_modules/") else {
         return false;
     };
-    let mut all_ok = true;
-    for entry_res in entries {
-        let Ok(entry) = entry_res else {
-            all_ok = false;
-            continue;
-        };
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let src = entry.path();
-        if name_str.starts_with('@')
-            && std::fs::symlink_metadata(&src)
-                .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
-        {
-            if let Ok(scoped) = std::fs::read_dir(&src) {
-                for s_entry_res in scoped {
-                    let Ok(s_entry) = s_entry_res else {
-                        all_ok = false;
-                        continue;
-                    };
-                    let dst = backup_nm.join(&name).join(s_entry.file_name());
-                    if std::fs::symlink_metadata(&dst).is_err() {
-                        if let Some(p) = dst.parent() {
-                            if std::fs::create_dir_all(p).is_err() {
-                                all_ok = false;
-                                continue;
-                            }
-                        }
-                        if rnpm_fs::replace_dir_with_retries(&s_entry.path(), &dst, 10)
-                            .or_else(|_| std::fs::rename(s_entry.path(), &dst).map_err(rnpm_fs::FsError::Io))
-                            .is_err()
-                        {
-                            all_ok = false;
-                        }
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [pkg] => is_safe_single_component(pkg),
+        [scope, pkg] => {
+            scope.starts_with('@') && is_safe_single_component(scope) && is_safe_single_component(pkg)
+        }
+        _ => false,
+    }
+}
+
+fn path_exists_strict(path: &Path) -> Result<bool, std::io::Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn parse_orphan_stage_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(".rnpm-stage-")?;
+    let after_p = rest.strip_prefix('p')?;
+    let digits = after_p.split('-').next()?;
+    digits.parse::<u32>().ok()
+}
+
+fn recover_journal_transaction(dir: &Path, journal_path: &Path) -> Option<String> {
+    let bytes = std::fs::read(journal_path).ok()?;
+    let journal: PublishTransactionJournal = serde_json::from_slice(&bytes).ok()?;
+    if is_process_alive(journal.pid) {
+        return Some(journal.stage_name);
+    }
+    if !is_safe_single_component(&journal.dest_name)
+        || !is_safe_single_component(&journal.stage_name)
+        || journal
+            .backup_name
+            .as_deref()
+            .is_some_and(|n| !is_safe_single_component(n))
+        || journal
+            .orig_name
+            .as_deref()
+            .is_some_and(|n| !is_safe_single_component(n))
+        || journal
+            .preserved_moves
+            .iter()
+            .any(|rel| !is_safe_preserved_rel(rel))
+    {
+        return Some(journal.stage_name);
+    }
+
+    let stage_path = dir.join(&journal.stage_name);
+    let dest_path = dir.join(&journal.dest_name);
+    let backup_path = journal.backup_name.as_deref().map(|n| dir.join(n));
+    let orig_path = journal.orig_name.as_deref().map(|n| dir.join(n));
+
+    if journal.committed {
+        // Publication and junction recreation already completed: clean up stale backup/stage.
+        if let Some(ref bak) = backup_path {
+            match path_exists_strict(bak) {
+                Ok(true) => {
+                    if rnpm_fs::remove_dir_all_safe(bak).is_err()
+                        && std::fs::remove_file(bak).is_err()
+                    {
+                        return Some(journal.stage_name);
                     }
                 }
-            } else {
-                all_ok = false;
+                Ok(false) => {}
+                Err(_) => return Some(journal.stage_name),
             }
-        } else {
-            let dst = backup_nm.join(&name);
-            if std::fs::symlink_metadata(&dst).is_err() {
-                if let Some(p) = dst.parent() {
+        }
+        match path_exists_strict(&stage_path) {
+            Ok(true) => {
+                if rnpm_fs::remove_dir_all_safe(&stage_path).is_err() {
+                    return Some(journal.stage_name);
+                }
+            }
+            Ok(false) => {}
+            Err(_) => return Some(journal.stage_name),
+        }
+        let _ = std::fs::remove_file(journal_path);
+        return Some(journal.stage_name);
+    }
+
+    // Uncommitted transaction: reverse ONLY the recorded `preserved_moves` back into backup,
+    // keeping every directory and the journal intact if any metadata check or restore fails.
+    if let Some(ref bak) = backup_path {
+        let bak_exists = match path_exists_strict(bak) {
+            Ok(b) => b,
+            Err(_) => return Some(journal.stage_name),
+        };
+        if bak_exists {
+            for rel in journal.preserved_moves.iter().rev() {
+                let dst_in_bak = bak.join(rel);
+                match path_exists_strict(&dst_in_bak) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(_) => return Some(journal.stage_name),
+                }
+                let src_in_stage = stage_path.join(rel);
+                let src_in_dest = dest_path.join(rel);
+                let src_to_move = match path_exists_strict(&src_in_stage) {
+                    Ok(true) => Some(src_in_stage),
+                    Ok(false) => match path_exists_strict(&src_in_dest) {
+                        Ok(true) => Some(src_in_dest),
+                        Ok(false) => None,
+                        Err(_) => return Some(journal.stage_name),
+                    },
+                    Err(_) => return Some(journal.stage_name),
+                };
+                let Some(src_path) = src_to_move else {
+                    // Recorded preserved child is missing from both backup and stage/dest:
+                    // keep directories intact instead of discarding the backup.
+                    return Some(journal.stage_name);
+                };
+                if let Some(p) = dst_in_bak.parent() {
                     if std::fs::create_dir_all(p).is_err() {
-                        all_ok = false;
-                        continue;
+                        return Some(journal.stage_name);
                     }
                 }
-                if rnpm_fs::replace_dir_with_retries(&src, &dst, 10)
-                    .or_else(|_| std::fs::rename(&src, &dst).map_err(rnpm_fs::FsError::Io))
-                    .is_err()
-                {
-                    all_ok = false;
+                let moved = rnpm_fs::replace_dir_with_retries(&src_path, &dst_in_bak, 10).is_ok()
+                    || std::fs::rename(&src_path, &dst_in_bak).is_ok();
+                if !moved {
+                    return Some(journal.stage_name);
+                }
+            }
+
+            // All recorded preserved children are back in `bak`. Remove any partial published
+            // `dest_path` before restoring `bak` -> `orig_path`.
+            match path_exists_strict(&dest_path) {
+                Ok(true) => {
+                    if rnpm_fs::remove_dir_all_safe(&dest_path).is_err()
+                        && std::fs::remove_file(&dest_path).is_err()
+                    {
+                        return Some(journal.stage_name);
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => return Some(journal.stage_name),
+            }
+
+            if let Some(ref orig) = orig_path {
+                let restored = rnpm_fs::replace_dir_with_retries(bak, orig, 10).is_ok()
+                    || std::fs::rename(bak, orig).is_ok();
+                if !restored {
+                    return Some(journal.stage_name);
                 }
             }
         }
     }
-    all_ok
+
+    match path_exists_strict(&stage_path) {
+        Ok(true) => {
+            if rnpm_fs::remove_dir_all_safe(&stage_path).is_err() {
+                return Some(journal.stage_name);
+            }
+        }
+        Ok(false) => {}
+        Err(_) => return Some(journal.stage_name),
+    }
+    let _ = std::fs::remove_file(journal_path);
+    Some(journal.stage_name)
 }
 
 fn recover_interrupted_backups_in_dir(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut backups: Vec<(String, u32, std::path::PathBuf)> = Vec::new();
-    let mut stages: Vec<(String, u32, std::path::PathBuf)> = Vec::new();
+    let mut journals: Vec<std::path::PathBuf> = Vec::new();
+    let mut orphan_stages: Vec<(String, u32, std::path::PathBuf)> = Vec::new();
     let mut sub_dirs: Vec<std::path::PathBuf> = Vec::new();
 
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         let path = entry.path();
-        if let Some((pkg, pid)) = parse_restore_or_stage_entry(&name_str, ".rnpm-restore-") {
-            if !is_process_alive(pid) {
-                backups.push((pkg.to_string(), pid, path));
-            }
-        } else if let Some((pkg, pid)) = parse_restore_or_stage_entry(&name_str, ".rnpm-stage-") {
-            if !is_process_alive(pid) {
-                stages.push((pkg.to_string(), pid, path));
-            }
+        if name_str.starts_with(".rnpm-tx-") && name_str.ends_with(".json") {
+            journals.push(path);
+        } else if let Some(pid) = parse_orphan_stage_pid(&name_str) {
+            orphan_stages.push((name_str.to_string(), pid, path));
         } else if !name_str.starts_with('.')
             && std::fs::symlink_metadata(&path)
                 .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
@@ -295,35 +415,15 @@ fn recover_interrupted_backups_in_dir(dir: &Path) {
         }
     }
 
-    let mut kept_stages: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
-    for (pkg, pid, backup_path) in backups {
-        // Recover any preserved nested children already moved into a dead sibling staging dir.
-        let mut children_ok = true;
-        for (s_pkg, s_pid, stage_path) in &stages {
-            if s_pkg == &pkg
-                && *s_pid == pid
-                && !restore_preserved_children_from_stage(stage_path, &backup_path)
-            {
-                children_ok = false;
-                kept_stages.insert(stage_path.clone());
-            }
-        }
-        let target_path = dir.join(&pkg);
-        if std::fs::symlink_metadata(&target_path).is_err() {
-            if children_ok {
-                let _ = rnpm_fs::replace_dir_with_retries(&backup_path, &target_path, 10).or_else(
-                    |_| std::fs::rename(&backup_path, &target_path).map_err(rnpm_fs::FsError::Io),
-                );
-            }
-        } else if target_path.join("package.json").is_file() {
-            let _ = rnpm_fs::remove_dir_all_safe(&backup_path);
-            let _ = std::fs::remove_file(&backup_path);
+    let mut journaled_stages: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for jp in journals {
+        if let Some(stage_name) = recover_journal_transaction(dir, &jp) {
+            journaled_stages.insert(stage_name);
         }
     }
 
-    for (_, _, stage_path) in stages {
-        if !kept_stages.contains(&stage_path) {
+    for (stage_name, pid, stage_path) in orphan_stages {
+        if !journaled_stages.contains(&stage_name) && !is_process_alive(pid) {
             let _ = rnpm_fs::remove_dir_all_safe(&stage_path);
         }
     }
@@ -333,9 +433,9 @@ fn recover_interrupted_backups_in_dir(dir: &Path) {
     }
 }
 
-/// Recovers any destination-keyed `.rnpm-restore-<pkg>.p<pid>-<seq>` package backups left by
-/// an interrupted oversized-package publication, moving any preserved children back from dead
-/// `.rnpm-stage-<pkg>.p<pid>-*` sibling directories before restoring the live package.
+/// Recovers any interrupted oversized-package publication transactions recorded in
+/// `.rnpm-tx-*.json`, reversing only the recorded preserved child moves on uncommitted
+/// transactions and cleaning up stale backups only on committed transactions.
 pub fn recover_interrupted_package_backups(node_modules_dir: &Path) {
     recover_interrupted_backups_in_dir(node_modules_dir);
 }

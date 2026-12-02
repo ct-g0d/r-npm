@@ -8387,12 +8387,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                                 stage_parent.display()
                                             )
                                         })?;
-                                        let stage_pkg_name = stream_dest
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("pkg");
                                         let stage_prefix = format!(
-                                            ".rnpm-stage-{stage_pkg_name}.p{}-",
+                                            ".rnpm-stage-p{}-",
                                             std::process::id()
                                         );
                                         let stage_dir = tempfile::Builder::new()
@@ -16036,8 +16032,24 @@ fn publish_staged_package_dir(
         None
     };
 
+    let pid = std::process::id();
+    let seq = PUBLISH_BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tx_id = format!("p{pid}-{seq}");
+    let journal_path = parent.join(format!(".rnpm-tx-{tx_id}.json"));
+    let dest_name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("Invalid package destination '{}'", dest_dir.display()))?
+        .to_string();
+    let stage_name = stage_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("Invalid staging directory '{}'", stage_root.display()))?
+        .to_string();
+
     let mut backup_entry: Option<(PathBuf, PathBuf)> = None;
     let mut removed_junction_target: Option<(PathBuf, PathBuf)> = None;
+    let mut journal_written = false;
     // Pairs of (relative_path_under_pkg, path_inside_backup)
     let mut moved_preserved: Vec<(PathBuf, PathBuf)> = Vec::new();
 
@@ -16045,10 +16057,6 @@ fn publish_staged_package_dir(
         let meta = std::fs::symlink_metadata(&orig_path)?;
         let is_junc = rnpm_fs::is_reparse_or_symlink_meta(&meta)
             || rnpm_fs::is_junction(&orig_path).unwrap_or(false);
-        let orig_name = orig_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("pkg");
         if is_junc {
             if !(nm_clean_slate && loc.starts_with("node_modules/"))
                 || is_replace
@@ -16060,27 +16068,53 @@ fn publish_staged_package_dir(
                 let _ = rnpm_fs::remove_junction(&orig_path);
             }
         } else if meta.is_dir() {
-            let seq = PUBLISH_BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            // Destination-keyed backup name so startup crash recovery can restore the exact
-            // original package and recover any preserved children already moved into staging.
-            let backup_path = parent.join(format!(
-                ".rnpm-restore-{orig_name}.p{}-{seq}",
-                std::process::id()
-            ));
-            rnpm_fs::replace_dir_with_retries(&orig_path, &backup_path, 10).map_err(|e| {
-                anyhow!(
+            let backup_path = parent.join(format!(".rnpm-backup-{tx_id}"));
+            let pre_journal = crate::trash::PublishTransactionJournal {
+                pid,
+                backup_name: Some(format!(".rnpm-backup-{tx_id}")),
+                orig_name: orig_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string),
+                dest_name: dest_name.clone(),
+                stage_name: stage_name.clone(),
+                preserved_moves: Vec::new(),
+                committed: false,
+            };
+            crate::trash::write_publish_journal_atomic(&journal_path, &pre_journal).map_err(
+                |e| anyhow!("Failed to write publish transaction journal for {loc}: {e}"),
+            )?;
+            journal_written = true;
+            if let Err(e) = rnpm_fs::replace_dir_with_retries(&orig_path, &backup_path, 10) {
+                let _ = std::fs::remove_file(&journal_path);
+                return Err(anyhow!(
                     "Failed to back up existing package '{}' before publishing {loc}: {e}",
                     orig_path.display()
-                )
-            })?;
+                ));
+            }
             backup_entry = Some((backup_path, orig_path));
         } else {
-            let seq = PUBLISH_BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let backup_path = parent.join(format!(
-                ".rnpm-restore-{orig_name}.p{}-{seq}",
-                std::process::id()
-            ));
-            std::fs::rename(&orig_path, &backup_path)?;
+            let backup_path = parent.join(format!(".rnpm-backup-{tx_id}"));
+            let pre_journal = crate::trash::PublishTransactionJournal {
+                pid,
+                backup_name: Some(format!(".rnpm-backup-{tx_id}")),
+                orig_name: orig_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string),
+                dest_name: dest_name.clone(),
+                stage_name: stage_name.clone(),
+                preserved_moves: Vec::new(),
+                committed: false,
+            };
+            crate::trash::write_publish_journal_atomic(&journal_path, &pre_journal).map_err(
+                |e| anyhow!("Failed to write publish transaction journal for {loc}: {e}"),
+            )?;
+            journal_written = true;
+            if let Err(e) = std::fs::rename(&orig_path, &backup_path) {
+                let _ = std::fs::remove_file(&journal_path);
+                return Err(anyhow!("Failed to back up existing entry for {loc}: {e}"));
+            }
             backup_entry = Some((backup_path, orig_path));
         }
     }
@@ -16089,7 +16123,8 @@ fn publish_staged_package_dir(
                     moved: &[(PathBuf, PathBuf)],
                     backup: &Option<(PathBuf, PathBuf)>,
                     junc: &Option<(PathBuf, PathBuf)>,
-                    published_dest: bool| {
+                    published_dest: bool,
+                    has_journal: bool| {
         let active_root = if published_dest { dest_dir } else { &stage_root };
         let mut all_children_restored = true;
         for (rel_under_pkg, in_backup) in moved.iter().rev() {
@@ -16107,14 +16142,12 @@ fn publish_staged_package_dir(
             }
         }
         if !all_children_restored {
-            // Exempt recovery paths from outer extraction cleanup and keep both staging/published
-            // and backup directories intact so no unchanged dependency is ever deleted.
             if published_dest {
                 cleanup_state.exempt_target(dest_dir);
             }
             let _ = stage_dir.keep();
             warn!(
-                "Incomplete rollback while publishing {loc}; leaving staging/backup directories intact for recovery"
+                "Incomplete rollback while publishing {loc}; leaving journal and staging/backup directories intact for recovery"
             );
             return;
         }
@@ -16127,19 +16160,24 @@ fn publish_staged_package_dir(
             if rnpm_fs::replace_dir_with_retries(bak, orig, 10).is_err() {
                 cleanup_state.exempt_target(orig);
                 warn!(
-                    "Failed to restore backup '{}' -> '{}' during rollback; keeping backup intact",
+                    "Failed to restore backup '{}' -> '{}' during rollback; keeping journal and backup intact",
                     bak.display(),
                     orig.display()
                 );
+                return;
             }
         } else if let Some((ref orig, ref target)) = junc {
             let _ = rnpm_fs::create_junction(orig, target);
         }
+        if has_journal {
+            let _ = std::fs::remove_file(&journal_path);
+        }
     };
 
-    // Assemble preserved nested `node_modules` children into `stage_root/node_modules` without
-    // clobbering bundled dependencies extracted from the archive.
-    if let Some((ref backup_path, _)) = backup_entry {
+    // Plan preserved nested `node_modules` child moves first, record them in the transaction
+    // journal BEFORE moving any child, then perform the moves.
+    let mut planned_move_rels: Vec<String> = Vec::new();
+    if let Some((ref backup_path, ref orig_path)) = backup_entry {
         let backup_nm = backup_path.join("node_modules");
         let backup_nm_meta = match std::fs::symlink_metadata(&backup_nm) {
             Ok(m) => Some(m),
@@ -16151,6 +16189,7 @@ fn publish_staged_package_dir(
                     &backup_entry,
                     &removed_junction_target,
                     false,
+                    journal_written,
                 );
                 return Err(anyhow!(
                     "Failed to inspect backed-up node_modules '{}' while publishing {loc}: {e}",
@@ -16161,22 +16200,7 @@ fn publish_staged_package_dir(
         let backup_nm_real = backup_nm_meta
             .is_some_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m));
         if backup_nm_real {
-            let move_child = |src_child: PathBuf,
-                              rel_under_pkg: PathBuf,
-                              moved: &mut Vec<(PathBuf, PathBuf)>|
-             -> Result<()> {
-                let dst_child = stage_root.join(&rel_under_pkg);
-                if std::fs::symlink_metadata(&dst_child).is_ok() {
-                    return Ok(());
-                }
-                if let Some(p) = dst_child.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::rename(&src_child, &dst_child)?;
-                moved.push((rel_under_pkg, src_child));
-                Ok(())
-            };
-
+            let mut planned_moves: Vec<(PathBuf, PathBuf, String)> = Vec::new();
             let mut collect_err: Option<anyhow::Error> = None;
             match std::fs::read_dir(&backup_nm) {
                 Ok(entries) => {
@@ -16229,13 +16253,28 @@ fn publish_staged_package_dir(
                                                 let rel = PathBuf::from("node_modules")
                                                     .join(&name)
                                                     .join(&s_name);
-                                                if let Err(e) = move_child(
-                                                    s_entry.path(),
-                                                    rel,
-                                                    &mut moved_preserved,
-                                                ) {
-                                                    collect_err = Some(e);
-                                                    break 'outer;
+                                                let dst_child = stage_root.join(&rel);
+                                                match std::fs::symlink_metadata(&dst_child) {
+                                                    Ok(_) => {}
+                                                    Err(e)
+                                                        if e.kind()
+                                                            == std::io::ErrorKind::NotFound =>
+                                                    {
+                                                        planned_moves.push((
+                                                            s_entry.path(),
+                                                            rel,
+                                                            format!(
+                                                                "node_modules/{name_str}/{s_name_str}"
+                                                            ),
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        collect_err = Some(anyhow!(
+                                                            "Failed to inspect staged child '{}': {e}",
+                                                            dst_child.display()
+                                                        ));
+                                                        break 'outer;
+                                                    }
                                                 }
                                             }
                                         }
@@ -16254,9 +16293,23 @@ fn publish_staged_package_dir(
                         let child_loc = format!("{loc}/node_modules/{name_str}");
                         if should_preserve(&child_loc) {
                             let rel = PathBuf::from("node_modules").join(&name);
-                            if let Err(e) = move_child(sub_path, rel, &mut moved_preserved) {
-                                collect_err = Some(e);
-                                break 'outer;
+                            let dst_child = stage_root.join(&rel);
+                            match std::fs::symlink_metadata(&dst_child) {
+                                Ok(_) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    planned_moves.push((
+                                        sub_path,
+                                        rel,
+                                        format!("node_modules/{name_str}"),
+                                    ));
+                                }
+                                Err(e) => {
+                                    collect_err = Some(anyhow!(
+                                        "Failed to inspect staged child '{}': {e}",
+                                        dst_child.display()
+                                    ));
+                                    break 'outer;
+                                }
                             }
                         }
                     }
@@ -16275,10 +16328,64 @@ fn publish_staged_package_dir(
                     &backup_entry,
                     &removed_junction_target,
                     false,
+                    journal_written,
                 );
                 return Err(anyhow!(
                     "Failed to preserve nested children while publishing {loc}: {e}"
                 ));
+            }
+
+            if !planned_moves.is_empty() {
+                planned_move_rels = planned_moves.iter().map(|(_, _, s)| s.clone()).collect();
+                let moves_journal = crate::trash::PublishTransactionJournal {
+                    pid,
+                    backup_name: Some(format!(".rnpm-backup-{tx_id}")),
+                    orig_name: orig_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToString::to_string),
+                    dest_name: dest_name.clone(),
+                    stage_name: stage_name.clone(),
+                    preserved_moves: planned_move_rels.clone(),
+                    committed: false,
+                };
+                if let Err(e) =
+                    crate::trash::write_publish_journal_atomic(&journal_path, &moves_journal)
+                {
+                    rollback(
+                        stage_dir,
+                        &moved_preserved,
+                        &backup_entry,
+                        &removed_junction_target,
+                        false,
+                        journal_written,
+                    );
+                    return Err(anyhow!(
+                        "Failed to record preserved child moves in journal for {loc}: {e}"
+                    ));
+                }
+                for (src_child, rel_under_pkg, _) in planned_moves {
+                    let dst_child = stage_root.join(&rel_under_pkg);
+                    let move_res = dst_child
+                        .parent()
+                        .map(std::fs::create_dir_all)
+                        .transpose()
+                        .and_then(|_| std::fs::rename(&src_child, &dst_child));
+                    if let Err(e) = move_res {
+                        rollback(
+                            stage_dir,
+                            &moved_preserved,
+                            &backup_entry,
+                            &removed_junction_target,
+                            false,
+                            journal_written,
+                        );
+                        return Err(anyhow!(
+                            "Failed to preserve nested children while publishing {loc}: {e}"
+                        ));
+                    }
+                    moved_preserved.push((rel_under_pkg, src_child));
+                }
             }
         }
     }
@@ -16290,6 +16397,7 @@ fn publish_staged_package_dir(
             &backup_entry,
             &removed_junction_target,
             false,
+            journal_written,
         );
         return Err(anyhow!("Failed to publish staged package {loc}: {e}"));
     }
@@ -16319,6 +16427,7 @@ fn publish_staged_package_dir(
                 &backup_entry,
                 &removed_junction_target,
                 true,
+                journal_written,
             );
             let (final_link, final_target, e) = last_err.expect("non-empty pending junctions");
             return Err(anyhow!(
@@ -16328,6 +16437,28 @@ fn publish_staged_package_dir(
             ));
         }
         pending_junctions = next_pending;
+    }
+
+    // Commit the transaction ONLY after both directory rename and junction recreation succeeded.
+    if journal_written {
+        let committed_journal = crate::trash::PublishTransactionJournal {
+            pid,
+            backup_name: backup_entry
+                .as_ref()
+                .and_then(|(b, _)| b.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string),
+            orig_name: backup_entry
+                .as_ref()
+                .and_then(|(_, o)| o.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToString::to_string),
+            dest_name,
+            stage_name,
+            preserved_moves: planned_move_rels,
+            committed: true,
+        };
+        let _ = crate::trash::write_publish_journal_atomic(&journal_path, &committed_journal);
     }
 
     let _ = stage_dir.keep();
@@ -16355,6 +16486,9 @@ fn publish_staged_package_dir(
     if let Some((ref bak, _)) = backup_entry {
         let _ = rnpm_fs::remove_dir_all_safe(bak);
         let _ = std::fs::remove_file(bak);
+    }
+    if journal_written {
+        let _ = std::fs::remove_file(&journal_path);
     }
     Ok(())
 }
