@@ -890,27 +890,30 @@ fn validate_hidden_lockfile_loaded_inner(
     };
 
     #[cfg(any(windows, target_os = "macos"))]
-    let normalized_lockfile_keys_lower_cell: std::cell::OnceCell<HashSet<String>> =
+    let normalized_lockfile_keys_lower_cell: std::cell::OnceCell<HashMap<String, Vec<String>>> =
         std::cell::OnceCell::new();
     #[cfg(any(windows, target_os = "macos"))]
     let get_normalized_lockfile_keys_lower = || {
         normalized_lockfile_keys_lower_cell.get_or_init(|| {
+            let mut map: HashMap<String, Vec<String>> = HashMap::new();
             if has_backslash_keys {
-                normalized_lockfile_keys_owned
-                    .iter()
-                    .map(|k| k.to_ascii_lowercase())
-                    .collect()
+                for k in &normalized_lockfile_keys_owned {
+                    map.entry(k.to_ascii_lowercase())
+                        .or_default()
+                        .push(k.clone());
+                }
             } else {
-                lockfile
-                    .packages
-                    .keys()
-                    .map(|k| k.to_ascii_lowercase())
-                    .collect()
+                for k in lockfile.packages.keys() {
+                    map.entry(k.to_ascii_lowercase())
+                        .or_default()
+                        .push(k.clone());
+                }
             }
+            map
         })
     };
 
-    for key in disk_packages.keys() {
+    for (key, entry) in &disk_packages {
         let is_known = if has_backslash_keys {
             normalized_lockfile_keys_owned.contains(key)
         } else {
@@ -918,7 +921,15 @@ fn validate_hidden_lockfile_loaded_inner(
         };
         #[cfg(any(windows, target_os = "macos"))]
         let is_known = is_known
-            || get_normalized_lockfile_keys_lower().contains(&key.to_ascii_lowercase());
+            || get_normalized_lockfile_keys_lower()
+                .get(&key.to_ascii_lowercase())
+                .is_some_and(|lock_keys| {
+                    lock_keys
+                        .iter()
+                        .any(|lk| case_folded_path_resolves_to(project_dir, lk, &entry.path))
+                });
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = entry;
 
         if !is_known {
             debug!(
@@ -936,7 +947,13 @@ fn validate_hidden_lockfile_loaded_inner(
 
         let on_disk = disk_packages.contains_key(dep_key);
         #[cfg(any(windows, target_os = "macos"))]
-        let on_disk = on_disk || get_disk_packages_lower().contains_key(&dep_key.to_ascii_lowercase());
+        let on_disk = on_disk
+            || get_disk_packages_lower()
+                .get(&dep_key.to_ascii_lowercase())
+                .and_then(|k| disk_packages.get(k))
+                .is_some_and(|entry| {
+                    case_folded_path_resolves_to(project_dir, dep_key, &entry.path)
+                });
 
         let Some(pkg_info) = pkg_info else {
             // Platform-skipped optional / optional-peer direct dependencies (e.g. fsevents on Windows/Linux)

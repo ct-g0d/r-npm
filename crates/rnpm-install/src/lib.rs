@@ -6181,7 +6181,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             LocalArchive {
                 loc: String,
                 dest_dir: PathBuf,
-                abs_file: PathBuf,
+                staged_archive: tempfile::NamedTempFile,
                 computed_integrity: String,
                 node: Box<rnpm_solver::SolverNode>,
             },
@@ -6378,10 +6378,26 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             );
                         }
 
+                        // Keep a private staged copy of the verified bytes so a concurrent edit
+                        // to the source file during registry fetches can never install unverified
+                        // contents under `computed_integrity`.
+                        let mut staged_archive = tempfile::NamedTempFile::new().map_err(|e| {
+                            anyhow!("Failed to create staged copy for local archive {loc}: {e}")
+                        })?;
+                        {
+                            use std::io::Write;
+                            staged_archive.write_all(&archive_bytes).map_err(|e| {
+                                anyhow!("Failed to stage verified local archive {loc}: {e}")
+                            })?;
+                            staged_archive.flush().map_err(|e| {
+                                anyhow!("Failed to flush staged local archive {loc}: {e}")
+                            })?;
+                        }
+
                         deferred_special_entries.push(DeferredSpecialEntry::LocalArchive {
                             loc: loc.clone(),
                             dest_dir,
-                            abs_file,
+                            staged_archive,
                             computed_integrity,
                             node: Box::new(node.clone()),
                         });
@@ -6663,6 +6679,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             CachedOnDisk {
                 was_hit: bool,
             },
+            StagedTempFile {
+                path: PathBuf,
+                was_hit: bool,
+            },
             SkipOptional,
             UnlockedExisting,
         }
@@ -6712,16 +6732,24 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 .any(|(rem, _)| rem != loc && rem.eq_ignore_ascii_case(loc)))
                 }));
 
+        let mut _barrier_spill_dir: Option<tempfile::TempDir> = None;
         if has_destructive_targets {
             let unlocked_packages_pre = self.options.unlocked_packages.clone();
             let active_sem_pre = Arc::new(tokio::sync::Semaphore::new(48));
             let barrier_budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let spill_dir = tempfile::Builder::new()
+                .prefix("rnpm-barrier-spill-")
+                .tempdir()
+                .map_err(|e| anyhow!("Failed to create temporary staging directory: {e}"))?;
+            let spill_root = spill_dir.path().to_path_buf();
+            _barrier_spill_dir = Some(spill_dir);
             let mut fetch_set = tokio::task::JoinSet::new();
 
             for (idx, (loc, node)) in missing_downloads.iter().enumerate() {
                 let sem = Arc::clone(&semaphore);
                 let active_sem = Arc::clone(&active_sem_pre);
                 let budget = Arc::clone(&barrier_budget);
+                let spill_root = spill_root.clone();
                 let cache = self.cache().clone();
                 let pack_store = self.pack_store_arc();
                 let registry_client = self.registry_client().clone();
@@ -6866,10 +6894,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 if spilled {
                                     return Ok((idx, PrefetchedMissingSource::WarmPack));
                                 }
-                                return Ok((
-                                    idx,
-                                    PrefetchedMissingSource::Prefetched(Box::new(pf)),
-                                ));
+                                // Do not retain an unbudgeted decoded package in memory; fall
+                                // through to fetch/spill the raw tarball under the memory budget.
                             }
                         }
                     }
@@ -7036,13 +7062,39 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         ));
                     }
 
-                    Ok((
-                        idx,
-                        PrefetchedMissingSource::Tarball {
-                            bytes: bytes_arc,
-                            was_hit,
-                        },
-                    ))
+                    // Cache write failed: spill into install-owned temporary storage so memory
+                    // never exceeds MAX_BARRIER_MEMORY_BYTES; fail before mutating the live tree
+                    // if staging to disk also fails.
+                    let spill_path = spill_root.join(format!("pkg-{idx}.tgz"));
+                    let bytes_spill_tmp = Arc::clone(&bytes_arc);
+                    let spill_path_clone = spill_path.clone();
+                    let tmp_res = tokio::task::spawn_blocking(move || {
+                        std::fs::write(&spill_path_clone, &*bytes_spill_tmp)
+                    })
+                    .await
+                    .map_err(|e| anyhow!("Tarball spill worker panicked for {loc}: {e}"))?;
+                    match tmp_res {
+                        Ok(()) => Ok((
+                            idx,
+                            PrefetchedMissingSource::StagedTempFile {
+                                path: spill_path,
+                                was_hit: false,
+                            },
+                        )),
+                        Err(e) => {
+                            if node.flags.optional {
+                                warn!(
+                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to stage tarball for {} within memory budget: {}",
+                                    loc, e
+                                );
+                                Ok((idx, PrefetchedMissingSource::SkipOptional))
+                            } else {
+                                Err(anyhow!(
+                                    "Failed to stage verified tarball for {loc} within memory budget: {e}"
+                                ))
+                            }
+                        }
+                    }
                 });
             }
 
@@ -7163,7 +7215,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 DeferredSpecialEntry::LocalArchive {
                     loc,
                     dest_dir,
-                    abs_file,
+                    staged_archive,
                     computed_integrity,
                     node,
                 } => {
@@ -7181,6 +7233,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
                     let pack_store = self.pack_store();
                     let writer_cfg = self.writer_cfg_arc_ref();
+                    let staged_path = staged_archive.path();
                     let extracted = if !computed_integrity.is_empty()
                         && pack_store.has_package_pack(&computed_integrity)
                     {
@@ -7195,7 +7248,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                     warn!("materialize_pack failed for {computed_integrity}: {e}, purging pack and falling back to tarball extraction");
                                     let _ = pack_store.purge(&computed_integrity);
                                     let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
-                                    let archive_bytes = std::fs::read(&abs_file)?;
+                                    let archive_bytes = std::fs::read(staged_path)?;
                                     extract_tarball_direct(
                                         Cursor::new(&archive_bytes),
                                         &dest_dir,
@@ -7214,7 +7267,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             }
                         }
                     } else {
-                        let archive_bytes = std::fs::read(&abs_file)?;
+                        let archive_bytes = std::fs::read(staged_path)?;
                         extract_tarball_direct(
                             Cursor::new(&archive_bytes),
                             &dest_dir,
@@ -7745,6 +7798,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         Some(
                             PrefetchedMissingSource::Tarball { .. }
                                 | PrefetchedMissingSource::CachedOnDisk { .. }
+                                | PrefetchedMissingSource::StagedTempFile { .. }
                         )
                     ) {
                         None
@@ -8038,134 +8092,161 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     }
 
                     let (bytes_arc, was_hit, already_persisted_in_cache) =
-                        if let Some(PrefetchedMissingSource::Tarball { bytes, was_hit }) =
-                            prefetched_source.take()
-                        {
-                            (bytes, was_hit, was_hit)
-                        } else if let Some(PrefetchedMissingSource::CachedOnDisk {
-                            was_hit: orig_was_hit,
-                        }) = prefetched_source.take()
-                        {
-                            let staged_blob = expected_integrity
-                                .as_ref()
-                                .and_then(|exp| cache.get_by_integrity(exp).ok().flatten());
-                            let staged_url = if staged_blob.is_none() {
-                                cached_tarball_by_url(
-                                    &cache,
-                                    &resolved_url,
-                                    expected_integrity.as_ref(),
-                                )
-                            } else {
-                                CachedTarball::Miss
-                            };
-                            match (staged_blob, staged_url) {
-                                (Some(data), _) => (Arc::new(data), orig_was_hit, true),
-                                (None, CachedTarball::Hit(data)) => {
-                                    (Arc::new(data), orig_was_hit, true)
-                                }
-                                _ => {
-                                    return Err(anyhow!(
-                                        "Staged cache payload missing for {loc} ({resolved_url})"
-                                    ));
-                                }
+                        match prefetched_source.take() {
+                            Some(PrefetchedMissingSource::Tarball { bytes, was_hit }) => {
+                                (bytes, was_hit, was_hit)
                             }
-                        } else {
-                    let cached_blob = had_cached_blobs
-                        .then(|| cache.get_by_integrity(expected_integrity.as_ref()?).ok().flatten())
-                        .flatten();
-                    let cached_url = if cached_blob.is_none() && had_cached_indices {
-                        let started = std::time::Instant::now();
-                        let result = cached_tarball_by_url(&cache, &resolved_url, expected_integrity.as_ref());
-                        if !matches!(result, CachedTarball::Miss) {
-                            worker_collector.record_phase(Phase::Verify, started.elapsed());
-                        }
-                        result
-                    } else {
-                        CachedTarball::Miss
-                    };
-                    let (bytes_arc, was_hit) = match (cached_blob, cached_url) {
-                        (Some(data), _) => (Arc::new(data), true),
-                        (None, CachedTarball::Hit(data)) => {
-                            debug!("Cache hit for {}", resolved_url);
-                            (Arc::new(data), true)
-                        }
-                        (None, miss) => {
-                            if matches!(miss, CachedTarball::Invalid) {
-                                debug!("Cached blob for {} failed integrity, purging and re-fetching", resolved_url);
-                                let _ = cache.purge_key(&resolved_url);
-                                if offline {
-                                    if node.flags.optional {
-                                        return Ok(None);
+                            Some(PrefetchedMissingSource::CachedOnDisk {
+                                was_hit: orig_was_hit,
+                            }) => {
+                                let staged_blob = expected_integrity
+                                    .as_ref()
+                                    .and_then(|exp| cache.get_by_integrity(exp).ok().flatten());
+                                let staged_url = if staged_blob.is_none() {
+                                    cached_tarball_by_url(
+                                        &cache,
+                                        &resolved_url,
+                                        expected_integrity.as_ref(),
+                                    )
+                                } else {
+                                    CachedTarball::Miss
+                                };
+                                match (staged_blob, staged_url) {
+                                    (Some(data), _) => (Arc::new(data), orig_was_hit, true),
+                                    (None, CachedTarball::Hit(data)) => {
+                                        (Arc::new(data), orig_was_hit, true)
                                     }
-                                    return Err(anyhow!(
-                                        "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {loc}"
-                                    ));
+                                    _ => {
+                                        return Err(anyhow!(
+                                            "Staged cache payload missing for {loc} ({resolved_url})"
+                                        ));
+                                    }
                                 }
-                            } else if offline {
-                                if node.flags.optional {
-                                    warn!(
-                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {} not found in local cache (--offline)",
-                                        loc
-                                    );
-                                    return Ok(None);
-                                }
-                                return Err(anyhow!(
-                                    "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
-                                ));
-                            } else {
-                                info!("Downloading {}", resolved_url);
                             }
-                            let _io_permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
-                            let dl_res =
-                                registry_client.download_tarball_bytes(&resolved_url).await;
-                            drop(_io_permit);
-                            match dl_res {
-                                Ok(dl_bytes) => {
-                                    let t_v = std::time::Instant::now();
-                                    if let Some(ref exp) = expected_integrity {
-                                        if let Err(e) = exp.verify(&dl_bytes) {
+                            Some(PrefetchedMissingSource::StagedTempFile {
+                                path,
+                                was_hit: orig_was_hit,
+                            }) => {
+                                let data = std::fs::read(&path).map_err(|e| {
+                                    anyhow!(
+                                        "Failed to read staged tarball for {loc} from '{}': {e}",
+                                        path.display()
+                                    )
+                                })?;
+                                let _ = std::fs::remove_file(&path);
+                                (Arc::new(data), orig_was_hit, false)
+                            }
+                            _ => {
+                                let cached_blob = had_cached_blobs
+                                    .then(|| {
+                                        cache
+                                            .get_by_integrity(expected_integrity.as_ref()?)
+                                            .ok()
+                                            .flatten()
+                                    })
+                                    .flatten();
+                                let cached_url = if cached_blob.is_none() && had_cached_indices {
+                                    let started = std::time::Instant::now();
+                                    let result = cached_tarball_by_url(
+                                        &cache,
+                                        &resolved_url,
+                                        expected_integrity.as_ref(),
+                                    );
+                                    if !matches!(result, CachedTarball::Miss) {
+                                        worker_collector
+                                            .record_phase(Phase::Verify, started.elapsed());
+                                    }
+                                    result
+                                } else {
+                                    CachedTarball::Miss
+                                };
+                                let (bytes_arc, was_hit) = match (cached_blob, cached_url) {
+                                    (Some(data), _) => (Arc::new(data), true),
+                                    (None, CachedTarball::Hit(data)) => {
+                                        debug!("Cache hit for {}", resolved_url);
+                                        (Arc::new(data), true)
+                                    }
+                                    (None, miss) => {
+                                        if matches!(miss, CachedTarball::Invalid) {
+                                            debug!("Cached blob for {} failed integrity, purging and re-fetching", resolved_url);
+                                            let _ = cache.purge_key(&resolved_url);
+                                            if offline {
+                                                if node.flags.optional {
+                                                    return Ok(None);
+                                                }
+                                                return Err(anyhow!(
+                                                    "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {loc}"
+                                                ));
+                                            }
+                                        } else if offline {
                                             if node.flags.optional {
                                                 warn!(
-                                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {}: {}",
-                                                    loc, e
+                                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {} not found in local cache (--offline)",
+                                                    loc
                                                 );
                                                 return Ok(None);
-                                            } else {
+                                            }
+                                            return Err(anyhow!(
+                                                "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
+                                            ));
+                                        } else {
+                                            info!("Downloading {}", resolved_url);
+                                        }
+                                        let _io_permit =
+                                            sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
+                                        let dl_res = registry_client
+                                            .download_tarball_bytes(&resolved_url)
+                                            .await;
+                                        drop(_io_permit);
+                                        match dl_res {
+                                            Ok(dl_bytes) => {
+                                                let t_v = std::time::Instant::now();
+                                                if let Some(ref exp) = expected_integrity {
+                                                    if let Err(e) = exp.verify(&dl_bytes) {
+                                                        if node.flags.optional {
+                                                            warn!(
+                                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {}: {}",
+                                                                loc, e
+                                                            );
+                                                            return Ok(None);
+                                                        } else {
+                                                            return Err(anyhow!(
+                                                                "Integrity verification failed for {loc}: {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                worker_collector
+                                                    .record_phase(Phase::Verify, t_v.elapsed());
+                                                (Arc::new(dl_bytes), false)
+                                            }
+                                            Err(e) => {
+                                                if node.flags.optional {
+                                                    warn!(
+                                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
+                                                        resolved_url, e
+                                                    );
+                                                    return Ok(None);
+                                                }
                                                 return Err(anyhow!(
-                                                    "Integrity verification failed for {loc}: {e}"
+                                                    "Failed to download tarball from {resolved_url}: {e}"
                                                 ));
                                             }
                                         }
                                     }
-                                    worker_collector.record_phase(Phase::Verify, t_v.elapsed());
-                                    (Arc::new(dl_bytes), false)
-                                }
-                                Err(e) => {
-                                    if node.flags.optional {
-                                        warn!(
-                                            "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
-                                            resolved_url, e
-                                        );
-                                        return Ok(None);
-                                    }
+                                };
+                                worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
+
+                                if bytes_arc.len() > MAX_COMPRESSED_TARBALL_BYTES {
                                     return Err(anyhow!(
-                                        "Failed to download tarball from {resolved_url}: {e}"
+                                        "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
+                                        loc,
+                                        MAX_COMPRESSED_TARBALL_BYTES
                                     ));
                                 }
+                                (bytes_arc, was_hit, was_hit)
                             }
-                        }
-                    };
-                    worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
-
-                    if bytes_arc.len() > MAX_COMPRESSED_TARBALL_BYTES {
-                        return Err(anyhow!(
-                            "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
-                            loc,
-                            MAX_COMPRESSED_TARBALL_BYTES
-                        ));
-                    }
-                    (bytes_arc, was_hit, was_hit)
-                    };
+                        };
 
                     let cache_persist = (!already_persisted_in_cache).then(|| {
                         (

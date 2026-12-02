@@ -5831,8 +5831,13 @@ fn rename_atomic_cas(from: &Path, to: &Path, expected_len: u64) -> std::io::Resu
             if is_cas_destination_valid(to, expected_len) {
                 let _ = fs::remove_file(from);
                 return Ok(());
-            } else {
-                remove_file_clearing_readonly(to);
+            }
+            if let Ok(meta) = fs::symlink_metadata(to) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(to, perms);
+                }
             }
         }
         match fs::rename(from, to) {
