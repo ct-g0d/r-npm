@@ -2708,20 +2708,17 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         // (e.g. A@1.0.0 -> B@1.0.0 -> A@2.0.0 -> B@2.0.0 -> A@1.0.0) and excessive nesting depth.
         let mut version_sym = NO_SYM;
         let mut cycle_reuse_loc: Option<String> = None;
+        let mut cycle_link_target: Option<(String, String)> = None;
         if let PlacementDecision::PlaceNew(ref target_loc) = placement {
             if target_loc.contains("/node_modules/") {
                 let v_sym = self.strings.intern(&chosen_version.version);
                 version_sym = v_sym;
-                if self
-                    .ancestor_arena
-                    .find_exact_version_ancestor(
-                        task.ancestor_head,
-                        install_name_sym,
-                        pkg_sym,
-                        v_sym,
-                    )
-                    .is_some()
-                {
+                if let Some(anc_loc_sym) = self.ancestor_arena.find_exact_version_ancestor(
+                    task.ancestor_head,
+                    install_name_sym,
+                    pkg_sym,
+                    v_sym,
+                ) {
                     let parent_loc = self.strings.get(task.parent_location);
                     let install_name = self.strings.get(install_name_sym);
                     let pkg_name = self.strings.get(pkg_sym);
@@ -2735,13 +2732,43 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         );
                         cycle_reuse_loc = Some(visible.location.clone());
                     } else {
-                        return Err(SolverError::CycleDetected(format!(
-                            "Unsatisfiable conflicting-version dependency cycle for '{}@{}' requested by '{}' (matching ancestor is shadowed in Node resolution)",
-                            pkg_name, chosen_version.version, parent_loc
-                        )));
+                        let anc_loc = self.strings.get(anc_loc_sym);
+                        let resolved_target = self
+                            .graph
+                            .nodes
+                            .get(anc_loc)
+                            .filter(|n| {
+                                !n.flags.link
+                                    && n.name == pkg_name
+                                    && n.version == chosen_version.version
+                            })
+                            .map(|_| anc_loc.to_string())
+                            .or_else(|| {
+                                self.graph
+                                    .nodes_for_install(install_name)
+                                    .and_then(|locs| {
+                                        locs.iter()
+                                            .filter(|loc| {
+                                                self.graph.nodes.get(loc.as_str()).is_some_and(|n| {
+                                                    !n.flags.link
+                                                        && n.name == pkg_name
+                                                        && n.version == chosen_version.version
+                                                })
+                                            })
+                                            .min()
+                                            .cloned()
+                                    })
+                            });
+                        if let Some(link_target) = resolved_target {
+                            debug!(
+                                "Breaking shadowed conflicting-version cycle for '{}@{}': linking '{}' -> '{}'",
+                                pkg_name, chosen_version.version, target_loc, link_target
+                            );
+                            cycle_link_target = Some((target_loc.clone(), link_target));
+                        }
                     }
                 }
-                if cycle_reuse_loc.is_none() {
+                if cycle_reuse_loc.is_none() && cycle_link_target.is_none() {
                     let target_depth = target_loc
                         .matches("node_modules")
                         .count()
@@ -2756,6 +2783,59 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     }
                 }
             }
+        }
+        if let Some((link_loc, link_target)) = cycle_link_target {
+            let parent_skipped = self
+                .graph
+                .nodes
+                .get(self.strings.get(task.parent_location))
+                .map(|node| node.flags.skipped)
+                .unwrap_or(false);
+            let install_name_owned = self.strings.get(install_name_sym).to_string();
+            let pkg_name_owned = self.strings.get(pkg_sym).to_string();
+            let eff_spec_owned = self.strings.get(eff_spec_sym).to_string();
+            let link_node = Node {
+                location: link_loc.clone(),
+                install_name: install_name_owned.clone(),
+                name: pkg_name_owned.clone(),
+                version: chosen_version.version.clone(),
+                parsed_version: parsed_ver_opt,
+                resolved: Some(link_target),
+                integrity: None,
+                flags: NodeFlags {
+                    dev: task.dep_type == DependencyType::Dev,
+                    optional: task.dep_type == DependencyType::Optional,
+                    dev_optional: false,
+                    peer: is_peer,
+                    bundled: false,
+                    has_install_script: false,
+                    skipped: platform_skipped || parent_skipped,
+                    platform_skipped: Some(platform_skipped),
+                    link: true,
+                },
+                dependencies: Default::default(),
+                dev_dependencies: Default::default(),
+                peer_dependencies: Default::default(),
+                peer_dependencies_meta: Default::default(),
+                optional_dependencies: Default::default(),
+                os: None,
+                cpu: None,
+                libc: None,
+                bin: Default::default(),
+                license: None,
+                engines: Default::default(),
+                extra: Default::default(),
+            };
+            self.add_graph_node(link_loc.clone(), link_node);
+            self.graph.add_edge(DependencyEdge {
+                from_location: self.strings.get(task.parent_location).to_string(),
+                to_location: link_loc,
+                install_name: install_name_owned,
+                package_name: pkg_name_owned,
+                spec: eff_spec_owned,
+                dep_type: task.dep_type,
+            });
+            return Ok(());
         }
         if let Some(reuse_loc) = cycle_reuse_loc {
             placement = PlacementDecision::Reuse(reuse_loc);

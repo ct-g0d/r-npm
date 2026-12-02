@@ -36,31 +36,66 @@ fn conflicting_version_cycle_terminates_cleanly_without_oom() {
         .dependencies
         .insert("pkg-a".into(), "1.0.0".into());
 
-    let options = ResolverOptions {
-        platform: Platform::new("linux", "x64"),
-        ..Default::default()
-    };
+    // Both Hoisted and Nested strategies must resolve A@1 -> B@1 -> A@2 -> B@2 -> A@1 into a
+    // finite tree where Node's lookup from pkg-b@2 reaches a cycle-closing link to pkg-a@1
+    // (matching npm Arborist's symlink placement, never silently resolving shadowed pkg-a@2).
+    for strat in [
+        rnpm_solver::hoisting::PlacementStrategy::Hoisted,
+        rnpm_solver::hoisting::PlacementStrategy::Nested,
+    ] {
+        let opts = ResolverOptions {
+            platform: Platform::new("linux", "x64"),
+            install_strategy: strat,
+            ..Default::default()
+        };
+        let graph = resolve_dependency_graph(&manifest, &provider, &opts)
+            .expect("conflicting-version cycle must terminate cleanly with a cycle-closing link");
+        assert!(
+            graph.nodes.len() <= 8,
+            "expected bounded graph under {strat:?}, got {} nodes: {:?}",
+            graph.nodes.len(),
+            graph.nodes.keys().collect::<Vec<_>>()
+        );
 
-    let err = resolve_dependency_graph(&manifest, &provider, &options)
-        .expect_err("unsatisfiable shadowed conflicting-version cycle must return CycleDetected");
-    assert!(
-        matches!(err, rnpm_solver::SolverError::CycleDetected(_)),
-        "expected CycleDetected under Hoisted strategy, got: {err:?}"
-    );
+        let b2_loc = graph
+            .nodes
+            .values()
+            .find(|n| !n.flags.link && n.name == "pkg-b" && n.version == "2.0.0")
+            .expect("pkg-b@2.0.0 must be placed")
+            .location
+            .clone();
+        let resolved_a = rnpm_solver::hoisting::find_visible_node(&graph, &b2_loc, "pkg-a")
+            .expect("pkg-a must be visible from pkg-b@2.0.0 via Node resolution");
+        assert_eq!(
+            resolved_a.version, "1.0.0",
+            "Node lookup from pkg-b@2.0.0 under {strat:?} must resolve pkg-a@1.0.0 (not shadowed 2.0.0), got {} at {}",
+            resolved_a.version, resolved_a.location
+        );
+        assert!(
+            resolved_a.flags.link,
+            "expected cycle-closing link node at {} under {strat:?}",
+            resolved_a.location
+        );
+        let link_target = resolved_a
+            .resolved
+            .as_deref()
+            .expect("cycle-closing link node must carry resolved target path");
+        let target_node = graph
+            .nodes
+            .get(link_target)
+            .expect("cycle-closing link target must exist in graph");
+        assert!(!target_node.flags.link);
+        assert_eq!(target_node.name, "pkg-a");
+        assert_eq!(target_node.version, "1.0.0");
 
-    // Under Nested placement strategy, A@1 -> B@1 -> A@2 -> B@2 -> A@1 is also shadowed
-    // (pkg-b@2 resolves nearer pkg-a@2 before ancestor pkg-a@1) and must return CycleDetected.
-    let nested_options = ResolverOptions {
-        platform: Platform::new("linux", "x64"),
-        install_strategy: rnpm_solver::hoisting::PlacementStrategy::Nested,
-        ..Default::default()
-    };
-    let nested_err = resolve_dependency_graph(&manifest, &provider, &nested_options)
-        .expect_err("unsatisfiable shadowed cycle under Nested strategy must return CycleDetected");
-    assert!(
-        matches!(nested_err, rnpm_solver::SolverError::CycleDetected(_)),
-        "expected CycleDetected under Nested strategy, got: {nested_err:?}"
-    );
+        let lock = graph.to_lockfile_v3("cycle-app", Some("1.0.0"));
+        let lock_link = lock
+            .packages
+            .get(&resolved_a.location)
+            .expect("cycle-closing link must appear in lockfile v3");
+        assert_eq!(lock_link.link, Some(true));
+        assert_eq!(lock_link.resolved.as_deref(), Some(link_target));
+    }
 
     // By contrast, a non-shadowed cycle (A@1 -> B@1 -> A@1) has a Node-visible matching ancestor
     // and resolves cleanly in both Hoisted and Nested strategies.
