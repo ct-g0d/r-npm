@@ -3613,6 +3613,84 @@ impl Cache {
         Ok(None)
     }
 
+    /// Stream-copy a cached blob matching `integrity` directly into `dest` and verify it via
+    /// a streaming reader without buffering the full payload in memory. Auto-purges corrupt blobs.
+    pub fn copy_by_integrity_to_file(
+        &self,
+        integrity: &Integrity,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<Option<u64>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
+        let mut sorted_entries = integrity.entries.clone();
+        if sorted_entries.len() > 1 {
+            sorted_entries.sort_by_key(|a| std::cmp::Reverse(a.algorithm));
+        }
+
+        for entry in sorted_entries {
+            let hex = HEXLOWER.encode(&entry.digest);
+            let npm_path = self.npm_blob_path_for_algo(entry.algorithm, &hex);
+            let src_path = if npm_path.is_file() {
+                npm_path
+            } else {
+                let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, &hex);
+                if legacy_path.is_file() {
+                    self.legacy_blob_state
+                        .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
+                    legacy_path
+                } else {
+                    continue;
+                }
+            };
+            let meta = match fs::metadata(&src_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.len() > max_bytes {
+                return Err(CacheError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Cached blob exceeds maximum allowed size of {} bytes",
+                        max_bytes
+                    ),
+                )));
+            }
+            let copied = match fs::copy(&src_path, dest) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let _ = fs::remove_file(dest);
+                    return Err(CacheError::Io(e));
+                }
+            };
+            if copied > max_bytes {
+                let _ = fs::remove_file(dest);
+                return Err(CacheError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Cached blob exceeds maximum allowed size of {} bytes",
+                        max_bytes
+                    ),
+                )));
+            }
+            let verify_res = fs::File::open(dest)
+                .map_err(|e| format!("{e}"))
+                .and_then(|f| {
+                    integrity
+                        .verify_reader(std::io::BufReader::new(f))
+                        .map_err(|e| format!("{e}"))
+                });
+            if let Err(err) = verify_res {
+                let _ = fs::remove_file(dest);
+                warn!("SSRI verification failed for blob {hex}: {err}. Auto-purging.");
+                let _ = remove_file_with_retries(&src_path);
+                continue;
+            }
+            return Ok(Some(copied));
+        }
+        Ok(None)
+    }
+
     /// Remove the URL index entry. Other URLs can still reference its blob.
     pub fn purge_key(&self, key: &str) -> Result<(), CacheError> {
         let _maint = self.acquire_maintenance_shared()?;
