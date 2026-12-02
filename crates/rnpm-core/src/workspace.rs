@@ -1,13 +1,16 @@
 //! Workspace discovery and monorepo manifest loading.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::WorkspaceError;
+use crate::fast_hash::FxHashSet;
 use crate::manifest::Manifest;
 use crate::to_posix_path;
+
+const MAX_WORKSPACE_TRAVERSAL_DEPTH: usize = 64;
 
 /// Discovered workspace package member in a monorepo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,13 +96,43 @@ pub fn discover_workspaces_from_manifest(
     Ok(members)
 }
 
+fn with_normalized_glob_segments<R>(posix_pattern: &str, f: impl FnOnce(&[&str]) -> R) -> R {
+    let mut stack = [""; 16];
+    let mut len = 0usize;
+    let mut overflow: Vec<&str> = Vec::new();
+    for s in posix_pattern.split('/').filter(|s| !s.is_empty()) {
+        if overflow.is_empty() {
+            if s == "**" && len > 0 && stack[len - 1] == "**" {
+                continue;
+            }
+            if len < stack.len() {
+                stack[len] = s;
+                len += 1;
+            } else {
+                overflow.extend_from_slice(&stack);
+                overflow.push(s);
+            }
+        } else {
+            if s == "**" && overflow.last() == Some(&"**") {
+                continue;
+            }
+            overflow.push(s);
+        }
+    }
+    if overflow.is_empty() {
+        f(&stack[..len])
+    } else {
+        f(&overflow)
+    }
+}
+
 /// Match directory glob patterns relative to root_dir.
 pub fn match_glob_patterns(
     root_dir: &Path,
     patterns: &[String],
 ) -> Result<Vec<PathBuf>, std::io::Error> {
     let mut ordered_dirs: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
 
     let (negative_patterns, positive_patterns): (Vec<_>, Vec<_>) =
         patterns.iter().partition(|p| p.starts_with('!'));
@@ -108,53 +141,76 @@ pub fn match_glob_patterns(
         let clean_pattern = pattern.trim();
         let clean_pattern = clean_pattern.strip_prefix("./").unwrap_or(clean_pattern);
         let clean_pattern = clean_pattern.strip_prefix(".\\").unwrap_or(clean_pattern);
-        let posix_pattern = clean_pattern.replace('\\', "/");
+        let posix_pattern = crate::to_posix_path_cow(clean_pattern);
 
-        let mut segments: Vec<&str> = Vec::new();
-        for s in posix_pattern.split('/').filter(|s| !s.is_empty()) {
-            if s == "**" && segments.last() == Some(&"**") {
-                continue;
+        with_normalized_glob_segments(&posix_pattern, |segments| {
+            if segments.is_empty() {
+                return Ok(());
             }
-            segments.push(s);
-        }
 
-        if segments.is_empty() {
-            continue;
-        }
+            let mut pattern_results = FxHashSet::default();
+            let mut visited = FxHashSet::default();
+            traverse_segments(root_dir, segments, 0, &mut pattern_results, &mut visited)?;
 
-        let mut pattern_results = HashSet::new();
-        let mut visited = HashSet::new();
-        traverse_segments(root_dir, &segments, &mut pattern_results, &mut visited)?;
+            let mut sorted_matches: Vec<PathBuf> = pattern_results.into_iter().collect();
+            sorted_matches.sort();
 
-        let mut sorted_matches: Vec<PathBuf> = pattern_results.into_iter().collect();
-        sorted_matches.sort();
-
-        for dir in sorted_matches {
-            if seen.insert(dir.clone()) {
-                ordered_dirs.push(dir);
+            for dir in sorted_matches {
+                if seen.insert(dir.clone()) {
+                    ordered_dirs.push(dir);
+                }
             }
-        }
+            Ok::<(), std::io::Error>(())
+        })?;
     }
 
-    // Filter out exclusions
-    let mut final_results: Vec<PathBuf> = Vec::new();
-    for dir in ordered_dirs {
-        let rel_path = dir.strip_prefix(root_dir).unwrap_or(&dir);
-        let posix_rel = to_posix_path(&rel_path.to_string_lossy());
+    if negative_patterns.is_empty() {
+        return Ok(ordered_dirs);
+    }
 
-        let mut excluded = false;
-        for neg in &negative_patterns {
+    let normalized_negs: Vec<String> = negative_patterns
+        .into_iter()
+        .map(|neg| {
             let neg_clean = neg.trim().strip_prefix('!').unwrap_or(neg).trim();
             let neg_clean = neg_clean.strip_prefix("./").unwrap_or(neg_clean);
             let neg_clean = neg_clean.strip_prefix(".\\").unwrap_or(neg_clean);
-            let posix_neg = neg_clean.replace('\\', "/");
-            let posix_neg = posix_neg.trim_end_matches('/');
-
-            if matches_neg_pattern(posix_neg, &posix_rel) {
-                excluded = true;
-                break;
+            let mut posix_neg = neg_clean.replace('\\', "/");
+            while posix_neg.ends_with('/') {
+                posix_neg.pop();
             }
+            posix_neg
+        })
+        .collect();
+    let mut neg_segs_list: Vec<Vec<&str>> = Vec::with_capacity(normalized_negs.len());
+    for neg in &normalized_negs {
+        let mut segs = Vec::new();
+        for s in neg.split('/').filter(|s| !s.is_empty()) {
+            if s == "**" && segs.last() == Some(&"**") {
+                continue;
+            }
+            segs.push(s);
         }
+        neg_segs_list.push(segs);
+    }
+
+    // Filter out exclusions
+    let mut final_results: Vec<PathBuf> = Vec::with_capacity(ordered_dirs.len());
+    for dir in ordered_dirs {
+        let excluded = {
+            let rel_path = dir.strip_prefix(root_dir).unwrap_or(&dir);
+            let rel_lossy = rel_path.to_string_lossy();
+            let posix_rel_cow = crate::to_posix_path_cow(&rel_lossy);
+            let posix_rel = posix_rel_cow.trim_end_matches('/');
+
+            with_normalized_glob_segments(posix_rel, |path_segs| {
+                normalized_negs
+                    .iter()
+                    .zip(neg_segs_list.iter())
+                    .any(|(posix_neg, neg_segs)| {
+                        matches_neg_pattern_precomputed(posix_neg, neg_segs, posix_rel, path_segs)
+                    })
+            })
+        };
 
         if !excluded {
             final_results.push(dir);
@@ -167,9 +223,13 @@ pub fn match_glob_patterns(
 fn traverse_segments(
     current: &Path,
     segments: &[&str],
-    results: &mut HashSet<PathBuf>,
-    visited: &mut HashSet<(PathBuf, usize)>,
+    depth: usize,
+    results: &mut FxHashSet<PathBuf>,
+    visited: &mut FxHashSet<(PathBuf, usize)>,
 ) -> std::io::Result<()> {
+    if depth > MAX_WORKSPACE_TRAVERSAL_DEPTH {
+        return Ok(());
+    }
     if !visited.insert((current.to_path_buf(), segments.len())) {
         return Ok(());
     }
@@ -186,7 +246,7 @@ fn traverse_segments(
 
     if segment == "**" {
         // Option 1: ** matches 0 directory levels
-        traverse_segments(current, remaining, results, visited)?;
+        traverse_segments(current, remaining, depth + 1, results, visited)?;
 
         // Option 2: ** matches 1 or more directory levels
         if current.is_dir() {
@@ -200,7 +260,7 @@ fn traverse_segments(
                         continue;
                     }
                     let child_path = entry.path();
-                    traverse_segments(&child_path, segments, results, visited)?;
+                    traverse_segments(&child_path, segments, depth + 1, results, visited)?;
                 }
             }
         }
@@ -215,7 +275,7 @@ fn traverse_segments(
                     if should_skip_dir(&name_str) {
                         continue;
                     }
-                    traverse_segments(&entry.path(), remaining, results, visited)?;
+                    traverse_segments(&entry.path(), remaining, depth + 1, results, visited)?;
                 }
             }
         }
@@ -231,7 +291,7 @@ fn traverse_segments(
                         continue;
                     }
                     if wildcard_match(segment, &name_str) {
-                        traverse_segments(&entry.path(), remaining, results, visited)?;
+                        traverse_segments(&entry.path(), remaining, depth + 1, results, visited)?;
                     }
                 }
             }
@@ -239,7 +299,7 @@ fn traverse_segments(
     } else {
         let child = current.join(segment);
         if child.is_dir() {
-            traverse_segments(&child, remaining, results, visited)?;
+            traverse_segments(&child, remaining, depth + 1, results, visited)?;
         }
     }
 
@@ -317,9 +377,13 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     p_idx == p_chars.len()
 }
 
-fn matches_neg_pattern(neg_pattern: &str, rel_path: &str) -> bool {
-    let neg_pattern = neg_pattern.trim_end_matches('/');
-    let rel_path = rel_path.trim_end_matches('/');
+#[inline]
+fn matches_neg_pattern_precomputed(
+    neg_pattern: &str,
+    neg_segs: &[&str],
+    rel_path: &str,
+    path_segs: &[&str],
+) -> bool {
     if neg_pattern == rel_path {
         return true;
     }
@@ -341,76 +405,61 @@ fn matches_neg_pattern(neg_pattern: &str, rel_path: &str) -> bool {
     if wildcard_match(neg_pattern, rel_path) {
         return true;
     }
-    let neg_segs: Vec<&str> = neg_pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
-    if !neg_segs.is_empty() && match_segments(&neg_segs, &path_segs) {
-        return true;
+    !neg_segs.is_empty() && match_segments(neg_segs, path_segs)
+}
+
+#[cfg(test)]
+fn matches_neg_pattern(neg_pattern: &str, rel_path: &str) -> bool {
+    let neg_pattern = neg_pattern.trim_end_matches('/');
+    let rel_path = rel_path.trim_end_matches('/');
+    with_normalized_glob_segments(neg_pattern, |neg_segs| {
+        let path_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        matches_neg_pattern_precomputed(neg_pattern, neg_segs, rel_path, &path_segs)
+    })
+}
+
+#[inline]
+fn segment_matches(pat: &str, seg: &str) -> bool {
+    if pat == "*" {
+        !should_skip_dir(seg)
+    } else if pat.contains('*') || pat.contains('?') {
+        !should_skip_dir(seg) && wildcard_match(pat, seg)
+    } else {
+        seg != "node_modules" && pat == seg
     }
-    false
 }
 
 fn match_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
-    if pat_segs.is_empty() {
-        return path_segs.is_empty();
-    }
+    let mut p_idx = 0usize;
+    let mut t_idx = 0usize;
+    let mut star_p: Option<usize> = None;
+    let mut star_t = 0usize;
 
-    let segment = pat_segs[0];
-    let remaining = &pat_segs[1..];
-
-    if segment == "**" {
-        // Option 1: ** matches 0 directory levels
-        if match_segments(remaining, path_segs) {
-            return true;
-        }
-
-        // Option 2: ** matches 1 or more directory levels
-        if !path_segs.is_empty() {
-            let seg = path_segs[0];
-            if should_skip_dir(seg) {
+    while t_idx < path_segs.len() {
+        if p_idx < pat_segs.len() && pat_segs[p_idx] == "**" {
+            star_p = Some(p_idx);
+            star_t = t_idx;
+            p_idx += 1;
+        } else if p_idx < pat_segs.len() && segment_matches(pat_segs[p_idx], path_segs[t_idx]) {
+            p_idx += 1;
+            t_idx += 1;
+        } else if let Some(sp) = star_p {
+            if should_skip_dir(path_segs[star_t]) {
                 return false;
             }
-            if match_segments(pat_segs, &path_segs[1..]) {
-                return true;
-            }
-        }
-
-        false
-    } else if segment == "*" {
-        if path_segs.is_empty() {
-            return false;
-        }
-        let seg = path_segs[0];
-        if should_skip_dir(seg) {
-            return false;
-        }
-        match_segments(remaining, &path_segs[1..])
-    } else if segment.contains('*') || segment.contains('?') {
-        if path_segs.is_empty() {
-            return false;
-        }
-        let seg = path_segs[0];
-        if should_skip_dir(seg) {
-            return false;
-        }
-        if wildcard_match(segment, seg) {
-            match_segments(remaining, &path_segs[1..])
+            star_t += 1;
+            t_idx = star_t;
+            p_idx = sp + 1;
         } else {
-            false
-        }
-    } else {
-        if path_segs.is_empty() {
             return false;
-        }
-        let seg = path_segs[0];
-        if seg == "node_modules" {
-            return false;
-        }
-        if segment == seg {
-            match_segments(remaining, &path_segs[1..])
-        } else {
-            false
         }
     }
+
+    while p_idx < pat_segs.len() && pat_segs[p_idx] == "**" {
+        p_idx += 1;
+    }
+
+    p_idx == pat_segs.len()
 }
 
 /// Check if a relative POSIX path matches workspace patterns, using the same glob semantics
@@ -433,24 +482,21 @@ pub fn path_matches_workspace_patterns(path: &str, patterns: &[String]) -> bool 
         return false;
     }
 
-    let (negative_patterns, positive_patterns): (Vec<_>, Vec<_>) =
-        patterns.iter().partition(|p| p.starts_with('!'));
-
     // 1. Must match at least one positive pattern
     let mut matched = false;
-    for pattern in positive_patterns {
+    for pattern in patterns {
+        if pattern.starts_with('!') {
+            continue;
+        }
         let clean_pattern = pattern.trim();
         let clean_pattern = clean_pattern.strip_prefix("./").unwrap_or(clean_pattern);
         let clean_pattern = clean_pattern.strip_prefix(".\\").unwrap_or(clean_pattern);
         let posix_pattern_cow = crate::to_posix_path_cow(clean_pattern);
         let posix_pattern = posix_pattern_cow.trim_end_matches('/');
 
-        let pat_segs: Vec<&str> = posix_pattern.split('/').filter(|s| !s.is_empty()).collect();
-        if pat_segs.is_empty() {
-            continue;
-        }
-
-        if match_segments(&pat_segs, &path_segs) {
+        if with_normalized_glob_segments(posix_pattern, |pat_segs| {
+            !pat_segs.is_empty() && match_segments(pat_segs, &path_segs)
+        }) {
             matched = true;
             break;
         }
@@ -461,19 +507,20 @@ pub fn path_matches_workspace_patterns(path: &str, patterns: &[String]) -> bool 
     }
 
     // 2. Must NOT match any negative pattern
-    for neg in &negative_patterns {
+    for neg in patterns {
+        if !neg.starts_with('!') {
+            continue;
+        }
         let neg_clean = neg.trim().strip_prefix('!').unwrap_or(neg).trim();
         let neg_clean = neg_clean.strip_prefix("./").unwrap_or(neg_clean);
         let neg_clean = neg_clean.strip_prefix(".\\").unwrap_or(neg_clean);
         let posix_neg_cow = crate::to_posix_path_cow(neg_clean);
         let posix_neg = posix_neg_cow.trim_end_matches('/');
 
-        if matches_neg_pattern(posix_neg, clean_path) {
-            return false;
-        }
-
-        let neg_segs: Vec<&str> = posix_neg.split('/').filter(|s| !s.is_empty()).collect();
-        if !neg_segs.is_empty() && match_segments(&neg_segs, &path_segs) {
+        let excluded = with_normalized_glob_segments(posix_neg, |pat_segs| {
+            matches_neg_pattern_precomputed(posix_neg, pat_segs, clean_path, &path_segs)
+        });
+        if excluded {
             return false;
         }
     }

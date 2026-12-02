@@ -22,9 +22,12 @@ fn parse_engine_entry_str(entry: &str) -> Option<(&str, &str)> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(idx) = trimmed.find(|c: char| c.is_whitespace() || c == '@') {
+    if let Some((idx, ch)) = trimmed
+        .char_indices()
+        .find(|&(_, c)| c.is_whitespace() || c == '@')
+    {
         let name = trimmed[..idx].trim();
-        let range = trimmed[idx + 1..].trim();
+        let range = trimmed[idx + ch.len_utf8()..].trim();
         if !name.is_empty() && !range.is_empty() {
             return Some((name, range));
         }
@@ -1218,7 +1221,25 @@ impl<'a> FastManifestScanner<'a> {
     }
 
     #[inline]
-    fn read_plain_str(&mut self) -> Option<&'a str> {
+    fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+        if bytes.len() < 4 {
+            return None;
+        }
+        let mut val = 0u16;
+        for &b in &bytes[..4] {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return None,
+            };
+            val = (val << 4) | d;
+        }
+        Some(val)
+    }
+
+    #[inline]
+    fn read_json_str(&mut self) -> Option<std::borrow::Cow<'a, str>> {
         self.skip_ws();
         if *self.bytes.get(self.pos)? != b'"' {
             return None;
@@ -1226,16 +1247,112 @@ impl<'a> FastManifestScanner<'a> {
         self.pos += 1;
         let start = self.pos;
         let rest = &self.bytes[start..];
-        for (i, &b) in rest.iter().enumerate() {
-            if b == b'"' {
-                self.pos = start + i + 1;
-                // SAFETY: `self.bytes` came from `&str` and `start..start+i` is bounded by ASCII `"` bytes.
-                return Some(unsafe {
-                    std::str::from_utf8_unchecked(&self.bytes[start..start + i])
+        let esc_rel = crate::ordered_json::find_first_json_escape(rest)?;
+        let hit = rest[esc_rel];
+        if hit == b'"' {
+            self.pos = start + esc_rel + 1;
+            // SAFETY: `self.bytes` came from `&str` and `start..start+esc_rel` is bounded by ASCII `"`.
+            return Some(std::borrow::Cow::Borrowed(unsafe {
+                std::str::from_utf8_unchecked(&self.bytes[start..start + esc_rel])
+            }));
+        }
+        if hit < 0x20 {
+            return None;
+        }
+        self.read_json_str_escaped(start, esc_rel)
+    }
+
+    #[cold]
+    fn read_json_str_escaped(
+        &mut self,
+        start: usize,
+        first_esc_rel: usize,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        let mut out = String::with_capacity(first_esc_rel + 16);
+        if first_esc_rel > 0 {
+            // SAFETY: `self.bytes` came from `&str` and `first_esc_rel` points at ASCII `\`.
+            out.push_str(unsafe {
+                std::str::from_utf8_unchecked(&self.bytes[start..start + first_esc_rel])
+            });
+        }
+        let mut cur = start + first_esc_rel;
+        while cur < self.bytes.len() {
+            let rel = crate::ordered_json::find_first_json_escape(&self.bytes[cur..])?;
+            if rel > 0 {
+                // SAFETY: `cur` is at a UTF-8 boundary and `cur + rel` points at an ASCII delimiter.
+                out.push_str(unsafe {
+                    std::str::from_utf8_unchecked(&self.bytes[cur..cur + rel])
                 });
+                cur += rel;
             }
-            if b == b'\\' || b < 0x20 {
+            let b = self.bytes[cur];
+            if b == b'"' {
+                self.pos = cur + 1;
+                return Some(std::borrow::Cow::Owned(out));
+            }
+            if b < 0x20 {
                 return None;
+            }
+            // Escape sequence starting at `\`
+            cur += 1;
+            let esc = *self.bytes.get(cur)?;
+            match esc {
+                b'"' => {
+                    out.push('"');
+                    cur += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    cur += 1;
+                }
+                b'/' => {
+                    out.push('/');
+                    cur += 1;
+                }
+                b'b' => {
+                    out.push('\u{0008}');
+                    cur += 1;
+                }
+                b'f' => {
+                    out.push('\u{000c}');
+                    cur += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    cur += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    cur += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    cur += 1;
+                }
+                b'u' => {
+                    let hex_slice = self.bytes.get(cur + 1..cur + 5)?;
+                    let code = Self::parse_hex4(hex_slice)?;
+                    cur += 5;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if self.bytes.get(cur..cur + 2) != Some(b"\\u") {
+                            return None;
+                        }
+                        let low_slice = self.bytes.get(cur + 2..cur + 6)?;
+                        let low = Self::parse_hex4(low_slice)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        cur += 6;
+                        let cp =
+                            0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                        out.push(char::from_u32(cp)?);
+                    } else if (0xDC00..=0xDFFF).contains(&code) {
+                        return None;
+                    } else {
+                        out.push(char::from_u32(code as u32)?);
+                    }
+                }
+                _ => return None,
             }
         }
         None
@@ -1284,8 +1401,8 @@ impl<'a> FastManifestScanner<'a> {
             return Some((out, raw.map(OrderedJsonValue::Array)));
         }
         loop {
-            let s = self.read_plain_str()?;
-            let s_owned = s.to_owned();
+            let s = self.read_json_str()?;
+            let s_owned = s.into_owned();
             if let Some(ref mut rvec) = raw {
                 rvec.push(OrderedJsonValue::String(s_owned.clone()));
             }
@@ -1323,11 +1440,11 @@ impl<'a> FastManifestScanner<'a> {
             return Some((map, raw_map.map(OrderedJsonValue::Object)));
         }
         loop {
-            let k = self.read_plain_str()?;
+            let k = self.read_json_str()?;
             self.expect_byte(b':')?;
-            let v = self.read_plain_str()?;
-            let k_owned = k.to_owned();
-            let v_owned = v.to_owned();
+            let v = self.read_json_str()?;
+            let k_owned = k.into_owned();
+            let v_owned = v.into_owned();
             if let Some(ref mut rmap) = raw_map {
                 rmap.insert(k_owned.clone(), OrderedJsonValue::String(v_owned.clone()));
             }
@@ -1373,11 +1490,11 @@ impl<'a> FastManifestScanner<'a> {
                     return Some(((map, order), raw_map.map(OrderedJsonValue::Object)));
                 }
                 loop {
-                    let k = self.read_plain_str()?;
+                    let k = self.read_json_str()?;
                     self.expect_byte(b':')?;
-                    let v = self.read_plain_str()?;
-                    let k_owned = k.to_owned();
-                    let v_owned = v.to_owned();
+                    let v = self.read_json_str()?;
+                    let k_owned = k.into_owned();
+                    let v_owned = v.into_owned();
                     if let Some(ref mut rmap) = raw_map {
                         rmap.insert(k_owned.clone(), OrderedJsonValue::String(v_owned.clone()));
                     }
@@ -1420,7 +1537,7 @@ impl<'a> FastManifestScanner<'a> {
         let b = self.peek()?;
         match b {
             b'"' => {
-                let s = self.read_plain_str()?.to_owned();
+                let s = self.read_json_str()?.into_owned();
                 let raw = if CAPTURE_RAW {
                     Some(OrderedJsonValue::String(s.clone()))
                 } else {
@@ -1486,10 +1603,10 @@ impl<'a> FastManifestScanner<'a> {
                     ));
                 }
                 loop {
-                    let k = self.read_plain_str()?;
+                    let k = self.read_json_str()?;
                     self.expect_byte(b':')?;
                     let (sv, rv) = self.read_any_value_with_raw::<CAPTURE_RAW>(depth + 1)?;
-                    let k_owned = k.to_owned();
+                    let k_owned = k.into_owned();
                     if let (Some(ref mut rm), Some(rv)) = (&mut rmap, rv) {
                         rm.insert(k_owned.clone(), rv);
                     }
@@ -1586,9 +1703,9 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
     }
 
     loop {
-        let key = r.read_plain_str()?;
+        let key = r.read_json_str()?;
         r.expect_byte(b':')?;
-        let raw_val: Option<OrderedJsonValue> = match key {
+        let raw_val: Option<OrderedJsonValue> = match key.as_ref() {
             "name" => match r.peek()? {
                 b'n' => {
                     r.read_null()?;
@@ -1596,7 +1713,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     CAPTURE_RAW.then_some(OrderedJsonValue::Null)
                 }
                 _ => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.name = Some(s);
                     rv
@@ -1609,7 +1726,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     CAPTURE_RAW.then_some(OrderedJsonValue::Null)
                 }
                 _ => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.version = Some(s);
                     rv
@@ -1622,7 +1739,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     CAPTURE_RAW.then_some(OrderedJsonValue::Null)
                 }
                 _ => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.description = Some(s);
                     rv
@@ -1630,7 +1747,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
             },
             "main" => match r.peek()? {
                 b'"' => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.main = Some(s);
                     rv
@@ -1654,9 +1771,21 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     CAPTURE_RAW.then_some(OrderedJsonValue::Null)
                 }
                 b'"' => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.bin = Some(PackageBin::Single(s));
+                    rv
+                }
+                b'[' => {
+                    let (vec, rv) = r.read_string_vec_with_raw::<CAPTURE_RAW>()?;
+                    let mut map = BTreeMap::new();
+                    for elem in vec {
+                        let bin_k = clean_bin_key(&elem);
+                        if !bin_k.is_empty() {
+                            map.insert(bin_k, elem);
+                        }
+                    }
+                    m.bin = Some(PackageBin::Map(map));
                     rv
                 }
                 b'{' => {
@@ -1673,7 +1802,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     CAPTURE_RAW.then_some(OrderedJsonValue::Null)
                 }
                 b'"' => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.files = Some(vec![s]);
                     rv
@@ -1718,7 +1847,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                 };
                 if r.peek()? != b'}' {
                     loop {
-                        let dep_k = r.read_plain_str()?;
+                        let dep_k = r.read_json_str()?;
                         r.expect_byte(b':')?;
                         r.expect_byte(b'{')?;
                         let mut optional = false;
@@ -1729,15 +1858,15 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                         };
                         if r.peek()? != b'}' {
                             loop {
-                                let mk = r.read_plain_str()?;
+                                let mk = r.read_json_str()?;
                                 r.expect_byte(b':')?;
-                                if mk != "optional" {
+                                if mk.as_ref() != "optional" {
                                     return None;
                                 }
                                 optional = r.read_bool()?;
                                 if let Some(ref mut iraw) = inner_raw {
                                     iraw.insert(
-                                        mk.to_owned(),
+                                        mk.into_owned(),
                                         OrderedJsonValue::Bool(optional),
                                     );
                                 }
@@ -1749,7 +1878,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                             }
                         }
                         r.pos += 1;
-                        let dep_k_owned = dep_k.to_owned();
+                        let dep_k_owned = dep_k.into_owned();
                         if let (Some(ref mut pr), Some(ir)) = (&mut pmeta_raw, inner_raw) {
                             pr.insert(dep_k_owned.clone(), OrderedJsonValue::Object(ir));
                         }
@@ -1800,6 +1929,26 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     m.workspaces = Some(PackageWorkspaces::List(vec));
                     rv
                 }
+                b'{' => {
+                    r.pos += 1;
+                    if r.read_json_str()?.as_ref() != "packages" {
+                        return None;
+                    }
+                    r.expect_byte(b':')?;
+                    let (vec, rv_arr) = r.read_string_vec_with_raw::<CAPTURE_RAW>()?;
+                    if r.peek()? != b'}' {
+                        return None;
+                    }
+                    r.pos += 1;
+                    m.workspaces = Some(PackageWorkspaces::Config { packages: vec });
+                    if let Some(arr) = rv_arr {
+                        let mut wmap = OrderedJsonMap::with_capacity(1);
+                        wmap.insert("packages".to_string(), arr);
+                        Some(OrderedJsonValue::Object(wmap))
+                    } else {
+                        None
+                    }
+                }
                 _ => return None,
             },
             "os" => match r.peek()? {
@@ -1809,7 +1958,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     CAPTURE_RAW.then_some(OrderedJsonValue::Null)
                 }
                 b'"' => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.os = Some(PlatformList::from(s));
                     rv
@@ -1828,7 +1977,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     CAPTURE_RAW.then_some(OrderedJsonValue::Null)
                 }
                 b'"' => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.cpu = Some(PlatformList::from(s));
                     rv
@@ -1847,7 +1996,7 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
                     CAPTURE_RAW.then_some(OrderedJsonValue::Null)
                 }
                 b'"' => {
-                    let s = r.read_plain_str()?.to_owned();
+                    let s = r.read_json_str()?.into_owned();
                     let rv = CAPTURE_RAW.then(|| OrderedJsonValue::String(s.clone()));
                     m.libc = Some(PlatformList::from(s));
                     rv
@@ -1874,13 +2023,13 @@ fn try_parse_manifest_fast<const CAPTURE_RAW: bool>(clean_str: &str) -> Option<M
             },
             _ => {
                 let (val, rv) = r.read_any_value_with_raw::<CAPTURE_RAW>(0)?;
-                m.extra.insert(key.to_owned(), val);
+                m.extra.insert(key.clone().into_owned(), val);
                 rv
             }
         };
 
         if let (Some(ref mut rmap), Some(rv)) = (&mut raw_map, raw_val) {
-            rmap.insert(key.to_owned(), rv);
+            rmap.insert(key.into_owned(), rv);
         }
 
         match r.peek()? {
@@ -2179,7 +2328,7 @@ impl Manifest {
     /// Streams directly from `&self` and `&self.raw_json` without cloning the JSON DOM.
     pub fn to_json_string(&self) -> Result<String, ManifestError> {
         use crate::ordered_json::{
-            ordered_json_eq_serde_value, push_indent, write_json_str, write_ordered_json_value,
+            ordered_json_eq_serde_value, write_json_str, write_ordered_json_value,
             write_serde_json_value, OrderedJsonValue,
         };
 
@@ -2441,22 +2590,19 @@ impl Manifest {
                         out.push(',');
                     }
                     if pretty {
-                        out.push_str(newline);
-                        push_indent(out, indent, 2);
+                        out.push_str(&nl_indent_2);
                     }
                     write_json_str(item, out);
                 }
                 if pretty {
-                    out.push_str(newline);
-                    out.push_str(indent);
+                    out.push_str(&nl_indent_1);
                 }
                 out.push(']');
             }
             PackageWorkspaces::Config { packages } => {
                 out.push('{');
                 if pretty {
-                    out.push_str(newline);
-                    push_indent(out, indent, 2);
+                    out.push_str(&nl_indent_2);
                 }
                 out.push_str(if pretty { "\"packages\": " } else { "\"packages\":" });
                 if packages.is_empty() {
@@ -2468,20 +2614,17 @@ impl Manifest {
                             out.push(',');
                         }
                         if pretty {
-                            out.push_str(newline);
-                            push_indent(out, indent, 3);
+                            out.push_str(&nl_indent_3);
                         }
                         write_json_str(item, out);
                     }
                     if pretty {
-                        out.push_str(newline);
-                        push_indent(out, indent, 2);
+                        out.push_str(&nl_indent_2);
                     }
                     out.push(']');
                 }
                 if pretty {
-                    out.push_str(newline);
-                    out.push_str(indent);
+                    out.push_str(&nl_indent_1);
                 }
                 out.push('}');
             }
@@ -2899,5 +3042,31 @@ impl Manifest {
             }
         })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn parse_engine_entry_str_handles_multibyte_utf8_whitespace() {
+        assert_eq!(
+            parse_engine_entry_str("node\u{00a0}>=18"),
+            Some(("node", ">=18"))
+        );
+        assert_eq!(
+            parse_engine_entry_str("node\u{2003}>=20.0.0"),
+            Some(("node", ">=20.0.0"))
+        );
+        assert_eq!(
+            parse_engine_entry_str("npm\u{3000}^10.0.0"),
+            Some(("npm", "^10.0.0"))
+        );
+
+        let raw = "{\"name\":\"utf8-ws\",\"engines\":\"node\\u00a0>=18, npm\\u3000^10.0.0\"}";
+        let m = Manifest::from_str_readonly(raw).unwrap();
+        assert_eq!(m.engines.get("node").map(String::as_str), Some(">=18"));
+        assert_eq!(m.engines.get("npm").map(String::as_str), Some("^10.0.0"));
     }
 }

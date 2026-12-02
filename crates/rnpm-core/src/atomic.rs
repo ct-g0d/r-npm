@@ -210,7 +210,9 @@ pub fn atomic_write_file_with_options(
     let mut file = Some(file);
 
     let write_res = (|| -> io::Result<()> {
-        let f = file.as_mut().expect("temp file handle is open");
+        let Some(f) = file.as_mut() else {
+            return Err(io::Error::other("temp file handle is not open"));
+        };
         f.write_all(content)?;
         f.flush()?;
 
@@ -398,6 +400,13 @@ mod win32 {
                 .all(|(&w, &b)| w == u16::from(b))
     }
 
+    fn utf16_starts_with_ascii_ignore_case(slice: &[u16], prefix: &[u8]) -> bool {
+        slice.len() >= prefix.len()
+            && slice.iter().zip(prefix.iter()).all(|(&w, &b)| {
+                w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b)
+            })
+    }
+
     fn utf16_push_ascii(out: &mut Vec<u16>, s: &[u8]) {
         out.extend(s.iter().map(|&b| u16::from(b)));
     }
@@ -410,8 +419,8 @@ mod win32 {
             }
         }
         if utf16_starts_with_ascii(&units, br"\\?\") || utf16_starts_with_ascii(&units, br"\??\") {
-            if utf16_starts_with_ascii(&units, br"\\?\UNC\")
-                || utf16_starts_with_ascii(&units, br"\??\UNC\")
+            if utf16_starts_with_ascii_ignore_case(&units, br"\\?\UNC\")
+                || utf16_starts_with_ascii_ignore_case(&units, br"\??\UNC\")
             {
                 let cleaned = clean_windows_tail_utf16(&units[8..], 2);
                 let mut out = Vec::with_capacity(8 + cleaned.len());
@@ -560,9 +569,11 @@ mod win32 {
 
         for attempt in 1..=MAX_ATTEMPTS {
             let result = if !use_move_file_fallback {
-                let f = file
-                    .as_ref()
-                    .expect("temp file handle remains open for FileRenameInfoEx");
+                let Some(f) = file.as_ref() else {
+                    return Err(io::Error::other(
+                        "temp file handle closed before FileRenameInfoEx",
+                    ));
+                };
                 match try_posix_rename(f, &dest_wide) {
                     Ok(()) => Ok(()),
                     Err(err) if is_posix_rename_unsupported(&err) => {
