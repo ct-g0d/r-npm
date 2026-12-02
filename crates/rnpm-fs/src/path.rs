@@ -53,6 +53,12 @@ pub(crate) fn is_clean_already_verbatim(bytes: &[u8]) -> bool {
     is_clean_windows_tail_ascii(&bytes[4..]).is_some()
 }
 
+#[cfg(not(windows))]
+#[inline]
+pub(crate) fn is_clean_already_verbatim(_bytes: &[u8]) -> bool {
+    false
+}
+
 #[cfg(windows)]
 #[inline]
 pub(crate) fn is_clean_drive_abs(bytes: &[u8]) -> bool {

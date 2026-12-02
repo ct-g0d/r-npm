@@ -4140,14 +4140,21 @@ impl LockfileV3 {
         let drive = u16::from((tail[0] as u8).to_ascii_uppercase());
         let mut parts: Vec<&[u16]> = Vec::with_capacity(16);
         for part in tail[2..].split(|&u| u == b'\\' as u16) {
-            if part.is_empty() || part == [b'.' as u16] {
+            if part.is_empty() {
+                continue;
+            }
+            if part == [b'.' as u16] {
+                if has_verbatim {
+                    return Ok(false);
+                }
                 continue;
             }
             if part == [b'.' as u16, b'.' as u16] {
-                parts.pop();
-            } else {
-                parts.push(part);
+                // Fall back to standard atomic write rather than lexically popping `..`
+                // across symlinks/junctions or verbatim `\\?\` paths.
+                return Ok(false);
             }
+            parts.push(part);
         }
         let mut hidden_wide: Vec<u16> =
             Vec::with_capacity(slash_fixed.len() + if has_verbatim { 2 } else { 6 });

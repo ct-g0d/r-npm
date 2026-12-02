@@ -883,7 +883,11 @@ impl<'a> FastLockfileScanner<'a> {
         &mut self,
         path_buf: &mut String,
         packages: &mut BTreeMap<String, LockfilePackage>,
+        depth: u8,
     ) -> Option<()> {
+        if depth > 24 {
+            return None;
+        }
         self.expect_byte(b'{')?;
         if self.peek()? == b'}' {
             self.pos += 1;
@@ -939,7 +943,7 @@ impl<'a> FastLockfileScanner<'a> {
                         "hasInstallScript" => has_install_script = self.read_bool()?,
                         "hasShrinkwrap" => has_shrinkwrap = self.read_bool()?,
                         "dependencies" => {
-                            self.enrich_v2_deps_map(path_buf, packages)?;
+                            self.enrich_v2_deps_map(path_buf, packages, depth + 1)?;
                         }
                         _ => self.skip_plain_value(0)?,
                     }
@@ -1044,12 +1048,7 @@ fn parse_packages_chunk<const CAPTURE_RAW: bool>(
         let pkg_key = sub.read_plain_str()?;
         sub.expect_byte(b':')?;
         let pkg = sub.read_package::<CAPTURE_RAW>()?;
-        let norm_key = if pkg_key.as_bytes().contains(&b'\\') {
-            rnpm_core::to_posix_path(pkg_key)
-        } else {
-            pkg_key.to_owned()
-        };
-        out.push((norm_key, pkg));
+        out.push((pkg_key.to_owned(), pkg));
         match sub.peek() {
             Some(b',') => sub.pos += 1,
             None => return Some(out),
@@ -1324,7 +1323,7 @@ fn try_parse_lockfile_fast_impl(
                             && pkgs.get("").is_some_and(|root| root.dependencies.is_some())
                         {
                             let mut path_buf = String::with_capacity(64);
-                            r.enrich_v2_deps_map(&mut path_buf, pkgs)?;
+                            r.enrich_v2_deps_map(&mut path_buf, pkgs, 0)?;
                             v2_enriched = true;
                             enriched_now = true;
                         }
@@ -1377,7 +1376,7 @@ fn try_parse_lockfile_fast_impl(
                                     pos: ds,
                                 };
                                 let mut path_buf = String::with_capacity(64);
-                                deps_scanner.enrich_v2_deps_map(&mut path_buf, &mut pkgs)?;
+                                deps_scanner.enrich_v2_deps_map(&mut path_buf, &mut pkgs, 0)?;
                             }
                         }
                         if capture_raw {
