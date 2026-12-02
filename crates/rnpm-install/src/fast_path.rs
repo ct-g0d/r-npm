@@ -18,8 +18,8 @@ use crate::linked::InstallStrategy;
 use crate::InstallOptions;
 
 /// On Windows and macOS, confirms a case-folded directory match actually resolves via the OS
-/// filesystem to the selected candidate directory. Prevents certifying the wrong entry on
-/// case-sensitive APFS or per-directory case-sensitive NTFS volumes.
+/// filesystem to the selected candidate directory without following symlinks/junctions.
+/// Prevents certifying the wrong entry on case-sensitive APFS or per-directory case-sensitive NTFS.
 #[cfg(any(windows, target_os = "macos"))]
 fn case_folded_path_resolves_to(
     project_dir: &Path,
@@ -27,24 +27,104 @@ fn case_folded_path_resolves_to(
     candidate_path: &Path,
 ) -> bool {
     let requested_path = project_dir.join(requested_rel);
-    let Ok(req_meta) = std::fs::symlink_metadata(&requested_path) else {
-        return false;
-    };
-    let Ok(cand_meta) = std::fs::symlink_metadata(candidate_path) else {
-        return false;
-    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let Ok(req_meta) = std::fs::symlink_metadata(&requested_path) else {
+            return false;
+        };
+        let Ok(cand_meta) = std::fs::symlink_metadata(candidate_path) else {
+            return false;
+        };
         req_meta.dev() == cand_meta.dev() && req_meta.ino() == cand_meta.ino()
     }
     #[cfg(windows)]
     {
-        req_meta.file_type() == cand_meta.file_type()
-            && std::fs::canonicalize(&requested_path)
-                .ok()
-                .zip(std::fs::canonicalize(candidate_path).ok())
-                .is_none_or(|(a, b)| a == b)
+        fn win_file_id_no_follow(path: &Path) -> Option<(u32, u32, u32)> {
+            use std::os::windows::ffi::OsStrExt;
+            #[repr(C)]
+            #[allow(non_snake_case, clippy::upper_case_acronyms)]
+            struct FILETIME {
+                dwLowDateTime: u32,
+                dwHighDateTime: u32,
+            }
+            #[repr(C)]
+            #[allow(non_snake_case)]
+            struct BY_HANDLE_FILE_INFORMATION {
+                dwFileAttributes: u32,
+                ftCreationTime: FILETIME,
+                ftLastAccessTime: FILETIME,
+                ftLastWriteTime: FILETIME,
+                dwVolumeSerialNumber: u32,
+                nFileSizeHigh: u32,
+                nFileSizeLow: u32,
+                nNumberOfLinks: u32,
+                nFileIndexHigh: u32,
+                nFileIndexLow: u32,
+            }
+            extern "system" {
+                fn CreateFileW(
+                    lpFileName: *const u16,
+                    dwDesiredAccess: u32,
+                    dwShareMode: u32,
+                    lpSecurityAttributes: *mut std::ffi::c_void,
+                    dwCreationDisposition: u32,
+                    dwFlagsAndAttributes: u32,
+                    hTemplateFile: *mut std::ffi::c_void,
+                ) -> *mut std::ffi::c_void;
+                fn GetFileInformationByHandle(
+                    hFile: *mut std::ffi::c_void,
+                    lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
+                ) -> i32;
+                fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+            }
+            const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+            const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+            const OPEN_EXISTING: u32 = 3;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+            let verbatim = rnpm_fs::to_verbatim_path(path);
+            let wide: Vec<u16> = verbatim
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    0,
+                    FILE_SHARE_ALL,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                return None;
+            }
+            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
+            unsafe { CloseHandle(handle) };
+            if ok == 0 {
+                return None;
+            }
+            let info = unsafe { info.assume_init() };
+            Some((
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ))
+        }
+
+        let Some(req_id) = win_file_id_no_follow(&requested_path) else {
+            return false;
+        };
+        let Some(cand_id) = win_file_id_no_follow(candidate_path) else {
+            return false;
+        };
+        req_id == cand_id
     }
 }
 

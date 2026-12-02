@@ -6670,13 +6670,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         const MAX_BARRIER_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
         enum PrefetchedMissingSource {
-            WarmPack,
+            WarmPack(Arc<rnpm_cache::PackagePack>),
             Prefetched(Box<PrefetchedPackage>),
             Tarball {
                 bytes: Arc<Vec<u8>>,
-                was_hit: bool,
-            },
-            CachedOnDisk {
                 was_hit: bool,
             },
             StagedTempFile {
@@ -6713,14 +6710,78 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
         }
 
+        struct BudgetReservation {
+            used: Arc<std::sync::atomic::AtomicUsize>,
+            held: usize,
+        }
+        impl BudgetReservation {
+            fn new(used: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+                Self { used, held: 0 }
+            }
+            fn try_reserve(&mut self, add: usize, limit: usize) -> bool {
+                if try_reserve_barrier_budget(&self.used, add, limit) {
+                    self.held = self.held.saturating_add(add);
+                    true
+                } else {
+                    false
+                }
+            }
+            fn release_all(&mut self) {
+                if self.held > 0 {
+                    self.used
+                        .fetch_sub(self.held, std::sync::atomic::Ordering::AcqRel);
+                    self.held = 0;
+                }
+            }
+            fn commit(mut self) {
+                self.held = 0;
+            }
+        }
+        impl Drop for BudgetReservation {
+            fn drop(&mut self) {
+                self.release_all();
+            }
+        }
+
+        fn verify_stream_digest(
+            exp: &Integrity,
+            strongest: rnpm_core::Algorithm,
+            actual_digest: &[u8],
+        ) -> Result<(), anyhow::Error> {
+            let mut first_expected: Option<&str> = None;
+            for candidate in &exp.entries {
+                if candidate.algorithm == strongest {
+                    if first_expected.is_none() {
+                        first_expected = Some(&candidate.digest_base64);
+                    }
+                    if candidate.digest.len() == actual_digest.len()
+                        && candidate
+                            .digest
+                            .iter()
+                            .zip(actual_digest.iter())
+                            .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
+                            == 0
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            let actual_b64 = data_encoding::BASE64.encode(actual_digest);
+            let expected_b64 = first_expected.unwrap_or_default();
+            Err(anyhow!(
+                "Integrity mismatch ({strongest}): expected {strongest}-{expected_b64}, got {strongest}-{actual_b64}"
+            ))
+        }
+
         let mut prefetched_missing: Vec<Option<PrefetchedMissingSource>> =
             (0..missing_downloads.len()).map(|_| None).collect();
 
         // When any missing download or deferred special entry (local archive, git dep, link)
         // can mutate or replace an existing installed package, complete every required registry
-        // fetch and SRI check in parallel BEFORE touching `node_modules` on disk. Verified
-        // payloads above MAX_BARRIER_MEMORY_BYTES are staged into disk cache / PackStore so
-        // memory stays bounded during large updates.
+        // fetch and SRI check in parallel BEFORE touching `node_modules` on disk. All in-flight
+        // buffers and retained payloads share a strict MAX_BARRIER_MEMORY_BYTES budget; anything
+        // over budget streams directly into install-owned staging files, and validated pack
+        // handles stay retained directly so concurrent cache purges cannot disrupt commit.
         let has_destructive_targets = !missing_downloads.is_empty()
             && (clean_existing_on_none
                 || !deferred_special_entries.is_empty()
@@ -6776,13 +6837,25 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             let ps_check = Arc::clone(&pack_store);
                             let integ_check = integ_str.clone();
                             let loc_check = loc.clone();
-                            let pack_ok = tokio::task::spawn_blocking(move || {
+                            let retained_pack = tokio::task::spawn_blocking(move || {
                                 match ps_check.get_package_pack(&integ_check) {
-                                    Ok(Some(_)) => Ok(true),
-                                    Ok(None) => Ok(false),
+                                    Ok(Some(pack)) => {
+                                        let slices_ok = pack
+                                            .index
+                                            .files
+                                            .iter()
+                                            .all(|entry| pack.get_entry_slice(entry).is_some());
+                                        if slices_ok {
+                                            Ok(Some(pack))
+                                        } else {
+                                            let _ = ps_check.purge(&integ_check);
+                                            Ok(None)
+                                        }
+                                    }
+                                    Ok(None) => Ok(None),
                                     Err(e) if e.is_pack_corruption() => {
                                         let _ = ps_check.purge(&integ_check);
-                                        Ok(false)
+                                        Ok(None)
                                     }
                                     Err(e) => Err(anyhow!(
                                         "Failed to materialize package {loc_check} from pack: {e}"
@@ -6791,10 +6864,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             })
                             .await
                             .map_err(|e| anyhow!("pack precheck worker panicked: {e}"))??;
-                            if pack_ok {
+                            if let Some(pack) = retained_pack {
                                 return Ok::<(usize, PrefetchedMissingSource), anyhow::Error>((
                                     idx,
-                                    PrefetchedMissingSource::WarmPack,
+                                    PrefetchedMissingSource::WarmPack(Arc::new(pack)),
                                 ));
                             }
                         }
@@ -6849,6 +6922,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             None
                         };
 
+                    let mut budget_res = BudgetReservation::new(Arc::clone(&budget));
                     let t_fetch = std::time::Instant::now();
                     let prefetched_handle = (!offline && !had_cached_blobs)
                         .then(|| {
@@ -6865,37 +6939,15 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                 worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
                                 let decoded_bytes: usize =
                                     pf.decoded.files.iter().map(|f| f.data.len()).sum();
-                                if try_reserve_barrier_budget(
-                                    &budget,
-                                    decoded_bytes,
-                                    MAX_BARRIER_MEMORY_BYTES,
-                                ) {
+                                if budget_res.try_reserve(decoded_bytes, MAX_BARRIER_MEMORY_BYTES) {
+                                    budget_res.commit();
                                     return Ok((
                                         idx,
                                         PrefetchedMissingSource::Prefetched(Box::new(pf)),
                                     ));
                                 }
-                                let ps_spill = Arc::clone(&pack_store);
-                                let integ_spill = pf.integrity.clone();
-                                let stage_base = pf.stage_base_v.clone();
-                                let decoded_spill = Arc::clone(&pf.decoded);
-                                let spilled = tokio::task::spawn_blocking(move || {
-                                    ps_spill
-                                        .put_decoded_package_uncached(
-                                            &integ_spill,
-                                            &stage_base,
-                                            &decoded_spill,
-                                            false,
-                                        )
-                                        .is_ok()
-                                })
-                                .await
-                                .unwrap_or(false);
-                                if spilled {
-                                    return Ok((idx, PrefetchedMissingSource::WarmPack));
-                                }
-                                // Do not retain an unbudgeted decoded package in memory; fall
-                                // through to fetch/spill the raw tarball under the memory budget.
+                                // Over budget: drop the decoded copy and fall through to stream
+                                // the verified tarball into install-owned staging on disk.
                             }
                         }
                     }
@@ -6922,11 +6974,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     } else {
                         CachedTarball::Miss
                     };
-                    let (bytes_arc, was_hit) = match (cached_blob, cached_url) {
-                        (Some(data), _) => (Arc::new(data), true),
+
+                    let cached_hit = match (cached_blob, cached_url) {
+                        (Some(data), _) => Some(data),
                         (None, CachedTarball::Hit(data)) => {
                             debug!("Cache hit for {}", resolved_url);
-                            (Arc::new(data), true)
+                            Some(data)
                         }
                         (None, miss) => {
                             if matches!(miss, CachedTarball::Invalid) {
@@ -6957,143 +7010,244 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             } else {
                                 info!("Downloading {}", resolved_url);
                             }
-                            let _io_permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
-                            let dl_res =
-                                registry_client.download_tarball_bytes(&resolved_url).await;
-                            drop(_io_permit);
-                            match dl_res {
-                                Ok(dl_bytes) => {
-                                    let t_v = std::time::Instant::now();
-                                    if let Some(ref exp) = expected_integrity {
-                                        if let Err(e) = exp.verify(&dl_bytes) {
-                                            if node.flags.optional {
-                                                warn!(
-                                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {}: {}",
-                                                    loc, e
-                                                );
-                                                return Ok((
-                                                    idx,
-                                                    PrefetchedMissingSource::SkipOptional,
-                                                ));
-                                            }
-                                            return Err(anyhow!(
-                                                "Integrity verification failed for {loc}: {e}"
-                                            ));
-                                        }
-                                    }
-                                    worker_collector.record_phase(Phase::Verify, t_v.elapsed());
-                                    (Arc::new(dl_bytes), false)
+                            None
+                        }
+                    };
+
+                    if let Some(data) = cached_hit {
+                        worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
+                        if data.len() > MAX_COMPRESSED_TARBALL_BYTES {
+                            return Err(anyhow!(
+                                "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
+                                loc,
+                                MAX_COMPRESSED_TARBALL_BYTES
+                            ));
+                        }
+                        if budget_res.try_reserve(data.len(), MAX_BARRIER_MEMORY_BYTES) {
+                            budget_res.commit();
+                            return Ok((
+                                idx,
+                                PrefetchedMissingSource::Tarball {
+                                    bytes: Arc::new(data),
+                                    was_hit: true,
+                                },
+                            ));
+                        }
+                        // Stage into install-owned temp file so concurrent `cache clean --force`
+                        // cannot remove the verified payload before commit.
+                        let spill_path = spill_root.join(format!("pkg-{idx}.tgz"));
+                        let spill_path_clone = spill_path.clone();
+                        let write_res = tokio::task::spawn_blocking(move || {
+                            std::fs::write(&spill_path_clone, &data)
+                        })
+                        .await
+                        .map_err(|e| anyhow!("Tarball spill worker panicked for {loc}: {e}"))?;
+                        return match write_res {
+                            Ok(()) => Ok((
+                                idx,
+                                PrefetchedMissingSource::StagedTempFile {
+                                    path: spill_path,
+                                    was_hit: true,
+                                },
+                            )),
+                            Err(e) => {
+                                if node.flags.optional {
+                                    warn!(
+                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to stage cached tarball for {}: {}",
+                                        loc, e
+                                    );
+                                    Ok((idx, PrefetchedMissingSource::SkipOptional))
+                                } else {
+                                    Err(anyhow!(
+                                        "Failed to stage verified tarball for {loc} within memory budget: {e}"
+                                    ))
                                 }
+                            }
+                        };
+                    }
+
+                    // Stream network download chunk-by-chunk, charging every buffered byte against
+                    // the shared memory budget, enforcing MAX_COMPRESSED_TARBALL_BYTES on the fly,
+                    // verifying SRI incrementally, and spilling directly to install-owned staging
+                    // on disk the moment memory budget would be exceeded.
+                    let _io_permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
+                    let stream_res = registry_client.download_tarball_stream(&resolved_url).await;
+                    let mut stream = match stream_res {
+                        Ok(s) => s,
+                        Err(e) => {
+                            drop(_io_permit);
+                            if node.flags.optional {
+                                warn!(
+                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
+                                    resolved_url, e
+                                );
+                                return Ok((idx, PrefetchedMissingSource::SkipOptional));
+                            }
+                            return Err(anyhow!(
+                                "Failed to download tarball from {resolved_url}: {e}"
+                            ));
+                        }
+                    };
+
+                    let mut stream_hasher = expected_integrity
+                        .as_ref()
+                        .and_then(|exp| exp.strongest_algorithm().map(|alg| (alg, alg.hasher())));
+                    let mut in_mem: Option<Vec<u8>> = Some(Vec::new());
+                    let mut staged_file: Option<tokio::fs::File> = None;
+                    let spill_path = spill_root.join(format!("pkg-{idx}.tgz"));
+                    let mut total_bytes: usize = 0;
+
+                    loop {
+                        let chunk_opt = match stream.response_mut().chunk().await {
+                            Ok(c) => c,
+                            Err(e) => {
+                                drop(staged_file);
+                                let _ = std::fs::remove_file(&spill_path);
+                                drop(_io_permit);
+                                if node.flags.optional {
+                                    warn!(
+                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
+                                        resolved_url, e
+                                    );
+                                    return Ok((idx, PrefetchedMissingSource::SkipOptional));
+                                }
+                                return Err(anyhow!(
+                                    "Failed to download tarball from {resolved_url}: {e}"
+                                ));
+                            }
+                        };
+                        let Some(chunk) = chunk_opt else {
+                            break;
+                        };
+                        total_bytes = total_bytes.saturating_add(chunk.len());
+                        if total_bytes > MAX_COMPRESSED_TARBALL_BYTES {
+                            drop(staged_file);
+                            let _ = std::fs::remove_file(&spill_path);
+                            drop(_io_permit);
+                            return Err(anyhow!(
+                                "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
+                                loc,
+                                MAX_COMPRESSED_TARBALL_BYTES
+                            ));
+                        }
+                        if let Some((_, ref mut hasher)) = stream_hasher {
+                            hasher.update(&chunk);
+                        }
+                        if let Some(ref mut f) = staged_file {
+                            use tokio::io::AsyncWriteExt;
+                            if let Err(e) = f.write_all(&chunk).await {
+                                drop(staged_file);
+                                let _ = std::fs::remove_file(&spill_path);
+                                drop(_io_permit);
+                                if node.flags.optional {
+                                    warn!(
+                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to stage tarball for {}: {}",
+                                        loc, e
+                                    );
+                                    return Ok((idx, PrefetchedMissingSource::SkipOptional));
+                                }
+                                return Err(anyhow!(
+                                    "Failed to stage verified tarball for {loc} within memory budget: {e}"
+                                ));
+                            }
+                        } else if budget_res.try_reserve(chunk.len(), MAX_BARRIER_MEMORY_BYTES) {
+                            if let Some(ref mut buf) = in_mem {
+                                buf.extend_from_slice(&chunk);
+                            }
+                        } else {
+                            use tokio::io::AsyncWriteExt;
+                            let mut f = match tokio::fs::File::create(&spill_path).await {
+                                Ok(f) => f,
                                 Err(e) => {
+                                    drop(_io_permit);
                                     if node.flags.optional {
                                         warn!(
-                                            "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
-                                            resolved_url, e
+                                            "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to stage tarball for {}: {}",
+                                            loc, e
                                         );
                                         return Ok((idx, PrefetchedMissingSource::SkipOptional));
                                     }
                                     return Err(anyhow!(
-                                        "Failed to download tarball from {resolved_url}: {e}"
+                                        "Failed to stage verified tarball for {loc} within memory budget: {e}"
                                     ));
                                 }
+                            };
+                            if let Some(prev) = in_mem.take() {
+                                if !prev.is_empty() {
+                                    if let Err(e) = f.write_all(&prev).await {
+                                        drop(f);
+                                        let _ = std::fs::remove_file(&spill_path);
+                                        drop(_io_permit);
+                                        return Err(anyhow!(
+                                            "Failed to stage verified tarball for {loc} within memory budget: {e}"
+                                        ));
+                                    }
+                                }
+                                budget_res.release_all();
                             }
+                            if let Err(e) = f.write_all(&chunk).await {
+                                drop(f);
+                                let _ = std::fs::remove_file(&spill_path);
+                                drop(_io_permit);
+                                return Err(anyhow!(
+                                    "Failed to stage verified tarball for {loc} within memory budget: {e}"
+                                ));
+                            }
+                            staged_file = Some(f);
                         }
-                    };
+                    }
+                    drop(_io_permit);
+
+                    let t_v = std::time::Instant::now();
+                    if let Some(ref exp) = expected_integrity {
+                        let verify_res = if let Some((alg, hasher)) = stream_hasher {
+                            let digest = hasher.finalize();
+                            verify_stream_digest(exp, alg, &digest)
+                        } else {
+                            Err(anyhow!("Empty integrity specification for {loc}"))
+                        };
+                        if let Err(e) = verify_res {
+                            drop(staged_file);
+                            let _ = std::fs::remove_file(&spill_path);
+                            if node.flags.optional {
+                                warn!(
+                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {}: {}",
+                                    loc, e
+                                );
+                                return Ok((idx, PrefetchedMissingSource::SkipOptional));
+                            }
+                            return Err(anyhow!("Integrity verification failed for {loc}: {e}"));
+                        }
+                    }
+                    worker_collector.record_phase(Phase::Verify, t_v.elapsed());
                     worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
 
-                    if bytes_arc.len() > MAX_COMPRESSED_TARBALL_BYTES {
-                        return Err(anyhow!(
-                            "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
-                            loc,
-                            MAX_COMPRESSED_TARBALL_BYTES
-                        ));
-                    }
-
-                    if try_reserve_barrier_budget(
-                        &budget,
-                        bytes_arc.len(),
-                        MAX_BARRIER_MEMORY_BYTES,
-                    ) {
-                        return Ok((
-                            idx,
-                            PrefetchedMissingSource::Tarball {
-                                bytes: bytes_arc,
-                                was_hit,
-                            },
-                        ));
-                    }
-                    if was_hit {
-                        return Ok((idx, PrefetchedMissingSource::CachedOnDisk { was_hit: true }));
-                    }
-                    let cache_spill = cache.clone();
-                    let url_spill = resolved_url.clone();
-                    let bytes_spill = Arc::clone(&bytes_arc);
-                    let exp_spill = expected_integrity.clone();
-                    let spilled = tokio::task::spawn_blocking(move || {
-                        if let (Some(exp), Some(hex)) = (
-                            exp_spill.as_ref(),
-                            exp_spill.as_ref().and_then(single_sha512_hex),
-                        ) {
-                            cache_spill
-                                .put_verified_blob_and_index(
-                                    &url_spill,
-                                    &bytes_spill,
-                                    &exp.to_string(),
-                                    &hex,
-                                )
-                                .is_ok()
-                        } else {
-                            cache_spill
-                                .put_with_integrity(
-                                    &url_spill,
-                                    &bytes_spill,
-                                    exp_spill.as_ref(),
-                                    None,
-                                )
-                                .is_ok()
+                    if let Some(mut f) = staged_file {
+                        use tokio::io::AsyncWriteExt;
+                        if let Err(e) = f.flush().await {
+                            drop(f);
+                            let _ = std::fs::remove_file(&spill_path);
+                            return Err(anyhow!(
+                                "Failed to flush staged tarball for {loc}: {e}"
+                            ));
                         }
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if spilled {
-                        return Ok((
-                            idx,
-                            PrefetchedMissingSource::CachedOnDisk { was_hit: false },
-                        ));
-                    }
-
-                    // Cache write failed: spill into install-owned temporary storage so memory
-                    // never exceeds MAX_BARRIER_MEMORY_BYTES; fail before mutating the live tree
-                    // if staging to disk also fails.
-                    let spill_path = spill_root.join(format!("pkg-{idx}.tgz"));
-                    let bytes_spill_tmp = Arc::clone(&bytes_arc);
-                    let spill_path_clone = spill_path.clone();
-                    let tmp_res = tokio::task::spawn_blocking(move || {
-                        std::fs::write(&spill_path_clone, &*bytes_spill_tmp)
-                    })
-                    .await
-                    .map_err(|e| anyhow!("Tarball spill worker panicked for {loc}: {e}"))?;
-                    match tmp_res {
-                        Ok(()) => Ok((
+                        drop(f);
+                        Ok((
                             idx,
                             PrefetchedMissingSource::StagedTempFile {
                                 path: spill_path,
                                 was_hit: false,
                             },
-                        )),
-                        Err(e) => {
-                            if node.flags.optional {
-                                warn!(
-                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to stage tarball for {} within memory budget: {}",
-                                    loc, e
-                                );
-                                Ok((idx, PrefetchedMissingSource::SkipOptional))
-                            } else {
-                                Err(anyhow!(
-                                    "Failed to stage verified tarball for {loc} within memory budget: {e}"
-                                ))
-                            }
-                        }
+                        ))
+                    } else {
+                        budget_res.commit();
+                        Ok((
+                            idx,
+                            PrefetchedMissingSource::Tarball {
+                                bytes: Arc::new(in_mem.unwrap_or_default()),
+                                was_hit: false,
+                            },
+                        ))
                     }
                 });
             }
@@ -7565,13 +7719,133 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
                         let dest_dir = project_dir.join(&loc);
 
+                        // Retained warm-pack handle from the barrier: materialize directly from
+                        // the already-validated in-memory handle so concurrent `cache clean`
+                        // cannot evict the pack or force a network refetch mid-commit.
+                        if matches!(
+                            prefetched_source,
+                            Some(PrefetchedMissingSource::WarmPack(_))
+                        ) {
+                            let retained_pack = match prefetched_source.take() {
+                                Some(PrefetchedMissingSource::WarmPack(p)) => p,
+                                _ => unreachable!(),
+                            };
+                            let t_mat = std::time::Instant::now();
+                            let dest_dir_clone = dest_dir.clone();
+                            let cfg_clone = Arc::clone(&pkg_writer_cfg);
+                            let loc_clone = loc.clone();
+                            let warm_sender = warm_file_sender.clone();
+                            let mat_cleanup_token = Arc::clone(&cleanup_token);
+                            let mat_tree_diff = worker_tree_diff.clone();
+                            let mat_written = Arc::clone(&worker_written);
+                            let mat_colliding = colliding_removal.clone();
+                            let mat_proj_dir = project_dir.clone();
+                            let mat_nm_dir = nm_dir_for_worker.clone();
+                            let mat_bin_dir = bin_dir_for_worker.clone();
+                            let mat_res: std::result::Result<_, CacheError> =
+                                tokio::task::spawn_blocking(move || {
+                                    let _hold_cleanup = mat_cleanup_token;
+                                    let _mat_span = tracing::info_span!(
+                                        "materialize-retained-pack",
+                                        package = %loc_clone
+                                    )
+                                    .entered();
+                                    if let Some(ref rem_loc) = mat_colliding {
+                                        prepare_case_colliding_target(
+                                            &mat_proj_dir,
+                                            &mat_nm_dir,
+                                            &mat_bin_dir,
+                                            rem_loc,
+                                            &loc_clone,
+                                            mat_tree_diff.as_deref(),
+                                            Some(&mat_written),
+                                        );
+                                    } else if is_replace {
+                                        clean_stale_package_dir_preserving(
+                                            &dest_dir_clone,
+                                            &loc_clone,
+                                            mat_tree_diff.as_deref(),
+                                            Some(&mat_written),
+                                        );
+                                    } else if !(nm_clean_slate
+                                        && loc_clone.starts_with("node_modules/"))
+                                        && rnpm_fs::is_junction(&dest_dir_clone).unwrap_or(false)
+                                    {
+                                        let _ = rnpm_fs::remove_junction(&dest_dir_clone);
+                                    }
+                                    let in_mem =
+                                        retained_pack.get_file_slice("package.json").and_then(
+                                            |s| {
+                                                Manifest::from_slice_readonly(s).ok().map(|m| {
+                                                    let cacheable = !m.engines.is_empty()
+                                                        || !s
+                                                            .windows(9)
+                                                            .any(|w| w == b"\"engines\"");
+                                                    (m, cacheable)
+                                                })
+                                            },
+                                        );
+                                    if let Some(sender) = warm_sender.as_ref() {
+                                        if queue_pack_files(&retained_pack, &dest_dir_clone, sender)
+                                        {
+                                            return Ok((
+                                                rnpm_fs::ExtractionSummary::default(),
+                                                in_mem,
+                                            ));
+                                        }
+                                    }
+                                    let res = retained_pack
+                                        .materialize_to(&dest_dir_clone, Some(&cfg_clone))?;
+                                    Ok((res, in_mem))
+                                })
+                                .await?;
+                            worker_collector.record_phase(Phase::Materialize, t_mat.elapsed());
+
+                            let (_, mem_pair) = mat_res.map_err(|e| {
+                                anyhow!("Failed to materialize retained pack for {loc}: {e}")
+                            })?;
+                            let mut lifecycle_node = None;
+                            let mut cacheable_manifest = None;
+                            let manifest_opt = if let Some((m, cacheable)) = mem_pair {
+                                if cacheable {
+                                    cacheable_manifest = Some(m.clone());
+                                }
+                                Some(m)
+                            } else {
+                                installed_manifest(&pack_store, node.integrity.as_deref(), &dest_dir)
+                            };
+                            if let Some(pkg_manifest) = manifest_opt {
+                                let has_scripts = pkg_manifest.scripts.contains_key("preinstall")
+                                    || pkg_manifest.scripts.contains_key("install")
+                                    || pkg_manifest.scripts.contains_key("postinstall");
+                                if has_scripts {
+                                    lifecycle_node = Some(LifecyclePackageNode {
+                                        package_path: loc.clone(),
+                                        disk_path: dest_dir.clone(),
+                                        manifest: pkg_manifest,
+                                        source: PackageSource::Registry,
+                                        dependencies: node.dependencies.keys().cloned().collect(),
+                                        optional: node.flags.optional,
+                                    });
+                                }
+                            }
+                            return Ok(Some((
+                                loc,
+                                true,
+                                lifecycle_node,
+                                cacheable_manifest,
+                                false,
+                                None,
+                                Vec::new(),
+                                None,
+                                colliding_removal,
+                            )));
+                        }
+
                         // Warm Pack Store fast path: if package pack already exists, materialize without downloading/parsing.
-                        let spilled_warm_pack =
-                            matches!(prefetched_source, Some(PrefetchedMissingSource::WarmPack));
-                        let try_warm_pack = prefetched_source.is_none() || spilled_warm_pack;
-                        if try_warm_pack {
+                        if prefetched_source.is_none() {
                         if let Some(ref integ_str) = node.integrity {
-                            if (had_existing_packs || spilled_warm_pack)
+                            if had_existing_packs
                                 && !integ_str.is_empty()
                                 && pack_store.has_package_pack(integ_str)
                             {
@@ -7797,7 +8071,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         prefetched_source,
                         Some(
                             PrefetchedMissingSource::Tarball { .. }
-                                | PrefetchedMissingSource::CachedOnDisk { .. }
                                 | PrefetchedMissingSource::StagedTempFile { .. }
                         )
                     ) {
@@ -8096,33 +8369,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             Some(PrefetchedMissingSource::Tarball { bytes, was_hit }) => {
                                 (bytes, was_hit, was_hit)
                             }
-                            Some(PrefetchedMissingSource::CachedOnDisk {
-                                was_hit: orig_was_hit,
-                            }) => {
-                                let staged_blob = expected_integrity
-                                    .as_ref()
-                                    .and_then(|exp| cache.get_by_integrity(exp).ok().flatten());
-                                let staged_url = if staged_blob.is_none() {
-                                    cached_tarball_by_url(
-                                        &cache,
-                                        &resolved_url,
-                                        expected_integrity.as_ref(),
-                                    )
-                                } else {
-                                    CachedTarball::Miss
-                                };
-                                match (staged_blob, staged_url) {
-                                    (Some(data), _) => (Arc::new(data), orig_was_hit, true),
-                                    (None, CachedTarball::Hit(data)) => {
-                                        (Arc::new(data), orig_was_hit, true)
-                                    }
-                                    _ => {
-                                        return Err(anyhow!(
-                                            "Staged cache payload missing for {loc} ({resolved_url})"
-                                        ));
-                                    }
-                                }
-                            }
                             Some(PrefetchedMissingSource::StagedTempFile {
                                 path,
                                 was_hit: orig_was_hit,
@@ -8134,7 +8380,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                     )
                                 })?;
                                 let _ = std::fs::remove_file(&path);
-                                (Arc::new(data), orig_was_hit, false)
+                                (Arc::new(data), orig_was_hit, orig_was_hit)
                             }
                             _ => {
                                 let cached_blob = had_cached_blobs
