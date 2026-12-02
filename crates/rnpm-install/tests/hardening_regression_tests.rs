@@ -431,16 +431,19 @@ fn test_broken_junction_and_store_staging_cleanup() {
     let tmp2 = store.join("@scope/.bar@1.0.0.tmp-456");
     let live_pid = std::process::id();
     let live_tmp = store.join(format!(".live@1.0.0.tmp-p{live_pid}-abc"));
+    let live_weird_tmp = store.join(format!(".foo.tmp-p999999@1.0.0.tmp-p{live_pid}-xyz"));
     let dead_tmp = store.join(".dead@1.0.0.tmp-p4294967294-abc");
     let valid = store.join("valid@1.0.0/node_modules/valid");
     fs::create_dir_all(&tmp1).unwrap();
     fs::create_dir_all(&tmp2).unwrap();
     fs::create_dir_all(&live_tmp).unwrap();
+    fs::create_dir_all(&live_weird_tmp).unwrap();
     fs::create_dir_all(&dead_tmp).unwrap();
     fs::create_dir_all(&valid).unwrap();
     fs::write(tmp1.join("partial"), b"partial").unwrap();
     fs::write(tmp2.join("partial"), b"partial").unwrap();
     fs::write(live_tmp.join("partial"), b"in-flight").unwrap();
+    fs::write(live_weird_tmp.join("partial"), b"in-flight-weird").unwrap();
     fs::write(dead_tmp.join("partial"), b"crashed").unwrap();
     fs::write(valid.join("package.json"), b"{}").unwrap();
 
@@ -454,6 +457,10 @@ fn test_broken_junction_and_store_staging_cleanup() {
     assert!(
         live_tmp.join("partial").is_file(),
         "staging dir owned by a live process must be preserved"
+    );
+    assert!(
+        live_weird_tmp.join("partial").is_file(),
+        "staging dir whose package name contains .tmp-p must parse final PID marker"
     );
     assert!(
         valid.join("package.json").is_file(),
@@ -981,6 +988,85 @@ async fn test_sibling_replacement_untouched_when_another_required_fetch_fails() 
     assert!(
         !project_dir.join("node_modules/fast-pkg/v2.txt").exists(),
         "fast-pkg v2 must not be published when sibling replacement fails SRI"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_local_archive_replacement_untouched_when_registry_fetch_404s() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let routes = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_mock_registry(Arc::clone(&routes)).await;
+
+    let (local_v1_tgz, _) = build_tarball(&[
+        ("package.json", br#"{"name":"local-arch","version":"1.0.0"}"#, 0o644),
+        ("local-v1.txt", b"v1", 0o644),
+    ]);
+    let (local_v2_tgz, _) = build_tarball(&[
+        ("package.json", br#"{"name":"local-arch","version":"2.0.0"}"#, 0o644),
+        ("local-v2.txt", b"v2", 0o644),
+    ]);
+    let local_v1_path = tmp.path().join("local-arch-1.0.0.tgz");
+    let local_v2_path = tmp.path().join("local-arch-2.0.0.tgz");
+    fs::write(&local_v1_path, local_v1_tgz).unwrap();
+    fs::write(&local_v2_path, local_v2_tgz).unwrap();
+
+    let (reg_v1_tgz, reg_v1_sri) = build_tarball(&[
+        ("package.json", br#"{"name":"reg-dep","version":"1.0.0"}"#, 0o644),
+    ]);
+    let (_, reg_v2_sri) = build_tarball(&[
+        ("package.json", br#"{"name":"reg-dep","version":"2.0.0"}"#, 0o644),
+    ]);
+
+    {
+        let mut map = routes.lock().unwrap();
+        map.insert(
+            "/reg-dep".to_string(),
+            MockRoute::Json(packument_bytes(
+                "reg-dep",
+                &base_url,
+                &[("1.0.0", &reg_v1_sri, None), ("2.0.0", &reg_v2_sri, None)],
+            )),
+        );
+        map.insert("/reg-dep/-/reg-dep-1.0.0.tgz".to_string(), MockRoute::Tarball(reg_v1_tgz));
+    }
+
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"mixed-app","version":"1.0.0","dependencies":{"local-arch":"file:../local-arch-1.0.0.tgz","reg-dep":"1.0.0"}}"#,
+    )
+    .unwrap();
+    Installer::new(base_options(&project_dir, &cache_dir, &base_url))
+        .unwrap()
+        .install()
+        .await
+        .unwrap();
+    wait_all_trash_deletions();
+    assert!(project_dir.join("node_modules/local-arch/local-v1.txt").is_file());
+
+    // Upgrade local archive to 2.0.0 alongside reg-dep@2.0.0 whose tarball returns 404.
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"mixed-app","version":"1.0.0","dependencies":{"local-arch":"file:../local-arch-2.0.0.tgz","reg-dep":"2.0.0"}}"#,
+    )
+    .unwrap();
+    let res = Installer::new(base_options(&project_dir, &cache_dir, &base_url))
+        .unwrap()
+        .install()
+        .await;
+    assert!(res.is_err());
+    assert!(
+        project_dir.join("node_modules/local-arch/local-v1.txt").is_file(),
+        "local archive v1 must remain untouched when sibling registry tarball 404s"
+    );
+    assert!(
+        !project_dir.join("node_modules/local-arch/local-v2.txt").exists(),
+        "local archive v2 must not be published when sibling registry tarball 404s"
     );
 
     server_handle.abort();

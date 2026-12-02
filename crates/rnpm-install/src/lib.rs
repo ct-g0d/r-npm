@@ -6166,6 +6166,41 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let mut lifecycle_nodes: Vec<LifecyclePackageNode> = Vec::new();
         let mut packages_to_download = Vec::new();
         let mut deferred_nm_links: Vec<(PathBuf, PathBuf)> = Vec::new();
+        enum DeferredSpecialEntry {
+            Link {
+                loc: String,
+                link_target: PathBuf,
+                source_path: PathBuf,
+            },
+            Git {
+                loc: String,
+                dest_dir: PathBuf,
+                checkout_dir: PathBuf,
+                node: Box<rnpm_solver::SolverNode>,
+            },
+            LocalArchive {
+                loc: String,
+                dest_dir: PathBuf,
+                abs_file: PathBuf,
+                computed_integrity: String,
+                node: Box<rnpm_solver::SolverNode>,
+            },
+            LocalDirCopy {
+                loc: String,
+                dest_dir: PathBuf,
+                abs_file: PathBuf,
+                rel_file: String,
+                node: Box<rnpm_solver::SolverNode>,
+            },
+            LocalDirLink {
+                loc: String,
+                dest_dir: PathBuf,
+                abs_file: PathBuf,
+                rel_file: String,
+                node: Box<rnpm_solver::SolverNode>,
+            },
+        }
+        let mut deferred_special_entries: Vec<DeferredSpecialEntry> = Vec::new();
 
         for (loc, node) in &graph.nodes {
             if reify_locations
@@ -6217,42 +6252,26 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
 
             if node.flags.link {
-                deferred_replaces.remove(loc);
                 let link_target = loc_base_dir.join(loc);
                 if let Some(res) = node
                     .resolved
                     .as_deref()
                     .filter(|r| is_in_tree_nm_slot(r))
                 {
+                    deferred_replaces.remove(loc);
                     deferred_nm_links.push((link_target, loc_base_dir.join(res)));
                     continue;
-                }
-                if let Some(parent) = link_target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                if link_target.exists() || rnpm_fs::is_junction(&link_target).unwrap_or(false) {
-                    let _ = rnpm_fs::remove_junction(&link_target);
-                    if link_target.exists() && !rnpm_fs::is_junction(&link_target).unwrap_or(false)
-                    {
-                        let _ = rnpm_fs::remove_dir_all_safe(&link_target);
-                    }
                 }
                 let source_path = if let Some(ref res) = node.resolved {
                     self.options.project_dir.join(res)
                 } else {
                     self.options.project_dir.join(&node.name)
                 };
-
-                rnpm_fs::create_junction(&link_target, &source_path).map_err(|e| {
-                    anyhow!(
-                        "Failed to link package at '{}' -> '{}': {e}",
-                        link_target.display(),
-                        source_path.display()
-                    )
-                })?;
-
-                packages_installed += 1;
-                written_locations.insert(loc.clone());
+                deferred_special_entries.push(DeferredSpecialEntry::Link {
+                    loc: loc.clone(),
+                    link_target,
+                    source_path,
+                });
                 continue;
             }
 
@@ -6311,52 +6330,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     };
 
-                    if deferred_replaces.remove(loc) || clean_existing_on_none {
-                        clean_stale_package_dir_preserving(
-                            &dest_dir,
-                            loc,
-                            tree_diff_opt.as_deref(),
-                            Some(&written_locations),
-                        );
-                    }
-                    extraction_guard.track_if_new(&dest_dir);
-                    let mat_opts = self.options.git_materialize_options();
-                    if let Err(e) = crate::git::materialize_git_dependency_with_options(
-                        &checkout_dir,
-                        &dest_dir,
-                        &mat_opts,
-                    )
-                    .await
-                    {
-                        if is_opt {
-                            warn!("Failed to materialize optional git dependency '{}': {e}; skipping", loc);
-                            let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
-                            continue;
-                        }
-                        return Err(e);
-                    }
-                    packages_installed += 1;
-                    cache_hits += 1;
-                    written_locations.insert(loc.clone());
-
-                    let pkg_manifest_path = dest_dir.join("package.json");
-                    if pkg_manifest_path.exists() {
-                        if let Ok(m) = Manifest::from_file_readonly(&pkg_manifest_path) {
-                            if m.scripts.contains_key("preinstall")
-                                || m.scripts.contains_key("install")
-                                || m.scripts.contains_key("postinstall")
-                            {
-                                lifecycle_nodes.push(LifecyclePackageNode {
-                                    package_path: loc.clone(),
-                                    disk_path: dest_dir.clone(),
-                                    manifest: m,
-                                    source: PackageSource::Registry,
-                                    dependencies: node.dependencies.keys().cloned().collect(),
-                                    optional: node.flags.optional,
-                                });
-                            }
-                        }
-                    }
+                    deferred_special_entries.push(DeferredSpecialEntry::Git {
+                        loc: loc.clone(),
+                        dest_dir,
+                        checkout_dir,
+                        node: Box::new(node.clone()),
+                    });
                     continue;
                 }
 
@@ -6399,167 +6378,33 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             );
                         }
 
-                        if deferred_replaces.remove(loc) || clean_existing_on_none {
-                            clean_stale_package_dir_preserving(
-                                &dest_dir,
-                                loc,
-                                tree_diff_opt.as_deref(),
-                                Some(&written_locations),
-                            );
-                        } else if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
-                            let _ = rnpm_fs::remove_junction(&dest_dir);
-                        }
-                        extraction_guard.track_if_new(&dest_dir);
-
-                        let writer_cfg = self.writer_cfg_arc_ref();
-                        let extracted = if !computed_integrity.is_empty()
-                            && pack_store.has_package_pack(&computed_integrity)
-                        {
-                            match pack_store.materialize_pack(
-                                &computed_integrity,
-                                &dest_dir,
-                                Some(writer_cfg),
-                            ) {
-                                Ok(_) => Ok(()),
-                                Err(e) => {
-                                    if e.is_pack_corruption() {
-                                        warn!("materialize_pack failed for {computed_integrity}: {e}, purging pack and falling back to tarball extraction");
-                                        let _ = pack_store.purge(&computed_integrity);
-                                        let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
-                                        extract_tarball_direct(
-                                            Cursor::new(&archive_bytes),
-                                            &dest_dir,
-                                            None,
-                                            Some(writer_cfg),
-                                        )
-                                        .map(|_| ())
-                                        .map_err(|e| {
-                                            anyhow!("Failed to extract local archive {}: {e}", loc)
-                                        })
-                                    } else {
-                                        return Err(anyhow!("Failed to materialize pack for {computed_integrity}: {e}"));
-                                    }
-                                }
-                            }
-                        } else {
-                            extract_tarball_direct(
-                                Cursor::new(&archive_bytes),
-                                &dest_dir,
-                                None,
-                                Some(writer_cfg),
-                            )
-                            .map(|_| ())
-                            .map_err(|e| anyhow!("Failed to extract local archive {}: {e}", loc))
-                        };
-                        extracted?;
-
-                        packages_installed += 1;
-                        cache_hits += 1;
-                        written_locations.insert(loc.clone());
-
-                        if let Some(pkg) = lockfile.packages.get_mut(loc) {
-                            if pkg.integrity.is_none() {
-                                pkg.integrity = Some(computed_integrity);
-                            }
-                        }
-
-                        let pkg_manifest_path = dest_dir.join("package.json");
-                        if pkg_manifest_path.exists() {
-                            if let Ok(m) = Manifest::from_file_readonly(&pkg_manifest_path) {
-                                if m.scripts.contains_key("preinstall")
-                                    || m.scripts.contains_key("install")
-                                    || m.scripts.contains_key("postinstall")
-                                    || m.scripts.contains_key("prepare")
-                                {
-                                    lifecycle_nodes.push(LifecyclePackageNode {
-                                        package_path: loc.clone(),
-                                        disk_path: dest_dir.clone(),
-                                        manifest: m,
-                                        source: PackageSource::LocalTarball,
-                                        dependencies: node.dependencies.keys().cloned().collect(),
-                                        optional: node.flags.optional,
-                                    });
-                                }
-                            }
-                        }
+                        deferred_special_entries.push(DeferredSpecialEntry::LocalArchive {
+                            loc: loc.clone(),
+                            dest_dir,
+                            abs_file,
+                            computed_integrity,
+                            node: Box::new(node.clone()),
+                        });
                         continue;
                     } else if is_directory_dependency(&abs_file)
                         && installs_as_copy(self.options.install_links, &link_target_rel(rel_file))
                     {
-                        if deferred_replaces.remove(loc) || clean_existing_on_none {
-                            clean_stale_package_dir_preserving(
-                                &dest_dir,
-                                loc,
-                                tree_diff_opt.as_deref(),
-                                Some(&written_locations),
-                            );
-                        } else if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
-                            let _ = rnpm_fs::remove_junction(&dest_dir);
-                        } else if dest_dir.exists() {
-                            let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
-                        }
-                        extraction_guard.track_if_new(&dest_dir);
-                        copy_packed_directory(&abs_file, &dest_dir)?;
-                        packages_installed += 1;
-                        written_locations.insert(loc.clone());
-                        let clean_rel = link_target_rel(rel_file);
-                        lockfile.insert_package(
-                            loc,
-                            packed_directory_entry(&abs_file, &clean_rel, node),
-                        );
+                        deferred_special_entries.push(DeferredSpecialEntry::LocalDirCopy {
+                            loc: loc.clone(),
+                            dest_dir,
+                            abs_file,
+                            rel_file: rel_file.to_string(),
+                            node: Box::new(node.clone()),
+                        });
                         continue;
                     } else if is_directory_dependency(&abs_file) {
-                        deferred_replaces.remove(loc);
-                        if dest_dir.exists() || rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
-                            let _ = rnpm_fs::remove_junction(&dest_dir);
-                            if dest_dir.exists()
-                                && !rnpm_fs::is_junction(&dest_dir).unwrap_or(false)
-                            {
-                                let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
-                            }
-                        }
-                        if let Some(parent) = dest_dir.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        rnpm_fs::junction::create_directory_link(&dest_dir, &abs_file)
-                            .map_err(|e| anyhow!("Failed to link file dir {}: {e}", loc))?;
-                        packages_installed += 1;
-                        written_locations.insert(loc.clone());
-                        let pkg_manifest_path = abs_file.join("package.json");
-                        if let Ok(m) = Manifest::from_file_readonly(&pkg_manifest_path) {
-                            if m.scripts.contains_key("preinstall")
-                                || m.scripts.contains_key("install")
-                                || m.scripts.contains_key("postinstall")
-                                || m.scripts.contains_key("prepare")
-                            {
-                                lifecycle_nodes.push(LifecyclePackageNode {
-                                    package_path: loc.clone(),
-                                    disk_path: abs_file.clone(),
-                                    manifest: m,
-                                    source: PackageSource::Local,
-                                    dependencies: node.dependencies.keys().cloned().collect(),
-                                    optional: node.flags.optional,
-                                });
-                            }
-                        }
-
-                        let clean_rel = link_target_rel(rel_file);
-                        let clean_rel = clean_rel.as_str();
-                        let link_entry = LockfilePackage {
-                            resolved: Some(clean_rel.to_string()),
-                            link: Some(true),
-                            ..Default::default()
-                        };
-                        lockfile.insert_package(loc, link_entry);
-
-                        // A self link (`"."`) targets the root, which already has an entry.
-
-                        if !clean_rel.is_empty() {
-                            lockfile.insert_package(
-                                clean_rel,
-                                directory_target_entry(&abs_file, clean_rel, node),
-                            );
-                        }
+                        deferred_special_entries.push(DeferredSpecialEntry::LocalDirLink {
+                            loc: loc.clone(),
+                            dest_dir,
+                            abs_file,
+                            rel_file: rel_file.to_string(),
+                            node: Box::new(node.clone()),
+                        });
                         continue;
                     }
                 }
@@ -6805,124 +6650,299 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             missing_downloads = packages_to_download.clone();
         }
 
-        let mut handled_case_removals: HashSet<String> = HashSet::new();
-        if !missing_downloads.is_empty() {
-            const MAX_COMPRESSED_TARBALL_BYTES: usize = 256 * 1024 * 1024;
+        const MAX_COMPRESSED_TARBALL_BYTES: usize = 256 * 1024 * 1024;
+        const MAX_BARRIER_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
-            enum PrefetchedMissingSource {
-                WarmPack,
-                Prefetched(Box<PrefetchedPackage>),
-                Tarball {
-                    bytes: Arc<Vec<u8>>,
-                    was_hit: bool,
-                },
-                SkipOptional,
-                UnlockedExisting,
+        enum PrefetchedMissingSource {
+            WarmPack,
+            Prefetched(Box<PrefetchedPackage>),
+            Tarball {
+                bytes: Arc<Vec<u8>>,
+                was_hit: bool,
+            },
+            CachedOnDisk {
+                was_hit: bool,
+            },
+            SkipOptional,
+            UnlockedExisting,
+        }
+
+        #[inline]
+        fn try_reserve_barrier_budget(
+            used: &std::sync::atomic::AtomicUsize,
+            add: usize,
+            limit: usize,
+        ) -> bool {
+            let mut cur = used.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                let Some(next) = cur.checked_add(add) else {
+                    return false;
+                };
+                if next > limit {
+                    return false;
+                }
+                match used.compare_exchange_weak(
+                    cur,
+                    next,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
             }
+        }
 
-            let has_destructive_targets = clean_existing_on_none
+        let mut prefetched_missing: Vec<Option<PrefetchedMissingSource>> =
+            (0..missing_downloads.len()).map(|_| None).collect();
+
+        // When any missing download or deferred special entry (local archive, git dep, link)
+        // can mutate or replace an existing installed package, complete every required registry
+        // fetch and SRI check in parallel BEFORE touching `node_modules` on disk. Verified
+        // payloads above MAX_BARRIER_MEMORY_BYTES are staged into disk cache / PackStore so
+        // memory stays bounded during large updates.
+        let has_destructive_targets = !missing_downloads.is_empty()
+            && (clean_existing_on_none
+                || !deferred_special_entries.is_empty()
                 || missing_downloads.iter().any(|(loc, _)| {
                     deferred_replaces.contains(loc)
                         || (cfg!(any(windows, target_os = "macos"))
                             && deferred_removals
                                 .iter()
                                 .any(|(rem, _)| rem != loc && rem.eq_ignore_ascii_case(loc)))
-                });
+                }));
 
-            let mut prefetched_missing: Vec<Option<PrefetchedMissingSource>> =
-                (0..missing_downloads.len()).map(|_| None).collect();
+        if has_destructive_targets {
+            let unlocked_packages_pre = self.options.unlocked_packages.clone();
+            let active_sem_pre = Arc::new(tokio::sync::Semaphore::new(48));
+            let barrier_budget = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut fetch_set = tokio::task::JoinSet::new();
 
-            // When any missing download replaces or case-collides with an existing installed
-            // package, complete every required tarball fetch and SRI check in parallel BEFORE
-            // any worker mutates `node_modules` on disk so a sibling 404 or SRI error never
-            // leaves an already-installed package erased or overwritten.
-            if has_destructive_targets {
-                let unlocked_packages_pre = self.options.unlocked_packages.clone();
-                let active_sem_pre = Arc::new(tokio::sync::Semaphore::new(48));
-                let mut fetch_set = tokio::task::JoinSet::new();
+            for (idx, (loc, node)) in missing_downloads.iter().enumerate() {
+                let sem = Arc::clone(&semaphore);
+                let active_sem = Arc::clone(&active_sem_pre);
+                let budget = Arc::clone(&barrier_budget);
+                let cache = self.cache().clone();
+                let pack_store = self.pack_store_arc();
+                let registry_client = self.registry_client().clone();
+                let project_dir = loc_base_dir.clone();
+                let worker_unlocked = unlocked_packages_pre.clone();
+                let offline = self.options.offline;
+                let worker_collector = collector.clone();
+                let loc = loc.clone();
+                let node = node.clone();
+                let prefetched_map = prefetched_tarballs.clone();
 
-                for (idx, (loc, node)) in missing_downloads.iter().enumerate() {
-                    let sem = Arc::clone(&semaphore);
-                    let active_sem = Arc::clone(&active_sem_pre);
-                    let cache = self.cache().clone();
-                    let pack_store = self.pack_store_arc();
-                    let registry_client = self.registry_client().clone();
-                    let project_dir = loc_base_dir.clone();
-                    let worker_unlocked = unlocked_packages_pre.clone();
-                    let offline = self.options.offline;
-                    let worker_collector = collector.clone();
-                    let loc = loc.clone();
-                    let node = node.clone();
-                    let prefetched_map = prefetched_tarballs.clone();
+                fetch_set.spawn(async move {
+                    let _active_permit = Arc::clone(&active_sem)
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                    let dest_dir = project_dir.join(&loc);
 
-                    fetch_set.spawn(async move {
-                        let _active_permit = Arc::clone(&active_sem)
-                            .acquire_owned()
-                            .await
-                            .map_err(|e| anyhow!("{e}"))?;
-                        let dest_dir = project_dir.join(&loc);
-
-                        if let Some(ref integ_str) = node.integrity {
-                            if had_existing_packs
-                                && !integ_str.is_empty()
-                                && pack_store.has_package_pack(integ_str)
-                            {
-                                let ps_check = Arc::clone(&pack_store);
-                                let integ_check = integ_str.clone();
-                                let loc_check = loc.clone();
-                                let pack_ok = tokio::task::spawn_blocking(move || {
-                                    match ps_check.get_package_pack(&integ_check) {
-                                        Ok(Some(_)) => Ok(true),
-                                        Ok(None) => Ok(false),
-                                        Err(e) if e.is_pack_corruption() => {
-                                            let _ = ps_check.purge(&integ_check);
-                                            Ok(false)
-                                        }
-                                        Err(e) => Err(anyhow!(
-                                            "Failed to materialize package {loc_check} from pack: {e}"
-                                        )),
+                    if let Some(ref integ_str) = node.integrity {
+                        if had_existing_packs
+                            && !integ_str.is_empty()
+                            && pack_store.has_package_pack(integ_str)
+                        {
+                            let ps_check = Arc::clone(&pack_store);
+                            let integ_check = integ_str.clone();
+                            let loc_check = loc.clone();
+                            let pack_ok = tokio::task::spawn_blocking(move || {
+                                match ps_check.get_package_pack(&integ_check) {
+                                    Ok(Some(_)) => Ok(true),
+                                    Ok(None) => Ok(false),
+                                    Err(e) if e.is_pack_corruption() => {
+                                        let _ = ps_check.purge(&integ_check);
+                                        Ok(false)
                                     }
-                                })
-                                .await
-                                .map_err(|e| anyhow!("pack precheck worker panicked: {e}"))??;
-                                if pack_ok {
-                                    return Ok::<(usize, PrefetchedMissingSource), anyhow::Error>(
-                                        (idx, PrefetchedMissingSource::WarmPack),
-                                    );
+                                    Err(e) => Err(anyhow!(
+                                        "Failed to materialize package {loc_check} from pack: {e}"
+                                    )),
                                 }
+                            })
+                            .await
+                            .map_err(|e| anyhow!("pack precheck worker panicked: {e}"))??;
+                            if pack_ok {
+                                return Ok::<(usize, PrefetchedMissingSource), anyhow::Error>((
+                                    idx,
+                                    PrefetchedMissingSource::WarmPack,
+                                ));
                             }
                         }
+                    }
 
-                        let resolved_url = node
-                            .resolved
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("Missing resolved URL for package at {loc}"))?
-                            .clone();
+                    let resolved_url = node
+                        .resolved
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("Missing resolved URL for package at {loc}"))?
+                        .clone();
 
-                        let expected_integrity: Option<Integrity> =
-                            if let Some(ref integ_str) = node.integrity {
-                                if !integ_str.is_empty() {
-                                    match integ_str.parse::<Integrity>() {
-                                        Ok(i) => Some(i),
-                                        Err(e) => {
-                                            let location_name = loc
-                                                .strip_prefix("node_modules/")
-                                                .unwrap_or(&loc)
-                                                .rsplit("/node_modules/")
-                                                .next()
-                                                .unwrap_or(&loc);
-                                            if !worker_unlocked.is_empty()
-                                                && !worker_unlocked.contains(location_name)
-                                                && dest_dir.join("package.json").exists()
-                                            {
-                                                return Ok((
-                                                    idx,
-                                                    PrefetchedMissingSource::UnlockedExisting,
-                                                ));
-                                            }
+                    let expected_integrity: Option<Integrity> =
+                        if let Some(ref integ_str) = node.integrity {
+                            if !integ_str.is_empty() {
+                                match integ_str.parse::<Integrity>() {
+                                    Ok(i) => Some(i),
+                                    Err(e) => {
+                                        let location_name = loc
+                                            .strip_prefix("node_modules/")
+                                            .unwrap_or(&loc)
+                                            .rsplit("/node_modules/")
+                                            .next()
+                                            .unwrap_or(&loc);
+                                        if !worker_unlocked.is_empty()
+                                            && !worker_unlocked.contains(location_name)
+                                            && dest_dir.join("package.json").exists()
+                                        {
+                                            return Ok((
+                                                idx,
+                                                PrefetchedMissingSource::UnlockedExisting,
+                                            ));
+                                        }
+                                        if node.flags.optional {
+                                            warn!(
+                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Invalid integrity for {}: {}",
+                                                loc, e
+                                            );
+                                            return Ok((
+                                                idx,
+                                                PrefetchedMissingSource::SkipOptional,
+                                            ));
+                                        }
+                                        return Err(anyhow!(
+                                            "Invalid integrity string for {loc}: {e}"
+                                        ));
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                    let t_fetch = std::time::Instant::now();
+                    let prefetched_handle = (!offline && !had_cached_blobs)
+                        .then(|| {
+                            prefetched_map.as_ref().and_then(|m| {
+                                m.lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&resolved_url)
+                            })
+                        })
+                        .flatten();
+                    if let Some(pf_handle) = prefetched_handle {
+                        if let Ok(Ok(pf)) = pf_handle.await {
+                            if node.integrity.as_deref() == Some(pf.integrity.as_str()) {
+                                worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
+                                let decoded_bytes: usize =
+                                    pf.decoded.files.iter().map(|f| f.data.len()).sum();
+                                if try_reserve_barrier_budget(
+                                    &budget,
+                                    decoded_bytes,
+                                    MAX_BARRIER_MEMORY_BYTES,
+                                ) {
+                                    return Ok((
+                                        idx,
+                                        PrefetchedMissingSource::Prefetched(Box::new(pf)),
+                                    ));
+                                }
+                                let ps_spill = Arc::clone(&pack_store);
+                                let integ_spill = pf.integrity.clone();
+                                let stage_base = pf.stage_base_v.clone();
+                                let decoded_spill = Arc::clone(&pf.decoded);
+                                let spilled = tokio::task::spawn_blocking(move || {
+                                    ps_spill
+                                        .put_decoded_package_uncached(
+                                            &integ_spill,
+                                            &stage_base,
+                                            &decoded_spill,
+                                            false,
+                                        )
+                                        .is_ok()
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if spilled {
+                                    return Ok((idx, PrefetchedMissingSource::WarmPack));
+                                }
+                                return Ok((
+                                    idx,
+                                    PrefetchedMissingSource::Prefetched(Box::new(pf)),
+                                ));
+                            }
+                        }
+                    }
+
+                    let cached_blob = had_cached_blobs
+                        .then(|| {
+                            cache
+                                .get_by_integrity(expected_integrity.as_ref()?)
+                                .ok()
+                                .flatten()
+                        })
+                        .flatten();
+                    let cached_url = if cached_blob.is_none() && had_cached_indices {
+                        let started = std::time::Instant::now();
+                        let result = cached_tarball_by_url(
+                            &cache,
+                            &resolved_url,
+                            expected_integrity.as_ref(),
+                        );
+                        if !matches!(result, CachedTarball::Miss) {
+                            worker_collector.record_phase(Phase::Verify, started.elapsed());
+                        }
+                        result
+                    } else {
+                        CachedTarball::Miss
+                    };
+                    let (bytes_arc, was_hit) = match (cached_blob, cached_url) {
+                        (Some(data), _) => (Arc::new(data), true),
+                        (None, CachedTarball::Hit(data)) => {
+                            debug!("Cache hit for {}", resolved_url);
+                            (Arc::new(data), true)
+                        }
+                        (None, miss) => {
+                            if matches!(miss, CachedTarball::Invalid) {
+                                debug!(
+                                    "Cached blob for {} failed integrity, purging and re-fetching",
+                                    resolved_url
+                                );
+                                let _ = cache.purge_key(&resolved_url);
+                                if offline {
+                                    if node.flags.optional {
+                                        return Ok((idx, PrefetchedMissingSource::SkipOptional));
+                                    }
+                                    return Err(anyhow!(
+                                        "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {loc}"
+                                    ));
+                                }
+                            } else if offline {
+                                if node.flags.optional {
+                                    warn!(
+                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {} not found in local cache (--offline)",
+                                        loc
+                                    );
+                                    return Ok((idx, PrefetchedMissingSource::SkipOptional));
+                                }
+                                return Err(anyhow!(
+                                    "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
+                                ));
+                            } else {
+                                info!("Downloading {}", resolved_url);
+                            }
+                            let _io_permit = sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
+                            let dl_res =
+                                registry_client.download_tarball_bytes(&resolved_url).await;
+                            drop(_io_permit);
+                            match dl_res {
+                                Ok(dl_bytes) => {
+                                    let t_v = std::time::Instant::now();
+                                    if let Some(ref exp) = expected_integrity {
+                                        if let Err(e) = exp.verify(&dl_bytes) {
                                             if node.flags.optional {
                                                 warn!(
-                                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Invalid integrity for {}: {}",
+                                                    "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {}: {}",
                                                     loc, e
                                                 );
                                                 return Ok((
@@ -6931,191 +6951,400 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                                 ));
                                             }
                                             return Err(anyhow!(
-                                                "Invalid integrity string for {loc}: {e}"
+                                                "Integrity verification failed for {loc}: {e}"
                                             ));
                                         }
                                     }
-                                } else {
-                                    None
+                                    worker_collector.record_phase(Phase::Verify, t_v.elapsed());
+                                    (Arc::new(dl_bytes), false)
                                 }
-                            } else {
-                                None
-                            };
-
-                        let t_fetch = std::time::Instant::now();
-                        let prefetched_handle = (!offline && !had_cached_blobs)
-                            .then(|| {
-                                prefetched_map.as_ref().and_then(|m| {
-                                    m.lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .remove(&resolved_url)
-                                })
-                            })
-                            .flatten();
-                        if let Some(pf_handle) = prefetched_handle {
-                            if let Ok(Ok(pf)) = pf_handle.await {
-                                if node.integrity.as_deref() == Some(pf.integrity.as_str()) {
-                                    worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
-                                    return Ok((
-                                        idx,
-                                        PrefetchedMissingSource::Prefetched(Box::new(pf)),
-                                    ));
-                                }
-                            }
-                        }
-
-                        let cached_blob = had_cached_blobs
-                            .then(|| {
-                                cache
-                                    .get_by_integrity(expected_integrity.as_ref()?)
-                                    .ok()
-                                    .flatten()
-                            })
-                            .flatten();
-                        let cached_url = if cached_blob.is_none() && had_cached_indices {
-                            let started = std::time::Instant::now();
-                            let result = cached_tarball_by_url(
-                                &cache,
-                                &resolved_url,
-                                expected_integrity.as_ref(),
-                            );
-                            if !matches!(result, CachedTarball::Miss) {
-                                worker_collector.record_phase(Phase::Verify, started.elapsed());
-                            }
-                            result
-                        } else {
-                            CachedTarball::Miss
-                        };
-                        let (bytes_arc, was_hit) = match (cached_blob, cached_url) {
-                            (Some(data), _) => (Arc::new(data), true),
-                            (None, CachedTarball::Hit(data)) => {
-                                debug!("Cache hit for {}", resolved_url);
-                                (Arc::new(data), true)
-                            }
-                            (None, miss) => {
-                                if matches!(miss, CachedTarball::Invalid) {
-                                    debug!(
-                                        "Cached blob for {} failed integrity, purging and re-fetching",
-                                        resolved_url
-                                    );
-                                    let _ = cache.purge_key(&resolved_url);
-                                    if offline {
-                                        if node.flags.optional {
-                                            return Ok((
-                                                idx,
-                                                PrefetchedMissingSource::SkipOptional,
-                                            ));
-                                        }
-                                        return Err(anyhow!(
-                                            "npm error code EINTEGRITY\nnpm error Integrity verification failed for cached package {loc}"
-                                        ));
-                                    }
-                                } else if offline {
+                                Err(e) => {
                                     if node.flags.optional {
                                         warn!(
-                                            "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Package {} not found in local cache (--offline)",
-                                            loc
+                                            "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
+                                            resolved_url, e
                                         );
                                         return Ok((idx, PrefetchedMissingSource::SkipOptional));
                                     }
                                     return Err(anyhow!(
-                                        "npm error code ENOTCACHED\nnpm error request to {resolved_url} failed: cache mode is 'only-if-cached' but no cached response is available."
+                                        "Failed to download tarball from {resolved_url}: {e}"
                                     ));
-                                } else {
-                                    info!("Downloading {}", resolved_url);
-                                }
-                                let _io_permit =
-                                    sem.acquire().await.map_err(|e| anyhow!("{e}"))?;
-                                let dl_res =
-                                    registry_client.download_tarball_bytes(&resolved_url).await;
-                                drop(_io_permit);
-                                match dl_res {
-                                    Ok(dl_bytes) => {
-                                        let t_v = std::time::Instant::now();
-                                        if let Some(ref exp) = expected_integrity {
-                                            if let Err(e) = exp.verify(&dl_bytes) {
-                                                if node.flags.optional {
-                                                    warn!(
-                                                        "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Integrity verification failed for {}: {}",
-                                                        loc, e
-                                                    );
-                                                    return Ok((
-                                                        idx,
-                                                        PrefetchedMissingSource::SkipOptional,
-                                                    ));
-                                                }
-                                                return Err(anyhow!(
-                                                    "Integrity verification failed for {loc}: {e}"
-                                                ));
-                                            }
-                                        }
-                                        worker_collector.record_phase(Phase::Verify, t_v.elapsed());
-                                        (Arc::new(dl_bytes), false)
-                                    }
-                                    Err(e) => {
-                                        if node.flags.optional {
-                                            warn!(
-                                                "npm warn optional SKIPPING OPTIONAL DEPENDENCY: Failed to download tarball from {}: {}",
-                                                resolved_url, e
-                                            );
-                                            return Ok((
-                                                idx,
-                                                PrefetchedMissingSource::SkipOptional,
-                                            ));
-                                        }
-                                        return Err(anyhow!(
-                                            "Failed to download tarball from {resolved_url}: {e}"
-                                        ));
-                                    }
                                 }
                             }
-                        };
-                        worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
-
-                        if bytes_arc.len() > MAX_COMPRESSED_TARBALL_BYTES {
-                            return Err(anyhow!(
-                                "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
-                                loc,
-                                MAX_COMPRESSED_TARBALL_BYTES
-                            ));
                         }
+                    };
+                    worker_collector.record_phase(Phase::Fetch, t_fetch.elapsed());
 
-                        Ok((
+                    if bytes_arc.len() > MAX_COMPRESSED_TARBALL_BYTES {
+                        return Err(anyhow!(
+                            "Tarball for {} exceeds maximum allowed compressed size of {} bytes",
+                            loc,
+                            MAX_COMPRESSED_TARBALL_BYTES
+                        ));
+                    }
+
+                    if try_reserve_barrier_budget(
+                        &budget,
+                        bytes_arc.len(),
+                        MAX_BARRIER_MEMORY_BYTES,
+                    ) {
+                        return Ok((
                             idx,
                             PrefetchedMissingSource::Tarball {
                                 bytes: bytes_arc,
                                 was_hit,
                             },
-                        ))
-                    });
-                }
-
-                let mut prefetch_err: Option<anyhow::Error> = None;
-                while let Some(res) = fetch_set.join_next().await {
-                    match res {
-                        Ok(Ok((idx, source))) => {
-                            prefetched_missing[idx] = Some(source);
-                        }
-                        Ok(Err(e)) => {
-                            if prefetch_err.is_none() {
-                                prefetch_err = Some(e);
-                                fetch_set.abort_all();
-                            }
-                        }
-                        Err(e) if !e.is_cancelled() => {
-                            if prefetch_err.is_none() {
-                                prefetch_err = Some(anyhow!("Tarball prefetch worker panicked: {e}"));
-                                fetch_set.abort_all();
-                            }
-                        }
-                        Err(_) => {}
+                        ));
                     }
-                }
-                if let Some(e) = prefetch_err {
-                    return Err(e);
-                }
+                    if was_hit {
+                        return Ok((idx, PrefetchedMissingSource::CachedOnDisk { was_hit: true }));
+                    }
+                    let cache_spill = cache.clone();
+                    let url_spill = resolved_url.clone();
+                    let bytes_spill = Arc::clone(&bytes_arc);
+                    let exp_spill = expected_integrity.clone();
+                    let spilled = tokio::task::spawn_blocking(move || {
+                        if let (Some(exp), Some(hex)) = (
+                            exp_spill.as_ref(),
+                            exp_spill.as_ref().and_then(single_sha512_hex),
+                        ) {
+                            cache_spill
+                                .put_verified_blob_and_index(
+                                    &url_spill,
+                                    &bytes_spill,
+                                    &exp.to_string(),
+                                    &hex,
+                                )
+                                .is_ok()
+                        } else {
+                            cache_spill
+                                .put_with_integrity(
+                                    &url_spill,
+                                    &bytes_spill,
+                                    exp_spill.as_ref(),
+                                    None,
+                                )
+                                .is_ok()
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if spilled {
+                        return Ok((
+                            idx,
+                            PrefetchedMissingSource::CachedOnDisk { was_hit: false },
+                        ));
+                    }
+
+                    Ok((
+                        idx,
+                        PrefetchedMissingSource::Tarball {
+                            bytes: bytes_arc,
+                            was_hit,
+                        },
+                    ))
+                });
             }
 
+            let mut prefetch_err: Option<anyhow::Error> = None;
+            while let Some(res) = fetch_set.join_next().await {
+                match res {
+                    Ok(Ok((idx, source))) => {
+                        prefetched_missing[idx] = Some(source);
+                    }
+                    Ok(Err(e)) => {
+                        if prefetch_err.is_none() {
+                            prefetch_err = Some(e);
+                            fetch_set.abort_all();
+                        }
+                    }
+                    Err(e) if !e.is_cancelled() => {
+                        if prefetch_err.is_none() {
+                            prefetch_err = Some(anyhow!("Tarball prefetch worker panicked: {e}"));
+                            fetch_set.abort_all();
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Some(e) = prefetch_err {
+                return Err(e);
+            }
+        }
+
+        // Apply deferred links, Git packages, local archives, and local directory dependencies
+        // now that all required registry fetches and integrity checks have passed.
+        for entry in deferred_special_entries {
+            match entry {
+                DeferredSpecialEntry::Link {
+                    loc,
+                    link_target,
+                    source_path,
+                } => {
+                    deferred_replaces.remove(&loc);
+                    if let Some(parent) = link_target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    if link_target.exists() || rnpm_fs::is_junction(&link_target).unwrap_or(false) {
+                        let _ = rnpm_fs::remove_junction(&link_target);
+                        if link_target.exists()
+                            && !rnpm_fs::is_junction(&link_target).unwrap_or(false)
+                        {
+                            let _ = rnpm_fs::remove_dir_all_safe(&link_target);
+                        }
+                    }
+                    rnpm_fs::create_junction(&link_target, &source_path).map_err(|e| {
+                        anyhow!(
+                            "Failed to link package at '{}' -> '{}': {e}",
+                            link_target.display(),
+                            source_path.display()
+                        )
+                    })?;
+                    packages_installed += 1;
+                    written_locations.insert(loc);
+                }
+                DeferredSpecialEntry::Git {
+                    loc,
+                    dest_dir,
+                    checkout_dir,
+                    node,
+                } => {
+                    let is_opt = node.flags.optional || node.flags.dev_optional;
+                    if deferred_replaces.remove(&loc) || clean_existing_on_none {
+                        clean_stale_package_dir_preserving(
+                            &dest_dir,
+                            &loc,
+                            tree_diff_opt.as_deref(),
+                            Some(&written_locations),
+                        );
+                    }
+                    extraction_guard.track_if_new(&dest_dir);
+                    let mat_opts = self.options.git_materialize_options();
+                    if let Err(e) = crate::git::materialize_git_dependency_with_options(
+                        &checkout_dir,
+                        &dest_dir,
+                        &mat_opts,
+                    )
+                    .await
+                    {
+                        if is_opt {
+                            warn!(
+                                "Failed to materialize optional git dependency '{}': {e}; skipping",
+                                loc
+                            );
+                            let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    packages_installed += 1;
+                    cache_hits += 1;
+                    written_locations.insert(loc.clone());
+
+                    let pkg_manifest_path = dest_dir.join("package.json");
+                    if pkg_manifest_path.exists() {
+                        if let Ok(m) = Manifest::from_file_readonly(&pkg_manifest_path) {
+                            if m.scripts.contains_key("preinstall")
+                                || m.scripts.contains_key("install")
+                                || m.scripts.contains_key("postinstall")
+                            {
+                                lifecycle_nodes.push(LifecyclePackageNode {
+                                    package_path: loc,
+                                    disk_path: dest_dir,
+                                    manifest: m,
+                                    source: PackageSource::Registry,
+                                    dependencies: node.dependencies.keys().cloned().collect(),
+                                    optional: node.flags.optional,
+                                });
+                            }
+                        }
+                    }
+                }
+                DeferredSpecialEntry::LocalArchive {
+                    loc,
+                    dest_dir,
+                    abs_file,
+                    computed_integrity,
+                    node,
+                } => {
+                    if deferred_replaces.remove(&loc) || clean_existing_on_none {
+                        clean_stale_package_dir_preserving(
+                            &dest_dir,
+                            &loc,
+                            tree_diff_opt.as_deref(),
+                            Some(&written_locations),
+                        );
+                    } else if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
+                        let _ = rnpm_fs::remove_junction(&dest_dir);
+                    }
+                    extraction_guard.track_if_new(&dest_dir);
+
+                    let pack_store = self.pack_store();
+                    let writer_cfg = self.writer_cfg_arc_ref();
+                    let extracted = if !computed_integrity.is_empty()
+                        && pack_store.has_package_pack(&computed_integrity)
+                    {
+                        match pack_store.materialize_pack(
+                            &computed_integrity,
+                            &dest_dir,
+                            Some(writer_cfg),
+                        ) {
+                            Ok(_) => Ok(()),
+                            Err(e) => {
+                                if e.is_pack_corruption() {
+                                    warn!("materialize_pack failed for {computed_integrity}: {e}, purging pack and falling back to tarball extraction");
+                                    let _ = pack_store.purge(&computed_integrity);
+                                    let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
+                                    let archive_bytes = std::fs::read(&abs_file)?;
+                                    extract_tarball_direct(
+                                        Cursor::new(&archive_bytes),
+                                        &dest_dir,
+                                        None,
+                                        Some(writer_cfg),
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|e| {
+                                        anyhow!("Failed to extract local archive {}: {e}", loc)
+                                    })
+                                } else {
+                                    return Err(anyhow!(
+                                        "Failed to materialize pack for {computed_integrity}: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        let archive_bytes = std::fs::read(&abs_file)?;
+                        extract_tarball_direct(
+                            Cursor::new(&archive_bytes),
+                            &dest_dir,
+                            None,
+                            Some(writer_cfg),
+                        )
+                        .map(|_| ())
+                        .map_err(|e| anyhow!("Failed to extract local archive {}: {e}", loc))
+                    };
+                    extracted?;
+
+                    packages_installed += 1;
+                    cache_hits += 1;
+                    written_locations.insert(loc.clone());
+
+                    if let Some(pkg) = lockfile.packages.get_mut(&loc) {
+                        if pkg.integrity.is_none() {
+                            pkg.integrity = Some(computed_integrity);
+                        }
+                    }
+
+                    let pkg_manifest_path = dest_dir.join("package.json");
+                    if pkg_manifest_path.exists() {
+                        if let Ok(m) = Manifest::from_file_readonly(&pkg_manifest_path) {
+                            if m.scripts.contains_key("preinstall")
+                                || m.scripts.contains_key("install")
+                                || m.scripts.contains_key("postinstall")
+                                || m.scripts.contains_key("prepare")
+                            {
+                                lifecycle_nodes.push(LifecyclePackageNode {
+                                    package_path: loc,
+                                    disk_path: dest_dir,
+                                    manifest: m,
+                                    source: PackageSource::LocalTarball,
+                                    dependencies: node.dependencies.keys().cloned().collect(),
+                                    optional: node.flags.optional,
+                                });
+                            }
+                        }
+                    }
+                }
+                DeferredSpecialEntry::LocalDirCopy {
+                    loc,
+                    dest_dir,
+                    abs_file,
+                    rel_file,
+                    node,
+                } => {
+                    if deferred_replaces.remove(&loc) || clean_existing_on_none {
+                        clean_stale_package_dir_preserving(
+                            &dest_dir,
+                            &loc,
+                            tree_diff_opt.as_deref(),
+                            Some(&written_locations),
+                        );
+                    } else if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
+                        let _ = rnpm_fs::remove_junction(&dest_dir);
+                    } else if dest_dir.exists() {
+                        let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
+                    }
+                    extraction_guard.track_if_new(&dest_dir);
+                    copy_packed_directory(&abs_file, &dest_dir)?;
+                    packages_installed += 1;
+                    written_locations.insert(loc.clone());
+                    let clean_rel = link_target_rel(&rel_file);
+                    lockfile.insert_package(
+                        &loc,
+                        packed_directory_entry(&abs_file, &clean_rel, &node),
+                    );
+                }
+                DeferredSpecialEntry::LocalDirLink {
+                    loc,
+                    dest_dir,
+                    abs_file,
+                    rel_file,
+                    node,
+                } => {
+                    deferred_replaces.remove(&loc);
+                    if dest_dir.exists() || rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
+                        let _ = rnpm_fs::remove_junction(&dest_dir);
+                        if dest_dir.exists() && !rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
+                            let _ = rnpm_fs::remove_dir_all_safe(&dest_dir);
+                        }
+                    }
+                    if let Some(parent) = dest_dir.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    rnpm_fs::junction::create_directory_link(&dest_dir, &abs_file)
+                        .map_err(|e| anyhow!("Failed to link file dir {}: {e}", loc))?;
+                    packages_installed += 1;
+                    written_locations.insert(loc.clone());
+                    let pkg_manifest_path = abs_file.join("package.json");
+                    if let Ok(m) = Manifest::from_file_readonly(&pkg_manifest_path) {
+                        if m.scripts.contains_key("preinstall")
+                            || m.scripts.contains_key("install")
+                            || m.scripts.contains_key("postinstall")
+                            || m.scripts.contains_key("prepare")
+                        {
+                            lifecycle_nodes.push(LifecyclePackageNode {
+                                package_path: loc.clone(),
+                                disk_path: abs_file.clone(),
+                                manifest: m,
+                                source: PackageSource::Local,
+                                dependencies: node.dependencies.keys().cloned().collect(),
+                                optional: node.flags.optional,
+                            });
+                        }
+                    }
+
+                    let clean_rel = link_target_rel(&rel_file);
+                    let clean_rel = clean_rel.as_str();
+                    let link_entry = LockfilePackage {
+                        resolved: Some(clean_rel.to_string()),
+                        link: Some(true),
+                        ..Default::default()
+                    };
+                    lockfile.insert_package(&loc, link_entry);
+
+                    if !clean_rel.is_empty() {
+                        lockfile.insert_package(
+                            clean_rel,
+                            directory_target_entry(&abs_file, clean_rel, &node),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut handled_case_removals: HashSet<String> = HashSet::new();
+        if !missing_downloads.is_empty() {
             let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
             // Pre-create only `node_modules`, `.bin`, and unique parent directories (e.g. `@scope`)
             // before spawning downloads so HTTP tarball fetches begin immediately instead of
@@ -7284,11 +7513,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let dest_dir = project_dir.join(&loc);
 
                         // Warm Pack Store fast path: if package pack already exists, materialize without downloading/parsing.
-                        let try_warm_pack = prefetched_source.is_none()
-                            || matches!(prefetched_source, Some(PrefetchedMissingSource::WarmPack));
+                        let spilled_warm_pack =
+                            matches!(prefetched_source, Some(PrefetchedMissingSource::WarmPack));
+                        let try_warm_pack = prefetched_source.is_none() || spilled_warm_pack;
                         if try_warm_pack {
                         if let Some(ref integ_str) = node.integrity {
-                            if had_existing_packs
+                            if (had_existing_packs || spilled_warm_pack)
                                 && !integ_str.is_empty()
                                 && pack_store.has_package_pack(integ_str)
                             {
@@ -7512,7 +7742,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     } else if matches!(
                         prefetched_source,
-                        Some(PrefetchedMissingSource::Tarball { .. })
+                        Some(
+                            PrefetchedMissingSource::Tarball { .. }
+                                | PrefetchedMissingSource::CachedOnDisk { .. }
+                        )
                     ) {
                         None
                     } else {
@@ -7804,13 +8037,39 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             }
                     }
 
-                    let (bytes_arc, was_hit) = if let Some(PrefetchedMissingSource::Tarball {
-                        bytes,
-                        was_hit,
-                    }) = prefetched_source.take()
-                    {
-                        (bytes, was_hit)
-                    } else {
+                    let (bytes_arc, was_hit, already_persisted_in_cache) =
+                        if let Some(PrefetchedMissingSource::Tarball { bytes, was_hit }) =
+                            prefetched_source.take()
+                        {
+                            (bytes, was_hit, was_hit)
+                        } else if let Some(PrefetchedMissingSource::CachedOnDisk {
+                            was_hit: orig_was_hit,
+                        }) = prefetched_source.take()
+                        {
+                            let staged_blob = expected_integrity
+                                .as_ref()
+                                .and_then(|exp| cache.get_by_integrity(exp).ok().flatten());
+                            let staged_url = if staged_blob.is_none() {
+                                cached_tarball_by_url(
+                                    &cache,
+                                    &resolved_url,
+                                    expected_integrity.as_ref(),
+                                )
+                            } else {
+                                CachedTarball::Miss
+                            };
+                            match (staged_blob, staged_url) {
+                                (Some(data), _) => (Arc::new(data), orig_was_hit, true),
+                                (None, CachedTarball::Hit(data)) => {
+                                    (Arc::new(data), orig_was_hit, true)
+                                }
+                                _ => {
+                                    return Err(anyhow!(
+                                        "Staged cache payload missing for {loc} ({resolved_url})"
+                                    ));
+                                }
+                            }
+                        } else {
                     let cached_blob = had_cached_blobs
                         .then(|| cache.get_by_integrity(expected_integrity.as_ref()?).ok().flatten())
                         .flatten();
@@ -7905,10 +8164,10 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             MAX_COMPRESSED_TARBALL_BYTES
                         ));
                     }
-                    (bytes_arc, was_hit)
+                    (bytes_arc, was_hit, was_hit)
                     };
 
-                    let cache_persist = (!was_hit).then(|| {
+                    let cache_persist = (!already_persisted_in_cache).then(|| {
                         (
                             Arc::clone(&bytes_arc),
                             cache.clone(),

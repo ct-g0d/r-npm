@@ -209,7 +209,7 @@ fn clean_trash_in_dir(parent: &Path) {
 }
 
 fn parse_staging_owner_pid(name: &str) -> Option<u32> {
-    let (_, after) = name.split_once(".tmp-p")?;
+    let (_, after) = name.rsplit_once(".tmp-p")?;
     let digits = after.split('-').next()?;
     if digits.is_empty() {
         return None;
@@ -270,14 +270,19 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
+/// Returns `true` when `name` is a `.store` staging directory owned by a currently live process
+/// and therefore must not be deleted by concurrent cleanup or store sweeps.
+pub fn is_live_store_staging_name(name: &str) -> bool {
+    name.starts_with('.')
+        && name.contains(".tmp-")
+        && parse_staging_owner_pid(name).is_some_and(is_process_alive)
+}
+
 fn should_clean_store_staging_entry(name: &str) -> bool {
     if !name.starts_with('.') || !name.contains(".tmp-") {
         return false;
     }
-    if let Some(pid) = parse_staging_owner_pid(name) {
-        return !is_process_alive(pid);
-    }
-    true
+    !is_live_store_staging_name(name)
 }
 
 /// Removes interrupted `.store` staging temporary directories (`.*.tmp-*`) left behind by

@@ -2227,23 +2227,53 @@ impl PackStore {
                 return Err(e);
             }
             drop(f);
-            if let Err(e) = fs::rename(&tmp_path, cas_path) {
-                if let Ok(meta) = fs::symlink_metadata(cas_path) {
-                    let mut perms = meta.permissions();
-                    if perms.readonly() {
-                        perms.set_readonly(false);
-                        let _ = fs::set_permissions(cas_path, perms);
+            let mut last_err: Option<std::io::Error> = None;
+            let mut renamed = false;
+            for attempt in 0..4u32 {
+                match fs::rename(&tmp_path, cas_path) {
+                    Ok(()) => {
+                        renamed = true;
+                        break;
+                    }
+                    Err(e) => {
+                        if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
+                            if sz == data.len() as u64
+                                && crate::storage::read_file_with_retries(cas_path)
+                                    .is_ok_and(|existing| existing == data)
+                            {
+                                let _ = fs::remove_file(&tmp_path);
+                                return Ok(mt);
+                            }
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(cas_path) {
+                            let mut perms = meta.permissions();
+                            if perms.readonly() {
+                                perms.set_readonly(false);
+                                let _ = fs::set_permissions(cas_path, perms);
+                            }
+                        }
+                        last_err = Some(e);
+                        if attempt < 3 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                1u64 << attempt,
+                            ));
+                        }
                     }
                 }
-                let _ = fs::remove_file(cas_path);
-                if let Err(e2) = fs::rename(&tmp_path, cas_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(if e2.kind() != std::io::ErrorKind::NotFound {
-                        e2
-                    } else {
-                        e
-                    });
+            }
+            if !renamed {
+                let _ = fs::remove_file(&tmp_path);
+                if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
+                    if sz == data.len() as u64
+                        && crate::storage::read_file_with_retries(cas_path)
+                            .is_ok_and(|existing| existing == data)
+                    {
+                        return Ok(mt);
+                    }
                 }
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::other("atomic CAS replacement failed")
+                }));
             }
             Ok(fast_size_and_mtime_wide(wide_cas).and_then(|(_, mt)| mt))
         }

@@ -2712,13 +2712,19 @@ impl crate::Installer {
                         .flatten()
                         .flatten()
                     {
-                        let rel = format!("{name}/{}", child.file_name().to_string_lossy());
+                        let child_name = child.file_name().to_string_lossy().to_string();
+                        if crate::trash::is_live_store_staging_name(&child_name) {
+                            continue;
+                        }
+                        let rel = format!("{name}/{child_name}");
                         if !store_dirs.contains(&fs_path_key(&rel)) {
                             remove(&child.path());
                         }
                     }
                     let _ = std::fs::remove_dir(&entry_path_v);
-                } else if !store_dirs.contains(&fs_path_key(&name)) {
+                } else if !crate::trash::is_live_store_staging_name(&name)
+                    && !store_dirs.contains(&fs_path_key(&name))
+                {
                     remove(&entry.path());
                 }
             }

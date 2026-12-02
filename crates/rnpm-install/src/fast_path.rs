@@ -17,6 +17,37 @@ use tracing::{debug, warn};
 use crate::linked::InstallStrategy;
 use crate::InstallOptions;
 
+/// On Windows and macOS, confirms a case-folded directory match actually resolves via the OS
+/// filesystem to the selected candidate directory. Prevents certifying the wrong entry on
+/// case-sensitive APFS or per-directory case-sensitive NTFS volumes.
+#[cfg(any(windows, target_os = "macos"))]
+fn case_folded_path_resolves_to(
+    project_dir: &Path,
+    requested_rel: &str,
+    candidate_path: &Path,
+) -> bool {
+    let requested_path = project_dir.join(requested_rel);
+    let Ok(req_meta) = std::fs::symlink_metadata(&requested_path) else {
+        return false;
+    };
+    let Ok(cand_meta) = std::fs::symlink_metadata(candidate_path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        req_meta.dev() == cand_meta.dev() && req_meta.ino() == cand_meta.ino()
+    }
+    #[cfg(windows)]
+    {
+        req_meta.file_type() == cand_meta.file_type()
+            && std::fs::canonicalize(&requested_path)
+                .ok()
+                .zip(std::fs::canonicalize(candidate_path).ok())
+                .is_none_or(|(a, b)| a == b)
+    }
+}
+
 /// Calculate deterministic fingerprint hash of all install inputs:
 /// - Root `package.json`
 /// - Workspace manifests if in monorepo
@@ -1021,13 +1052,14 @@ fn validate_hidden_lockfile_loaded_inner(
             let disk_pkg = disk_pkg.or_else(|| {
                 get_disk_packages_lower()
                     .get(&normalized_key.to_ascii_lowercase())
-                    .filter(|_| {
-                        // On case-sensitive volumes (e.g. case-sensitive APFS on macOS or
-                        // per-dir case-sensitive NTFS on Windows), only accept a case-folded
-                        // match if the OS actually resolves the requested casing.
-                        std::fs::symlink_metadata(project_dir.join(normalized_key.as_ref())).is_ok()
-                    })
                     .and_then(|k| disk_packages.get(k))
+                    .filter(|entry| {
+                        case_folded_path_resolves_to(
+                            project_dir,
+                            normalized_key.as_ref(),
+                            &entry.path,
+                        )
+                    })
             });
 
             if let Some(entry) = disk_pkg {
@@ -3518,7 +3550,14 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
             let found = found.or_else(|| {
                 disk_top_dirs
                     .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(rel_name))
+                    .find(|(k, (pkg_path, _, _))| {
+                        k.eq_ignore_ascii_case(rel_name)
+                            && case_folded_path_resolves_to(
+                                project_dir,
+                                normalized_key.as_ref(),
+                                pkg_path,
+                            )
+                    })
                     .map(|(k, v)| (k.clone(), v))
             });
             let Some((disk_rel_name, (pkg_path, is_sym, dir_mtime_cached))) = found else {
