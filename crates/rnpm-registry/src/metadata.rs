@@ -185,6 +185,7 @@ where
     deserializer.deserialize_any(VersionsVisitor {
         mode,
         root_name: None,
+        validation: None,
     })
 }
 
@@ -563,6 +564,168 @@ fn fast_http_tarball_origin_end(s: &str) -> Option<usize> {
     }
 }
 
+#[inline]
+fn validate_name_and_dist_tags(
+    name: &str,
+    dist_tags: &HashMap<String, String>,
+) -> Result<(), RegistryError> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err(RegistryError::MalformedMetadata(
+            "Package name is empty".into(),
+        ));
+    }
+
+    if contains_crlf(name) {
+        return Err(RegistryError::MalformedMetadata(format!(
+            "Package name contains forbidden CR/LF characters: {name:?}"
+        )));
+    }
+
+    for (tag_name, tag_ver) in dist_tags {
+        if contains_crlf(tag_name) {
+            return Err(RegistryError::MalformedMetadata(format!(
+                "dist-tag name contains forbidden CR/LF characters: {tag_name:?}"
+            )));
+        }
+        if contains_crlf(tag_ver) {
+            return Err(RegistryError::MalformedMetadata(format!(
+                "dist-tag version target for '{tag_name}' contains forbidden CR/LF characters: {tag_ver:?}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+#[cold]
+fn validate_tarball_url_slow(ver_key: &str, tarball: &str) -> Result<(), RegistryError> {
+    if contains_crlf(tarball) {
+        return Err(RegistryError::MalformedMetadata(format!(
+            "Version '{ver_key}' tarball URL contains forbidden CR/LF characters: {tarball:?}"
+        )));
+    }
+    match Url::parse(tarball) {
+        Ok(parsed_tarball) => {
+            let scheme = parsed_tarball.scheme();
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return Err(RegistryError::MalformedMetadata(format!(
+                    "Version '{ver_key}' tarball URL has forbidden scheme '{}' (only http and https are allowed): {tarball}",
+                    scheme.to_ascii_lowercase()
+                )));
+            }
+            Ok(())
+        }
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            let lower = tarball.to_ascii_lowercase();
+            if lower.starts_with("file:")
+                || lower.starts_with("data:")
+                || lower.starts_with("javascript:")
+            {
+                return Err(RegistryError::MalformedMetadata(format!(
+                    "Version '{ver_key}' tarball URL has forbidden scheme: {tarball}"
+                )));
+            }
+            Ok(())
+        }
+        Err(e) => Err(RegistryError::MalformedMetadata(format!(
+            "Version '{ver_key}' has malformed tarball URL '{tarball}': {e}"
+        ))),
+    }
+}
+
+#[inline]
+fn validate_version_fields(
+    pkg_name: &str,
+    ver_key: &str,
+    ver_info: &AbbreviatedVersion,
+) -> Result<(), RegistryError> {
+    if contains_crlf(ver_key) {
+        return Err(RegistryError::MalformedMetadata(format!(
+            "Version key contains forbidden CR/LF characters: {ver_key:?}"
+        )));
+    }
+    if ver_key != ver_info.version {
+        if contains_crlf(&ver_info.version) {
+            return Err(RegistryError::MalformedMetadata(format!(
+                "Version field contains forbidden CR/LF characters: {:?}",
+                ver_info.version
+            )));
+        }
+        return Err(RegistryError::MalformedMetadata(format!(
+            "Version key '{ver_key}' does not match version field '{}' in package '{pkg_name}'",
+            ver_info.version
+        )));
+    }
+    if ver_info.name != pkg_name {
+        if contains_crlf(&ver_info.name) {
+            return Err(RegistryError::MalformedMetadata(format!(
+                "Version package name contains forbidden CR/LF characters: {:?}",
+                ver_info.name
+            )));
+        }
+        return Err(RegistryError::MalformedMetadata(format!(
+            "Version '{ver_key}' package name '{}' does not match packument name '{pkg_name}'",
+            ver_info.name
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_version_inline(
+    pkg_name: &str,
+    ver_key: &str,
+    ver_info: &AbbreviatedVersion,
+    verified_origin_prefix: &mut Option<String>,
+) -> Result<(), RegistryError> {
+    validate_version_fields(pkg_name, ver_key, ver_info)?;
+
+    let tarball = ver_info.dist.tarball.as_str();
+    if !tarball.is_empty() {
+        let fast_ok = if let Some(prefix) = verified_origin_prefix.as_deref() {
+            if prefix.ends_with('/')
+                && tarball.starts_with(prefix)
+                && is_fast_tarball_path(&tarball[prefix.len()..])
+            {
+                true
+            } else if let Some(origin_end) = fast_http_tarball_origin_end(tarball) {
+                *verified_origin_prefix = Some(tarball[..origin_end].to_owned());
+                true
+            } else {
+                false
+            }
+        } else if let Some(origin_end) = fast_http_tarball_origin_end(tarball) {
+            *verified_origin_prefix = Some(tarball[..origin_end].to_owned());
+            true
+        } else {
+            false
+        };
+
+        if !fast_ok {
+            validate_tarball_url_slow(ver_key, tarball)?;
+        }
+    }
+
+    Ok(())
+}
+
+struct InlineValidationState {
+    first_err: Option<RegistryError>,
+    verified_origin_prefix: Option<String>,
+    needs_full_validate: bool,
+}
+
+impl InlineValidationState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            first_err: None,
+            verified_origin_prefix: None,
+            needs_full_validate: false,
+        }
+    }
+}
+
 impl AbbreviatedPackageMetadata {
     /// Validates the packument according to Byzantine registry hardening rules:
     /// 1. Reject CR/LF characters in package name, dist-tag names, and target versions.
@@ -572,67 +735,13 @@ impl AbbreviatedPackageMetadata {
     /// 5. Validate that `dist.tarball` URL has a valid scheme (`http` or `https`) and does not use `file:`, `data:`, `javascript:`, etc.
     /// 6. Sanitize against CR/LF characters in version keys, inner fields, and tarball URLs.
     pub fn validate(&self) -> Result<(), RegistryError> {
-        if self.name.is_empty() || self.name.trim().is_empty() {
-            return Err(RegistryError::MalformedMetadata(
-                "Package name is empty".into(),
-            ));
-        }
-
-        if contains_crlf(&self.name) {
-            return Err(RegistryError::MalformedMetadata(format!(
-                "Package name contains forbidden CR/LF characters: {:?}",
-                self.name
-            )));
-        }
-
-        // Validate dist-tags
-        for (tag_name, tag_ver) in &self.dist_tags {
-            if contains_crlf(tag_name) {
-                return Err(RegistryError::MalformedMetadata(format!(
-                    "dist-tag name contains forbidden CR/LF characters: {tag_name:?}"
-                )));
-            }
-            if contains_crlf(tag_ver) {
-                return Err(RegistryError::MalformedMetadata(format!(
-                    "dist-tag version target for '{tag_name}' contains forbidden CR/LF characters: {tag_ver:?}"
-                )));
-            }
-        }
+        validate_name_and_dist_tags(&self.name, &self.dist_tags)?;
 
         // Validate versions, memoizing the previously validated scheme://host/ origin prefix
         // across versions so typical N-version packuments skip redundant authority parsing.
         let mut verified_origin_prefix: Option<&str> = None;
         for (ver_key, ver_info) in &self.versions {
-            if contains_crlf(ver_key) {
-                return Err(RegistryError::MalformedMetadata(format!(
-                    "Version key contains forbidden CR/LF characters: {ver_key:?}"
-                )));
-            }
-            if ver_key != &ver_info.version {
-                if contains_crlf(&ver_info.version) {
-                    return Err(RegistryError::MalformedMetadata(format!(
-                        "Version field contains forbidden CR/LF characters: {:?}",
-                        ver_info.version
-                    )));
-                }
-                return Err(RegistryError::MalformedMetadata(format!(
-                    "Version key '{ver_key}' does not match version field '{}' in package '{}'",
-                    ver_info.version, self.name
-                )));
-            }
-
-            if ver_info.name != self.name {
-                if contains_crlf(&ver_info.name) {
-                    return Err(RegistryError::MalformedMetadata(format!(
-                        "Version package name contains forbidden CR/LF characters: {:?}",
-                        ver_info.name
-                    )));
-                }
-                return Err(RegistryError::MalformedMetadata(format!(
-                    "Version '{ver_key}' package name '{}' does not match packument name '{}'",
-                    ver_info.name, self.name
-                )));
-            }
+            validate_version_fields(&self.name, ver_key, ver_info)?;
 
             if !ver_info.dist.tarball.is_empty() {
                 let fast_ok = if let Some(prefix) = verified_origin_prefix {
@@ -659,44 +768,7 @@ impl AbbreviatedPackageMetadata {
                 };
 
                 if !fast_ok {
-                if contains_crlf(&ver_info.dist.tarball) {
-                    return Err(RegistryError::MalformedMetadata(format!(
-                        "Version '{ver_key}' tarball URL contains forbidden CR/LF characters: {:?}",
-                        ver_info.dist.tarball
-                    )));
-                }
-                match Url::parse(&ver_info.dist.tarball) {
-                    Ok(parsed_tarball) => {
-                        let scheme = parsed_tarball.scheme();
-                        if !scheme.eq_ignore_ascii_case("http")
-                            && !scheme.eq_ignore_ascii_case("https")
-                        {
-                            return Err(RegistryError::MalformedMetadata(format!(
-                                "Version '{ver_key}' tarball URL has forbidden scheme '{}' (only http and https are allowed): {}",
-                                scheme.to_ascii_lowercase(),
-                                ver_info.dist.tarball
-                            )));
-                        }
-                    }
-                    Err(url::ParseError::RelativeUrlWithoutBase) => {
-                        let lower = ver_info.dist.tarball.to_ascii_lowercase();
-                        if lower.starts_with("file:")
-                            || lower.starts_with("data:")
-                            || lower.starts_with("javascript:")
-                        {
-                            return Err(RegistryError::MalformedMetadata(format!(
-                                "Version '{ver_key}' tarball URL has forbidden scheme: {}",
-                                ver_info.dist.tarball
-                            )));
-                        }
-                    }
-                    Err(e) => {
-                        return Err(RegistryError::MalformedMetadata(format!(
-                            "Version '{ver_key}' has malformed tarball URL '{}': {e}",
-                            ver_info.dist.tarball
-                        )));
-                    }
-                }
+                    validate_tarball_url_slow(ver_key, &ver_info.dist.tarball)?;
                 }
             }
         }
@@ -732,22 +804,30 @@ pub fn parse_packument_with_mode(
     bytes: &[u8],
     mode: PackumentParseMode,
 ) -> Result<AbbreviatedPackageMetadata, RegistryError> {
-    let metadata = if bytes.len() >= 256 * 1024 {
+    if bytes.len() >= 64 * 1024 {
         if let Some(res) = parallel_versions::try_parse_parallel(bytes, mode) {
-            res?
-        } else {
-            let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-            let m = PackageMetadataSeed { mode }.deserialize(&mut deserializer)?;
-            deserializer.end()?;
-            m
+            // Parallel path already performed full Byzantine metadata validation.
+            return res;
         }
+    }
+
+    let mut validation = InlineValidationState::new();
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let metadata = ValidatingPackageMetadataSeed {
+        mode,
+        validation: &mut validation,
+    }
+    .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+
+    if validation.needs_full_validate {
+        metadata.validate()?;
     } else {
-        let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-        let m = PackageMetadataSeed { mode }.deserialize(&mut deserializer)?;
-        deserializer.end()?;
-        m
-    };
-    metadata.validate()?;
+        validate_name_and_dist_tags(&metadata.name, &metadata.dist_tags)?;
+        if let Some(err) = validation.first_err {
+            return Err(err);
+        }
+    }
     Ok(metadata)
 }
 
@@ -1010,6 +1090,39 @@ mod parallel_versions {
         t
     };
 
+    const LO_U64: u64 = 0x0101_0101_0101_0101;
+    const HI_U64: u64 = 0x8080_8080_8080_8080;
+    const QUOTE_MASK: u64 = 0x2222_2222_2222_2222;
+    const BSLASH_MASK: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+    const CTRL_LIMIT: u64 = 0x2020_2020_2020_2020;
+
+    #[inline]
+    fn swar_has_zero(x: u64) -> u64 {
+        x.wrapping_sub(LO_U64) & !x & HI_U64
+    }
+
+    #[inline]
+    fn swar_has_str_special(w: u64) -> bool {
+        let has_ctrl = w.wrapping_sub(CTRL_LIMIT) & !w & HI_U64;
+        let has_quote = swar_has_zero(w ^ QUOTE_MASK);
+        let has_bslash = swar_has_zero(w ^ BSLASH_MASK);
+        (has_ctrl | has_quote | has_bslash) != 0
+    }
+
+    #[inline]
+    fn load_u64(bytes: &[u8], p: usize) -> u64 {
+        u64::from_ne_bytes([
+            bytes[p],
+            bytes[p + 1],
+            bytes[p + 2],
+            bytes[p + 3],
+            bytes[p + 4],
+            bytes[p + 5],
+            bytes[p + 6],
+            bytes[p + 7],
+        ])
+    }
+
     #[inline]
     fn skip_ws(bytes: &[u8], mut p: usize) -> usize {
         let len = bytes.len();
@@ -1025,7 +1138,7 @@ mod parallel_versions {
         p
     }
 
-    /// Skips a JSON string starting at the opening `"` byte, returning the index right after `"`.
+    /// Fast 4-byte lookup-table JSON string scanner for slices that will be parsed by `serde_json`.
     #[inline]
     fn skip_json_string(bytes: &[u8], start_quote: usize) -> Option<usize> {
         let len = bytes.len();
@@ -1113,6 +1226,184 @@ mod parallel_versions {
         }
     }
 
+    #[inline]
+    fn parse_hex4(bytes: &[u8], p: usize) -> Option<u16> {
+        let slice = bytes.get(p..p.checked_add(4)?)?;
+        let mut val = 0u16;
+        for &b in slice {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return None,
+            };
+            val = (val << 4) | d;
+        }
+        Some(val)
+    }
+
+    /// Single-pass 8-byte SWAR validating JSON string scanner (RFC 8259 + UTF-8 + surrogate pairs).
+    /// Eliminates double-scanning ignored top-level fields such as large `readme` payloads.
+    fn validate_and_skip_json_string(bytes: &[u8], start_quote: usize) -> Option<usize> {
+        let len = bytes.len();
+        if bytes.get(start_quote).copied() != Some(b'"') {
+            return None;
+        }
+        let mut p = start_quote + 1;
+        let mut non_ascii_acc: u64 = 0;
+        loop {
+            while p + 8 <= len {
+                let w = load_u64(bytes, p);
+                if swar_has_str_special(w) {
+                    break;
+                }
+                non_ascii_acc |= w & HI_U64;
+                p += 8;
+            }
+            while p < len {
+                let b = bytes[p];
+                if STR_SCAN[b as usize] != 0 {
+                    break;
+                }
+                non_ascii_acc |= (b & 0x80) as u64;
+                p += 1;
+            }
+            if p >= len {
+                return None;
+            }
+            match bytes[p] {
+                b'"' => {
+                    if non_ascii_acc != 0
+                        && std::str::from_utf8(&bytes[start_quote + 1..p]).is_err()
+                    {
+                        return None;
+                    }
+                    return Some(p + 1);
+                }
+                b'\\' => {
+                    p += 1;
+                    let esc = *bytes.get(p)?;
+                    p += 1;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            let code = parse_hex4(bytes, p)?;
+                            p += 4;
+                            if (0xDC00..=0xDFFF).contains(&code) {
+                                return None;
+                            }
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if bytes.get(p..p.checked_add(2)?) != Some(b"\\u") {
+                                    return None;
+                                }
+                                p += 2;
+                                let low = parse_hex4(bytes, p)?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                p += 4;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Strict RFC 8259 JSON number validator/skipper.
+    fn validate_and_skip_json_number(bytes: &[u8], start: usize) -> Option<usize> {
+        let len = bytes.len();
+        let mut p = start;
+        if bytes.get(p).copied() == Some(b'-') {
+            p += 1;
+        }
+        match bytes.get(p).copied()? {
+            b'0' => p += 1,
+            b'1'..=b'9' => {
+                p += 1;
+                while p < len && bytes[p].is_ascii_digit() {
+                    p += 1;
+                }
+            }
+            _ => return None,
+        }
+        if bytes.get(p).copied() == Some(b'.') {
+            p += 1;
+            if !bytes.get(p).is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            while p < len && bytes[p].is_ascii_digit() {
+                p += 1;
+            }
+        }
+        if matches!(bytes.get(p).copied(), Some(b'e' | b'E')) {
+            p += 1;
+            if matches!(bytes.get(p).copied(), Some(b'+' | b'-')) {
+                p += 1;
+            }
+            if !bytes.get(p).is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            while p < len && bytes[p].is_ascii_digit() {
+                p += 1;
+            }
+        }
+        Some(p)
+    }
+
+    /// Single-pass strict RFC 8259 JSON value validator/skipper for ignored top-level fields.
+    fn validate_and_skip_json_value(bytes: &[u8], start: usize, depth: usize) -> Option<usize> {
+        if depth > 128 {
+            return None;
+        }
+        let mut p = skip_ws(bytes, start);
+        match *bytes.get(p)? {
+            b'"' => validate_and_skip_json_string(bytes, p),
+            b'{' => {
+                p = skip_ws(bytes, p + 1);
+                if bytes.get(p).copied() == Some(b'}') {
+                    return Some(p + 1);
+                }
+                loop {
+                    p = validate_and_skip_json_string(bytes, p)?;
+                    p = skip_ws(bytes, p);
+                    if bytes.get(p).copied() != Some(b':') {
+                        return None;
+                    }
+                    p = validate_and_skip_json_value(bytes, p + 1, depth + 1)?;
+                    p = skip_ws(bytes, p);
+                    match bytes.get(p).copied() {
+                        Some(b',') => p = skip_ws(bytes, p + 1),
+                        Some(b'}') => return Some(p + 1),
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                p = skip_ws(bytes, p + 1);
+                if bytes.get(p).copied() == Some(b']') {
+                    return Some(p + 1);
+                }
+                loop {
+                    p = validate_and_skip_json_value(bytes, p, depth + 1)?;
+                    p = skip_ws(bytes, p);
+                    match bytes.get(p).copied() {
+                        Some(b',') => p = skip_ws(bytes, p + 1),
+                        Some(b']') => return Some(p + 1),
+                        _ => return None,
+                    }
+                }
+            }
+            b't' => bytes[p..].starts_with(b"true").then_some(p + 4),
+            b'f' => bytes[p..].starts_with(b"false").then_some(p + 5),
+            b'n' => bytes[p..].starts_with(b"null").then_some(p + 4),
+            b'-' | b'0'..=b'9' => validate_and_skip_json_number(bytes, p),
+            _ => None,
+        }
+    }
+
     struct ScannedPackument<'a> {
         name_slice: Option<&'a [u8]>,
         dist_tags_slice: Option<&'a [u8]>,
@@ -1185,46 +1476,49 @@ mod parallel_versions {
                 } else {
                     p += 1;
                 }
-                if entries.len() < 48 {
+                if entries.len() < 32 {
                     return None;
                 }
                 version_entries = Some(entries);
             } else {
-                let v_start = p;
-                let v_end = skip_json_value(bytes, v_start)?;
-                let val_slice = &bytes[v_start..v_end];
                 match raw_key {
                     b"name" => {
                         if name_slice.is_some() {
                             return None;
                         }
-                        name_slice = Some(val_slice);
+                        let v_end = skip_json_value(bytes, p)?;
+                        name_slice = Some(&bytes[p..v_end]);
+                        p = v_end;
                     }
                     b"dist-tags" => {
                         if dist_tags_slice.is_some() {
                             return None;
                         }
-                        dist_tags_slice = Some(val_slice);
+                        let v_end = skip_json_value(bytes, p)?;
+                        dist_tags_slice = Some(&bytes[p..v_end]);
+                        p = v_end;
                     }
                     b"modified" => {
                         if modified_slice.is_some() {
                             return None;
                         }
-                        modified_slice = Some(val_slice);
+                        let v_end = skip_json_value(bytes, p)?;
+                        modified_slice = Some(&bytes[p..v_end]);
+                        p = v_end;
                     }
                     b"time" => {
                         if time_slice.is_some() {
                             return None;
                         }
-                        time_slice = Some(val_slice);
+                        let v_end = skip_json_value(bytes, p)?;
+                        time_slice = Some(&bytes[p..v_end]);
+                        p = v_end;
                     }
                     _ => {
-                        if serde_json::from_slice::<serde::de::IgnoredAny>(val_slice).is_err() {
-                            return None;
-                        }
+                        // Validate and skip ignored top-level fields (e.g. huge `readme`) in ONE pass.
+                        p = validate_and_skip_json_value(bytes, p, 0)?;
                     }
                 }
-                p = v_end;
             }
 
             p = skip_ws(bytes, p);
@@ -1278,11 +1572,16 @@ mod parallel_versions {
             None => None,
         };
         let dist_tags: HashMap<String, String> = match scanned.dist_tags_slice {
-            Some(s) => match DistTagsSeed.deserialize(&mut serde_json::Deserializer::from_slice(s))
-            {
-                Ok(m) => m,
-                Err(_) => return None,
-            },
+            Some(s) => {
+                let mut de = serde_json::Deserializer::from_slice(s);
+                let Ok(m) = DistTagsSeed.deserialize(&mut de) else {
+                    return None;
+                };
+                if de.end().is_err() {
+                    return None;
+                }
+                m
+            }
             None => HashMap::new(),
         };
         let modified: Option<String> = match scanned.modified_slice {
@@ -1293,12 +1592,22 @@ mod parallel_versions {
             None => None,
         };
         let time: BTreeMap<String, String> = match scanned.time_slice {
-            Some(s) => match TimeSeed.deserialize(&mut serde_json::Deserializer::from_slice(s)) {
-                Ok(t) => t,
-                Err(_) => return None,
-            },
+            Some(s) => {
+                let mut de = serde_json::Deserializer::from_slice(s);
+                let Ok(t) = TimeSeed.deserialize(&mut de) else {
+                    return None;
+                };
+                if de.end().is_err() {
+                    return None;
+                }
+                t
+            }
             None => BTreeMap::new(),
         };
+
+        let pkg_name = name.unwrap_or_default();
+        let pkg_name_ref = pkg_name.as_str();
+        let root_name_opt = (!pkg_name.is_empty()).then_some(pkg_name_ref);
 
         let entries = &scanned.version_entries;
         let num_workers = ParsePool::global()
@@ -1315,9 +1624,8 @@ mod parallel_versions {
 
         let slots: Vec<Slot> = (0..chunks.len()).map(|_| Slot(UnsafeCell::new(None))).collect();
         let next_chunk = AtomicUsize::new(0);
-        let root_name_ref = name.as_deref();
 
-        run_parallel(chunks.len(), &|| loop {
+        run_parallel(num_workers, &|| loop {
             let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
             if idx >= chunks.len() {
                 break;
@@ -1326,15 +1634,33 @@ mod parallel_versions {
             let mut out = Vec::with_capacity(slice.len());
             let mut ok = true;
             for &(k_bytes, v_bytes) in slice {
-                let Ok(cow_key) = serde_json::from_slice::<CowStr<'_>>(k_bytes) else {
+                let raw_vk = if k_bytes.len() >= 2 {
+                    &k_bytes[1..k_bytes.len() - 1]
+                } else {
                     ok = false;
                     break;
                 };
-                let key_owned = cow_key.into_owned();
+                let key_owned = if raw_vk.iter().all(|&b| b.is_ascii() && b != b'\\') {
+                    match std::str::from_utf8(raw_vk) {
+                        Ok(s) => s.to_owned(),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    match serde_json::from_slice::<CowStr<'_>>(k_bytes) {
+                        Ok(cow_key) => cow_key.into_owned(),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                };
                 let mut de = serde_json::Deserializer::from_slice(v_bytes);
                 let seed = VersionSeed {
                     mode,
-                    root_name: root_name_ref,
+                    root_name: root_name_opt,
                     version_key: Some(key_owned.as_str()),
                 };
                 let Ok(ver) = seed.deserialize(&mut de) else {
@@ -1354,11 +1680,11 @@ mod parallel_versions {
 
         let mut versions = BTreeMap::new();
         for slot in slots {
-            let res = match slot.0.into_inner() {
-                Some(Ok(v)) => v,
+            let chunk = match slot.0.into_inner() {
+                Some(Ok(c)) => c,
                 _ => return None,
             };
-            for (k, v) in res {
+            for (k, v) in chunk {
                 match versions.entry(k) {
                     Entry::Occupied(occ) => {
                         return Some(Err(RegistryError::Json(serde::de::Error::custom(format!(
@@ -1373,15 +1699,18 @@ mod parallel_versions {
             }
         }
 
-        let pkg_name = name.unwrap_or_default();
-
-        Some(Ok(AbbreviatedPackageMetadata {
+        let metadata = AbbreviatedPackageMetadata {
             name: pkg_name,
             dist_tags,
             modified,
             versions,
             time,
-        }))
+        };
+        if let Err(err) = metadata.validate() {
+            return Some(Err(err));
+        }
+
+        Some(Ok(metadata))
     }
 }
 
@@ -1682,15 +2011,15 @@ impl<'de> Visitor<'de> for FastJsonValueVisitor {
     where
         M: MapAccess<'de>,
     {
-        let Some(first_key) = access.next_key::<String>()? else {
+        let Some(first_key) = access.next_key::<CowStr<'_>>()? else {
             return Ok(serde_json::Value::Object(serde_json::Map::new()));
         };
         let mut map = serde_json::Map::with_capacity(access.size_hint().unwrap_or(4));
         let first_val = access.next_value_seed(FastJsonValueSeed)?;
-        map.insert(first_key, first_val);
-        while let Some(key) = access.next_key::<String>()? {
+        map.insert(first_key.into_owned(), first_val);
+        while let Some(key) = access.next_key::<CowStr<'_>>()? {
             let val = access.next_value_seed(FastJsonValueSeed)?;
-            map.insert(key, val);
+            map.insert(key.into_owned(), val);
         }
         Ok(serde_json::Value::Object(map))
     }
@@ -1787,12 +2116,12 @@ impl<'de> Visitor<'de> for PeerDepsMetaVisitor {
     {
         let mut map = HashMap::new();
         while let Some((k, v)) =
-            access.next_entry::<String, rnpm_core::manifest::PeerDependencyMeta>()?
+            access.next_entry::<CowStr<'_>, rnpm_core::manifest::PeerDependencyMeta>()?
         {
             if map.is_empty() {
                 map.reserve(access.size_hint().unwrap_or(4));
             }
-            map.insert(k, v);
+            map.insert(k.into_owned(), v);
         }
         Ok(map)
     }
@@ -1878,12 +2207,12 @@ impl<'de> Visitor<'de> for BundleDepsVisitor {
         M: MapAccess<'de>,
     {
         let mut list = Vec::new();
-        while let Some(k) = access.next_key::<String>()? {
+        while let Some(k) = access.next_key::<CowStr<'_>>()? {
             let _ = access.next_value::<serde::de::IgnoredAny>()?;
             if list.is_empty() {
                 list.reserve(access.size_hint().unwrap_or(4));
             }
-            list.push(k);
+            list.push(k.into_owned());
         }
         Ok(RawBundleDeps::List(list))
     }
@@ -2475,29 +2804,52 @@ impl<'de, 'a> DeserializeSeed<'de> for VersionsSeed<'a> {
         deserializer.deserialize_any(VersionsVisitor {
             mode: self.mode,
             root_name: self.root_name,
+            validation: None,
         })
     }
 }
 
-struct VersionsVisitor<'a> {
+struct ValidatingVersionsSeed<'a, 'v> {
     mode: PackumentParseMode,
     root_name: Option<&'a str>,
+    validation: Option<&'v mut InlineValidationState>,
 }
 
-impl<'de, 'a> Visitor<'de> for VersionsVisitor<'a> {
+impl<'de, 'a, 'v> DeserializeSeed<'de> for ValidatingVersionsSeed<'a, 'v> {
+    type Value = BTreeMap<String, AbbreviatedVersion>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(VersionsVisitor {
+            mode: self.mode,
+            root_name: self.root_name,
+            validation: self.validation,
+        })
+    }
+}
+
+struct VersionsVisitor<'a, 'v> {
+    mode: PackumentParseMode,
+    root_name: Option<&'a str>,
+    validation: Option<&'v mut InlineValidationState>,
+}
+
+impl<'de, 'a, 'v> Visitor<'de> for VersionsVisitor<'a, 'v> {
     type Value = BTreeMap<String, AbbreviatedVersion>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         formatter.write_str("a map of package versions without duplicate keys")
     }
 
-    fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+    fn visit_map<M>(mut self, mut access: M) -> Result<Self::Value, M::Error>
     where
         M: MapAccess<'de>,
     {
         let mut map = BTreeMap::new();
-        while let Some(key) = access.next_key::<String>()? {
-            match map.entry(key) {
+        while let Some(key) = access.next_key::<CowStr<'_>>()? {
+            match map.entry(key.into_owned()) {
                 std::collections::btree_map::Entry::Occupied(occ) => {
                     return Err(de::Error::custom(format!(
                         "duplicate version key '{}' found in packument metadata",
@@ -2510,6 +2862,20 @@ impl<'de, 'a> Visitor<'de> for VersionsVisitor<'a> {
                         root_name: self.root_name,
                         version_key: Some(vacant.key().as_str()),
                     })?;
+                    if let (Some(root_name), Some(vs)) =
+                        (self.root_name, self.validation.as_deref_mut())
+                    {
+                        if vs.first_err.is_none() {
+                            if let Err(err) = validate_version_inline(
+                                root_name,
+                                vacant.key().as_str(),
+                                &version,
+                                &mut vs.verified_origin_prefix,
+                            ) {
+                                vs.first_err = Some(err);
+                            }
+                        }
+                    }
                     vacant.insert(version);
                 }
             }
@@ -2652,22 +3018,45 @@ impl<'de> DeserializeSeed<'de> for PackageMetadataSeed {
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_map(PackageMetadataVisitor { mode: self.mode })
+        deserializer.deserialize_map(PackageMetadataVisitor {
+            mode: self.mode,
+            validation: None,
+        })
     }
 }
 
-struct PackageMetadataVisitor {
+struct ValidatingPackageMetadataSeed<'v> {
     mode: PackumentParseMode,
+    validation: &'v mut InlineValidationState,
 }
 
-impl<'de> Visitor<'de> for PackageMetadataVisitor {
+impl<'de, 'v> DeserializeSeed<'de> for ValidatingPackageMetadataSeed<'v> {
+    type Value = AbbreviatedPackageMetadata;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(PackageMetadataVisitor {
+            mode: self.mode,
+            validation: Some(self.validation),
+        })
+    }
+}
+
+struct PackageMetadataVisitor<'v> {
+    mode: PackumentParseMode,
+    validation: Option<&'v mut InlineValidationState>,
+}
+
+impl<'de, 'v> Visitor<'de> for PackageMetadataVisitor<'v> {
     type Value = AbbreviatedPackageMetadata;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         formatter.write_str("a package metadata packument object")
     }
 
-    fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+    fn visit_map<M>(mut self, mut access: M) -> Result<Self::Value, M::Error>
     where
         M: MapAccess<'de>,
     {
@@ -2677,10 +3066,16 @@ impl<'de> Visitor<'de> for PackageMetadataVisitor {
         let mut versions: BTreeMap<String, AbbreviatedVersion> = BTreeMap::new();
         let mut time: BTreeMap<String, String> = BTreeMap::new();
         let mut root_name_missing_during_versions = false;
+        let mut saw_versions = false;
 
         while let Some(key) = access.next_key::<CowStr<'_>>()? {
             match key.0.as_ref() {
                 "name" => {
+                    if saw_versions {
+                        if let Some(vs) = self.validation.as_deref_mut() {
+                            vs.needs_full_validate = true;
+                        }
+                    }
                     name = access.next_value::<Option<String>>()?;
                 }
                 "dist-tags" => {
@@ -2690,12 +3085,28 @@ impl<'de> Visitor<'de> for PackageMetadataVisitor {
                     modified = access.next_value::<Option<String>>()?;
                 }
                 "versions" => {
+                    if saw_versions {
+                        if let Some(vs) = self.validation.as_deref_mut() {
+                            vs.first_err = None;
+                            vs.verified_origin_prefix = None;
+                        }
+                    }
+                    saw_versions = true;
                     if name.is_none() {
                         root_name_missing_during_versions = true;
+                        if let Some(vs) = self.validation.as_deref_mut() {
+                            vs.needs_full_validate = true;
+                        }
                     }
-                    versions = access.next_value_seed(VersionsSeed {
+                    let pass_validation = if name.is_some() {
+                        self.validation.as_deref_mut()
+                    } else {
+                        None
+                    };
+                    versions = access.next_value_seed(ValidatingVersionsSeed {
                         mode: self.mode,
                         root_name: name.as_deref(),
+                        validation: pass_validation,
                     })?;
                 }
                 "time" => {

@@ -160,23 +160,11 @@ pub struct IntegrityEntry {
 
 #[inline]
 fn decode_base64_digest(b64_bytes: &[u8]) -> Option<Vec<u8>> {
-    // Fast path for standard 4-byte-aligned base64 (e.g. 88-byte sha512, 44-byte sha256, 28-byte sha1)
-    if !b64_bytes.is_empty() && (b64_bytes.len() & 3) == 0 {
-        if let Some(out) = decode_base64_aligned_fast(b64_bytes) {
-            return Some(out);
-        }
+    // Standard RFC 4648 padded base64 requires non-empty 4-byte-aligned input.
+    if b64_bytes.is_empty() || (b64_bytes.len() & 3) != 0 {
+        return None;
     }
-    let decode_len = BASE64.decode_len(b64_bytes.len()).ok()?;
-    // SHA-512 base64 is 88 bytes -> decode_len is 66, so stack buffer must exceed 66 bytes.
-    if decode_len <= 96 {
-        let mut stack_buf = [0u8; 96];
-        let written = BASE64.decode_mut(b64_bytes, &mut stack_buf[..decode_len]).ok()?;
-        let mut out = Vec::with_capacity(written);
-        out.extend_from_slice(&stack_buf[..written]);
-        Some(out)
-    } else {
-        BASE64.decode(b64_bytes).ok()
-    }
+    decode_base64_aligned_fast(b64_bytes)
 }
 
 const B64_DEC_TABLE: [i8; 256] = {
@@ -210,14 +198,57 @@ fn decode_base64_aligned_fast(bytes: &[u8]) -> Option<Vec<u8>> {
         0
     };
     let out_len = (len / 4) * 3 - pad;
-    let mut out = Vec::with_capacity(out_len);
     let full_quads = if pad == 0 { len } else { len - 4 };
-    let mut i = 0usize;
-    while i < full_quads {
-        let a = B64_DEC_TABLE[bytes[i] as usize];
-        let b = B64_DEC_TABLE[bytes[i + 1] as usize];
-        let c = B64_DEC_TABLE[bytes[i + 2] as usize];
-        let d = B64_DEC_TABLE[bytes[i + 3] as usize];
+
+    if out_len <= 64 {
+        let mut buf = [0u8; 64];
+        let mut out_i = 0usize;
+        let (chunks, _) = bytes[..full_quads].as_chunks::<4>();
+        for chunk in chunks {
+            let a = B64_DEC_TABLE[chunk[0] as usize];
+            let b = B64_DEC_TABLE[chunk[1] as usize];
+            let c = B64_DEC_TABLE[chunk[2] as usize];
+            let d = B64_DEC_TABLE[chunk[3] as usize];
+            if (a | b | c | d) < 0 {
+                return None;
+            }
+            let v = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+            buf[out_i] = (v >> 16) as u8;
+            buf[out_i + 1] = (v >> 8) as u8;
+            buf[out_i + 2] = v as u8;
+            out_i += 3;
+        }
+        if pad == 1 {
+            let tail = &bytes[full_quads..];
+            let a = B64_DEC_TABLE[tail[0] as usize];
+            let b = B64_DEC_TABLE[tail[1] as usize];
+            let c = B64_DEC_TABLE[tail[2] as usize];
+            if (a | b | c) < 0 || (c & 0x03) != 0 {
+                return None;
+            }
+            let v = ((a as u32) << 12) | ((b as u32) << 6) | (c as u32);
+            buf[out_i] = (v >> 10) as u8;
+            buf[out_i + 1] = (v >> 2) as u8;
+        } else if pad == 2 {
+            let tail = &bytes[full_quads..];
+            let a = B64_DEC_TABLE[tail[0] as usize];
+            let b = B64_DEC_TABLE[tail[1] as usize];
+            if (a | b) < 0 || (b & 0x0f) != 0 {
+                return None;
+            }
+            let v = ((a as u32) << 6) | (b as u32);
+            buf[out_i] = (v >> 4) as u8;
+        }
+        return Some(buf[..out_len].to_vec());
+    }
+
+    let mut out = Vec::with_capacity(out_len);
+    let (chunks, _) = bytes[..full_quads].as_chunks::<4>();
+    for chunk in chunks {
+        let a = B64_DEC_TABLE[chunk[0] as usize];
+        let b = B64_DEC_TABLE[chunk[1] as usize];
+        let c = B64_DEC_TABLE[chunk[2] as usize];
+        let d = B64_DEC_TABLE[chunk[3] as usize];
         if (a | b | c | d) < 0 {
             return None;
         }
@@ -225,12 +256,12 @@ fn decode_base64_aligned_fast(bytes: &[u8]) -> Option<Vec<u8>> {
         out.push((v >> 16) as u8);
         out.push((v >> 8) as u8);
         out.push(v as u8);
-        i += 4;
     }
     if pad == 1 {
-        let a = B64_DEC_TABLE[bytes[i] as usize];
-        let b = B64_DEC_TABLE[bytes[i + 1] as usize];
-        let c = B64_DEC_TABLE[bytes[i + 2] as usize];
+        let tail = &bytes[full_quads..];
+        let a = B64_DEC_TABLE[tail[0] as usize];
+        let b = B64_DEC_TABLE[tail[1] as usize];
+        let c = B64_DEC_TABLE[tail[2] as usize];
         if (a | b | c) < 0 || (c & 0x03) != 0 {
             return None;
         }
@@ -238,8 +269,9 @@ fn decode_base64_aligned_fast(bytes: &[u8]) -> Option<Vec<u8>> {
         out.push((v >> 10) as u8);
         out.push((v >> 2) as u8);
     } else if pad == 2 {
-        let a = B64_DEC_TABLE[bytes[i] as usize];
-        let b = B64_DEC_TABLE[bytes[i + 1] as usize];
+        let tail = &bytes[full_quads..];
+        let a = B64_DEC_TABLE[tail[0] as usize];
+        let b = B64_DEC_TABLE[tail[1] as usize];
         if (a | b) < 0 || (b & 0x0f) != 0 {
             return None;
         }
@@ -247,6 +279,51 @@ fn decode_base64_aligned_fast(bytes: &[u8]) -> Option<Vec<u8>> {
         out.push((v >> 4) as u8);
     }
     Some(out)
+}
+
+#[inline]
+fn validate_base64_aligned_fast(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len == 0 || (len & 3) != 0 {
+        return false;
+    }
+    let pad = if bytes[len - 1] == b'=' {
+        if bytes[len - 2] == b'=' {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let full_quads = if pad == 0 { len } else { len - 4 };
+    let (chunks, _) = bytes[..full_quads].as_chunks::<4>();
+    for chunk in chunks {
+        let a = B64_DEC_TABLE[chunk[0] as usize];
+        let b = B64_DEC_TABLE[chunk[1] as usize];
+        let c = B64_DEC_TABLE[chunk[2] as usize];
+        let d = B64_DEC_TABLE[chunk[3] as usize];
+        if (a | b | c | d) < 0 {
+            return false;
+        }
+    }
+    if pad == 1 {
+        let tail = &bytes[full_quads..];
+        let a = B64_DEC_TABLE[tail[0] as usize];
+        let b = B64_DEC_TABLE[tail[1] as usize];
+        let c = B64_DEC_TABLE[tail[2] as usize];
+        if (a | b | c) < 0 || (c & 0x03) != 0 {
+            return false;
+        }
+    } else if pad == 2 {
+        let tail = &bytes[full_quads..];
+        let a = B64_DEC_TABLE[tail[0] as usize];
+        let b = B64_DEC_TABLE[tail[1] as usize];
+        if (a | b) < 0 || (b & 0x0f) != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 impl IntegrityEntry {
@@ -301,45 +378,41 @@ impl Integrity {
     }
 
     pub fn parse(input: &str) -> Result<Self, IntegrityError> {
-        // Fast path for single clean SRI token (e.g. "sha512-...==") with zero whitespace scanning
         let bytes = input.as_bytes();
-        let fast_prefix = if bytes.len() > 7 && bytes[6] == b'-' {
-            match &bytes[..6] {
-                b"sha512" => Some((Algorithm::Sha512, 7)),
-                b"sha256" => Some((Algorithm::Sha256, 7)),
-                b"sha384" => Some((Algorithm::Sha384, 7)),
-                _ => None,
+        if !bytes.iter().any(|&b| b.is_ascii_whitespace() || b >= 0x80) {
+            if bytes.is_empty() {
+                return Err(IntegrityError::Empty);
             }
-        } else if bytes.len() > 5 && bytes[..5] == *b"sha1-" {
-            Some((Algorithm::Sha1, 5))
-        } else {
-            None
-        };
-        if let Some((algo, off)) = fast_prefix {
-            let base64_str = &input[off..];
-            if let Some(digest) = decode_base64_digest(base64_str.as_bytes()) {
-                return Ok(Self {
-                    entries: vec![IntegrityEntry {
-                        algorithm: algo,
-                        digest,
-                        digest_base64: base64_str.to_string(),
-                    }],
-                });
-            }
-        } else if let Some((algo_str, base64_str)) = input.split_once('-') {
-            if !algo_str.is_empty() && !base64_str.is_empty() {
-                if let Some(algo) = parse_algorithm(algo_str) {
-                    if let Some(digest) = decode_base64_digest(base64_str.as_bytes()) {
-                        return Ok(Self {
-                            entries: vec![IntegrityEntry {
-                                algorithm: algo,
-                                digest,
-                                digest_base64: base64_str.to_string(),
-                            }],
-                        });
-                    }
+            let (algo, base64_str) = if bytes.len() > 7 && bytes[6] == b'-' {
+                match &bytes[..6] {
+                    b"sha512" => (Algorithm::Sha512, &input[7..]),
+                    b"sha256" => (Algorithm::Sha256, &input[7..]),
+                    b"sha384" => (Algorithm::Sha384, &input[7..]),
+                    _ => (
+                        Algorithm::from_str(std::str::from_utf8(&bytes[..6]).unwrap_or(""))?,
+                        &input[7..],
+                    ),
                 }
-            }
+            } else if bytes.len() > 5 && bytes[..5] == *b"sha1-" {
+                (Algorithm::Sha1, &input[5..])
+            } else if let Some((algo_str, base64_str)) = input.split_once('-') {
+                if algo_str.is_empty() || base64_str.is_empty() {
+                    return Err(IntegrityError::InvalidFormat(input.to_string()));
+                }
+                (Algorithm::from_str(algo_str)?, base64_str)
+            } else {
+                return Err(IntegrityError::InvalidFormat(input.to_string()));
+            };
+
+            let digest = decode_base64_digest(base64_str.as_bytes())
+                .ok_or_else(|| IntegrityError::InvalidBase64(base64_str.to_string()))?;
+            return Ok(Self {
+                entries: vec![IntegrityEntry {
+                    algorithm: algo,
+                    digest,
+                    digest_base64: base64_str.to_string(),
+                }],
+            });
         }
 
         let trimmed = input.trim();
@@ -376,7 +449,6 @@ impl Integrity {
         }
 
         let mut strongest: Option<Algorithm> = None;
-        let mut decode_buf = [0u8; 128];
         for token in trimmed.split_whitespace() {
             let Some((algo_str, base64_str)) = token.split_once('-') else {
                 return Err(IntegrityError::InvalidFormat(token.to_string()));
@@ -386,19 +458,8 @@ impl Integrity {
             }
 
             let algo = Algorithm::from_str(algo_str)?;
-            let b64_bytes = base64_str.as_bytes();
-            match BASE64.decode_len(b64_bytes.len()) {
-                Ok(out_len) if out_len <= decode_buf.len() => {
-                    BASE64
-                        .decode_mut(b64_bytes, &mut decode_buf[..out_len])
-                        .map_err(|_| IntegrityError::InvalidBase64(base64_str.to_string()))?;
-                }
-                Ok(_) => {
-                    BASE64
-                        .decode(b64_bytes)
-                        .map_err(|_| IntegrityError::InvalidBase64(base64_str.to_string()))?;
-                }
-                Err(_) => return Err(IntegrityError::InvalidBase64(base64_str.to_string())),
+            if !validate_base64_aligned_fast(base64_str.as_bytes()) {
+                return Err(IntegrityError::InvalidBase64(base64_str.to_string()));
             }
 
             strongest = Some(strongest.map_or(algo, |curr| curr.max(algo)));

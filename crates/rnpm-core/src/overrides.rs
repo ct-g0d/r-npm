@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+const MAX_OVERRIDE_DEPTH: usize = 64;
+
 /// Value in an override definition: either an exact spec string or a nested map of overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -31,7 +33,11 @@ impl PrecompiledPattern {
     pub fn compile(raw_spec: &str) -> Self {
         let mut p = raw_spec.trim();
         p = p.strip_prefix("workspace:").unwrap_or(p).trim();
-        let p_extracted = extract_semver_range_from_spec(p);
+        let p_extracted = if p.as_bytes().contains(&b'#') {
+            extract_semver_range_from_spec(p)
+        } else {
+            None
+        };
         let p_str = p_extracted.as_deref().unwrap_or(p).trim();
 
         if p_str == "*"
@@ -43,8 +49,13 @@ impl PrecompiledPattern {
             return PrecompiledPattern::Any;
         }
 
-        if let Ok(ver) = Version::parse(p_str) {
-            return PrecompiledPattern::ExactVersion(ver);
+        let pb = p_str.as_bytes();
+        let looks_range_only = matches!(pb[0], b'^' | b'~' | b'>' | b'<')
+            || pb.iter().any(|&b| matches!(b, b' ' | b'\t' | b'*' | b'|'));
+        if !looks_range_only {
+            if let Some(ver) = Version::try_parse_strict(p_str) {
+                return PrecompiledPattern::ExactVersion(ver);
+            }
         }
 
         if let Ok(range) = Range::parse(p_str) {
@@ -143,11 +154,24 @@ fn split_parent_name_ver(parent_str: &str) -> (&str, &str) {
     }
 }
 
+type NestedScoreMemo<V> = FxHashMap<(usize, usize), Option<(V, (usize, usize))>>;
+
 impl PrecompiledNode {
     pub fn compile(
         rules: &BTreeMap<String, OverrideValue>,
         all_targets: &mut HashSet<String>,
     ) -> Self {
+        Self::compile_depth(rules, all_targets, 0)
+    }
+
+    fn compile_depth(
+        rules: &BTreeMap<String, OverrideValue>,
+        all_targets: &mut HashSet<String>,
+        depth: usize,
+    ) -> Self {
+        if depth >= MAX_OVERRIDE_DEPTH {
+            return Self::default();
+        }
         let mut rules_by_pkg: BTreeMap<String, Vec<PrecompiledRule>> = BTreeMap::new();
 
         for (k, v) in rules {
@@ -157,7 +181,9 @@ impl PrecompiledNode {
                 (k.as_str(), "", false)
             };
 
-            all_targets.insert(k_name.to_string());
+            if !all_targets.contains(k_name) {
+                all_targets.insert(k_name.to_string());
+            }
 
             let pattern = if has_spec {
                 PrecompiledPattern::compile(k_spec)
@@ -166,7 +192,11 @@ impl PrecompiledNode {
             };
 
             let nested = if let OverrideValue::Nested(ref sub_map) = v {
-                Some(PrecompiledNode::compile(sub_map, all_targets))
+                if depth + 1 < MAX_OVERRIDE_DEPTH {
+                    Some(PrecompiledNode::compile_depth(sub_map, all_targets, depth + 1))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -179,10 +209,11 @@ impl PrecompiledNode {
                 nested,
             };
 
-            rules_by_pkg
-                .entry(k_name.to_string())
-                .or_default()
-                .push(rule);
+            if let Some(list) = rules_by_pkg.get_mut(k_name) {
+                list.push(rule);
+            } else {
+                rules_by_pkg.insert(k_name.to_string(), vec![rule]);
+            }
         }
 
         Self { rules_by_pkg }
@@ -234,7 +265,12 @@ impl PrecompiledNode {
         dep_name: &str,
         requested_spec: &str,
     ) -> Option<&'a OverrideValue> {
-        self.find_in_nested_scored(rules, ancestors, dep_name, requested_spec)
+        let mut memo = if ancestors.len() > 4 {
+            Some(fx_map_with_capacity(16))
+        } else {
+            None
+        };
+        self.find_in_nested_scored(rules, ancestors, 0, dep_name, requested_spec, &mut memo)
             .map(|(val, _)| val)
     }
 
@@ -242,17 +278,31 @@ impl PrecompiledNode {
         &self,
         rules: &'a BTreeMap<String, OverrideValue>,
         ancestors: &[T],
+        offset: usize,
         dep_name: &str,
         requested_spec: &str,
+        memo: &mut Option<NestedScoreMemo<&'a OverrideValue>>,
     ) -> Option<(&'a OverrideValue, (usize, usize))> {
-        if ancestors.is_empty() {
+        if offset >= ancestors.len() {
             return self
                 .find_direct(rules, dep_name, requested_spec)
                 .map(|val| (val, (0, 0)));
         }
 
-        let (parent_name, parent_ver) = split_parent_name_ver(ancestors[0].as_ref());
-        let rule_list = self.rules_by_pkg.get(parent_name)?;
+        let memo_key = (self as *const PrecompiledNode as usize, offset);
+        if let Some(ref map) = memo {
+            if let Some(&cached) = map.get(&memo_key) {
+                return cached;
+            }
+        }
+
+        let (parent_name, parent_ver) = split_parent_name_ver(ancestors[offset].as_ref());
+        let Some(rule_list) = self.rules_by_pkg.get(parent_name) else {
+            if let Some(ref mut map) = memo {
+                map.insert(memo_key, None);
+            }
+            return None;
+        };
         let mut best: Option<(&'a OverrideValue, (usize, usize))> = None;
 
         for want_spec in [true, false] {
@@ -274,16 +324,19 @@ impl PrecompiledNode {
 
                 if matches_parent {
                     let mut rule_best: Option<(&'a OverrideValue, (usize, usize))> = None;
-                    for next_idx in 1..ancestors.len() {
+                    for next_idx in (offset + 1)..ancestors.len() {
                         if let Some((res, (child_end, child_depth))) = nested_node
                             .find_in_nested_scored(
                                 nested_map,
-                                &ancestors[next_idx..],
+                                ancestors,
+                                next_idx,
                                 dep_name,
                                 requested_spec,
+                                memo,
                             )
                         {
-                            let score = (next_idx + child_end, 1 + child_depth);
+                            let step = next_idx - offset;
+                            let score = (step + child_end, 1 + child_depth);
                             if rule_best.is_none_or(|(_, s)| score > s) {
                                 rule_best = Some((res, score));
                             }
@@ -305,6 +358,9 @@ impl PrecompiledNode {
             }
         }
 
+        if let Some(ref mut map) = memo {
+            map.insert(memo_key, best);
+        }
         best
     }
 }
@@ -368,7 +424,11 @@ impl FastNode {
         nested_targets: &mut FxHashSet<String>,
         has_references: &mut bool,
         in_nested: bool,
+        depth: usize,
     ) -> Self {
+        if depth >= MAX_OVERRIDE_DEPTH {
+            return Self::default();
+        }
         let mut rules_by_pkg: FxHashMap<String, Vec<FastRule>> =
             fx_map_with_capacity(rules.len());
 
@@ -379,8 +439,10 @@ impl FastNode {
                 (k.as_str(), "", false)
             };
 
-            all_targets.insert(k_name.to_string());
-            if in_nested {
+            if !all_targets.contains(k_name) {
+                all_targets.insert(k_name.to_string());
+            }
+            if in_nested && !nested_targets.contains(k_name) {
                 nested_targets.insert(k_name.to_string());
             }
 
@@ -407,16 +469,19 @@ impl FastNode {
                         }
                         _ => None,
                     };
-                    (
-                        dot,
+                    let sub_node = if depth + 1 < MAX_OVERRIDE_DEPTH {
                         Some(FastNode::compile(
                             sub_map,
                             all_targets,
                             nested_targets,
                             has_references,
                             true,
-                        )),
-                    )
+                            depth + 1,
+                        ))
+                    } else {
+                        None
+                    };
+                    (dot, sub_node)
                 }
             };
 
@@ -427,10 +492,11 @@ impl FastNode {
                 nested,
             };
 
-            rules_by_pkg
-                .entry(k_name.to_string())
-                .or_default()
-                .push(rule);
+            if let Some(list) = rules_by_pkg.get_mut(k_name) {
+                list.push(rule);
+            } else {
+                rules_by_pkg.insert(k_name.to_string(), vec![rule]);
+            }
         }
 
         Self { rules_by_pkg }
@@ -458,21 +524,35 @@ impl FastNode {
         None
     }
 
-    fn find_in_nested_scored<T: AsRef<str>>(
-        &self,
-        ancestors: &[T],
+    fn find_in_nested_scored<'a>(
+        &'a self,
+        ancestors: &[(&str, &str)],
+        offset: usize,
         dep_name: &str,
         requested_spec: &str,
-    ) -> Option<(&str, (usize, usize))> {
-        if ancestors.is_empty() {
+        memo: &mut Option<NestedScoreMemo<&'a str>>,
+    ) -> Option<(&'a str, (usize, usize))> {
+        if offset >= ancestors.len() {
             return self
                 .find_direct(dep_name, requested_spec)
                 .map(|val| (val, (0, 0)));
         }
 
-        let (parent_name, parent_ver) = split_parent_name_ver(ancestors[0].as_ref());
-        let rule_list = self.rules_by_pkg.get(parent_name)?;
-        let mut best: Option<(&str, (usize, usize))> = None;
+        let memo_key = (self as *const FastNode as usize, offset);
+        if let Some(ref map) = memo {
+            if let Some(&cached) = map.get(&memo_key) {
+                return cached;
+            }
+        }
+
+        let (parent_name, parent_ver) = ancestors[offset];
+        let Some(rule_list) = self.rules_by_pkg.get(parent_name) else {
+            if let Some(ref mut map) = memo {
+                map.insert(memo_key, None);
+            }
+            return None;
+        };
+        let mut best: Option<(&'a str, (usize, usize))> = None;
 
         for want_spec in [true, false] {
             for rule in rule_list {
@@ -490,16 +570,19 @@ impl FastNode {
                 };
 
                 if matches_parent {
-                    let mut rule_best: Option<(&str, (usize, usize))> = None;
-                    for next_idx in 1..ancestors.len() {
+                    let mut rule_best: Option<(&'a str, (usize, usize))> = None;
+                    for next_idx in (offset + 1)..ancestors.len() {
                         if let Some((res, (child_end, child_depth))) = nested_node
                             .find_in_nested_scored(
-                                &ancestors[next_idx..],
+                                ancestors,
+                                next_idx,
                                 dep_name,
                                 requested_spec,
+                                memo,
                             )
                         {
-                            let score = (next_idx + child_end, 1 + child_depth);
+                            let step = next_idx - offset;
+                            let score = (step + child_end, 1 + child_depth);
                             if rule_best.is_none_or(|(_, s)| score > s) {
                                 rule_best = Some((res, score));
                             }
@@ -519,6 +602,9 @@ impl FastNode {
             }
         }
 
+        if let Some(ref mut map) = memo {
+            map.insert(memo_key, best);
+        }
         best
     }
 }
@@ -542,6 +628,7 @@ impl FastOverridesIndex {
             &mut nested_targets,
             &mut has_references,
             false,
+            0,
         );
         Self {
             all_target_names: all_targets,
@@ -1042,13 +1129,34 @@ impl Overrides {
         // 1. Check nested scoped overrides, preferring the closest matched ancestor
         //    and breaking ties in favor of deeper/more-specific ancestor chains.
         if !ancestors.is_empty() && fast.nested_target_names.contains(dep_name) {
+            let mut stack_buf = [("", ""); 16];
+            let mut heap_buf: Vec<(&str, &str)> = Vec::new();
+            let split_ancestors: &[(&str, &str)] = if ancestors.len() <= 16 {
+                for (dst, src) in stack_buf[..ancestors.len()].iter_mut().zip(ancestors.iter()) {
+                    *dst = split_parent_name_ver(src.as_ref());
+                }
+                &stack_buf[..ancestors.len()]
+            } else {
+                heap_buf.reserve(ancestors.len());
+                for src in ancestors {
+                    heap_buf.push(split_parent_name_ver(src.as_ref()));
+                }
+                &heap_buf
+            };
+            let mut memo = if split_ancestors.len() > 4 {
+                Some(fx_map_with_capacity(16))
+            } else {
+                None
+            };
             let mut best: Option<(&str, (usize, usize))> = None;
-            for i in 0..ancestors.len() {
-                let slice = &ancestors[i..];
-                if let Some((val, (end_offset, depth))) =
-                    fast.root_node
-                        .find_in_nested_scored(slice, dep_name, requested_spec)
-                {
+            for i in 0..split_ancestors.len() {
+                if let Some((val, (end_offset, depth))) = fast.root_node.find_in_nested_scored(
+                    split_ancestors,
+                    i,
+                    dep_name,
+                    requested_spec,
+                    &mut memo,
+                ) {
                     let score = (i + end_offset, depth);
                     if best.is_none_or(|(_, best_score)| score > best_score) {
                         best = Some((val, score));
@@ -1108,13 +1216,16 @@ impl Overrides {
     }
 }
 
-fn parse_override_val(val: &serde_json::Value) -> Option<OverrideValue> {
+fn parse_override_val_depth(val: &serde_json::Value, depth: usize) -> Option<OverrideValue> {
+    if depth >= MAX_OVERRIDE_DEPTH {
+        return None;
+    }
     match val {
         serde_json::Value::String(s) => Some(OverrideValue::Exact(s.clone())),
         serde_json::Value::Number(n) => Some(OverrideValue::Exact(n.to_string())),
         serde_json::Value::Object(_) => {
             let mut sub_map = BTreeMap::new();
-            parse_overrides_into_map(val, &mut sub_map);
+            parse_overrides_into_map_depth(val, &mut sub_map, depth + 1);
             Some(OverrideValue::Nested(sub_map))
         }
         _ => None,
@@ -1122,17 +1233,31 @@ fn parse_override_val(val: &serde_json::Value) -> Option<OverrideValue> {
 }
 
 fn parse_overrides_into_map(val: &serde_json::Value, rules: &mut BTreeMap<String, OverrideValue>) {
+    parse_overrides_into_map_depth(val, rules, 0);
+}
+
+fn parse_overrides_into_map_depth(
+    val: &serde_json::Value,
+    rules: &mut BTreeMap<String, OverrideValue>,
+    depth: usize,
+) {
+    if depth >= MAX_OVERRIDE_DEPTH {
+        return;
+    }
     let serde_json::Value::Object(map) = val else {
         return;
     };
 
     for (k, v) in map {
-        let Some(parsed_val) = parse_override_val(v) else {
+        let parts = split_arrow_key(k);
+        if depth + parts.len() > MAX_OVERRIDE_DEPTH {
+            continue;
+        }
+        let Some(parsed_val) = parse_override_val_depth(v, depth + parts.len() - 1) else {
             continue;
         };
 
-        let parts = split_arrow_key(k);
-        insert_override_rule(rules, &parts, parsed_val);
+        insert_override_rule_depth(rules, &parts, parsed_val, depth);
     }
 }
 
@@ -1207,7 +1332,7 @@ fn has_version_context(segment: &[u8]) -> bool {
     let mut found_first_non_ws = false;
 
     for &b in segment {
-        if !found_first_non_ws && !b.is_ascii_whitespace() && b < 0x80 {
+        if !found_first_non_ws && !b.is_ascii_whitespace() {
             found_first_non_ws = true;
             if b == b'@' {
                 first_non_ws_is_at = true;
@@ -1227,65 +1352,69 @@ fn has_version_context(segment: &[u8]) -> bool {
     }
 }
 
-/// Inserts a multi-hop override path into a nested `BTreeMap<String, OverrideValue>`.
-fn insert_override_rule(
+fn merge_override_entry(
+    map: &mut BTreeMap<String, OverrideValue>,
+    target: &str,
+    value: OverrideValue,
+    depth: usize,
+) {
+    if depth >= MAX_OVERRIDE_DEPTH {
+        return;
+    }
+    match map.get_mut(target) {
+        None => {
+            map.insert(target.to_string(), value);
+        }
+        Some(existing) => match (&mut *existing, value) {
+            (OverrideValue::Exact(ref mut curr), OverrideValue::Exact(new_val)) => {
+                *curr = new_val;
+            }
+            (OverrideValue::Nested(existing_map), OverrideValue::Exact(new_val)) => {
+                existing_map.insert(".".to_string(), OverrideValue::Exact(new_val));
+            }
+            (OverrideValue::Exact(curr), OverrideValue::Nested(mut incoming_map)) => {
+                let old_val = std::mem::take(curr);
+                incoming_map.insert(".".to_string(), OverrideValue::Exact(old_val));
+                *existing = OverrideValue::Nested(incoming_map);
+            }
+            (OverrideValue::Nested(existing_map), OverrideValue::Nested(incoming_map)) => {
+                for (k, v) in incoming_map {
+                    merge_override_entry(existing_map, &k, v, depth + 1);
+                }
+            }
+        },
+    }
+}
+
+/// Inserts a multi-hop override path iteratively into a nested `BTreeMap<String, OverrideValue>`.
+fn insert_override_rule_depth(
     map: &mut BTreeMap<String, OverrideValue>,
     parts: &[String],
     value: OverrideValue,
+    base_depth: usize,
 ) {
-    if parts.is_empty() {
+    if parts.is_empty() || base_depth + parts.len() > MAX_OVERRIDE_DEPTH {
         return;
     }
 
-    if parts.len() == 1 {
-        let target = &parts[0];
-        match map.get_mut(target) {
-            None => {
-                map.insert(target.clone(), value);
-            }
-            Some(existing) => match (&mut *existing, value) {
-                (OverrideValue::Exact(ref mut curr), OverrideValue::Exact(new_val)) => {
-                    *curr = new_val;
-                }
-                (OverrideValue::Nested(existing_map), OverrideValue::Exact(new_val)) => {
-                    existing_map.insert(".".to_string(), OverrideValue::Exact(new_val));
-                }
-                (OverrideValue::Exact(curr), OverrideValue::Nested(mut incoming_map)) => {
-                    let old_val = std::mem::take(curr);
-                    incoming_map.insert(".".to_string(), OverrideValue::Exact(old_val));
-                    *existing = OverrideValue::Nested(incoming_map);
-                }
-                (OverrideValue::Nested(existing_map), OverrideValue::Nested(incoming_map)) => {
-                    for (k, v) in incoming_map {
-                        insert_override_rule(existing_map, &[k], v);
-                    }
-                }
-            },
+    let mut curr_map = map;
+    for part in &parts[..parts.len() - 1] {
+        if !curr_map.contains_key(part) {
+            curr_map.insert(part.clone(), OverrideValue::Nested(BTreeMap::new()));
+        } else if let Some(OverrideValue::Exact(curr)) = curr_map.get_mut(part) {
+            let old_val = std::mem::take(curr);
+            let mut new_map = BTreeMap::new();
+            new_map.insert(".".to_string(), OverrideValue::Exact(old_val));
+            curr_map.insert(part.clone(), OverrideValue::Nested(new_map));
         }
-    } else {
-        let first = &parts[0];
-        let sub_map = match map.get_mut(first) {
-            Some(OverrideValue::Nested(sub)) => sub,
-            Some(OverrideValue::Exact(curr)) => {
-                let old_val = std::mem::take(curr);
-                let mut new_map = BTreeMap::new();
-                new_map.insert(".".to_string(), OverrideValue::Exact(old_val));
-                *map.get_mut(first).unwrap() = OverrideValue::Nested(new_map);
-                match map.get_mut(first).unwrap() {
-                    OverrideValue::Nested(sub) => sub,
-                    _ => unreachable!(),
-                }
-            }
-            None => {
-                map.insert(first.clone(), OverrideValue::Nested(BTreeMap::new()));
-                match map.get_mut(first).unwrap() {
-                    OverrideValue::Nested(sub) => sub,
-                    _ => unreachable!(),
-                }
-            }
-        };
-        insert_override_rule(sub_map, &parts[1..], value);
+        match curr_map.get_mut(part) {
+            Some(OverrideValue::Nested(sub)) => curr_map = sub,
+            _ => return,
+        }
     }
+
+    let leaf = &parts[parts.len() - 1];
+    merge_override_entry(curr_map, leaf, value, base_depth + parts.len() - 1);
 }
 
 impl Overrides {
@@ -1297,13 +1426,16 @@ impl Overrides {
         if self.fast_idx_stamp == self.rules.stamp() {
             return self.fast_idx.all_target_names.contains(name);
         }
-        fn walk(rules: &BTreeMap<String, OverrideValue>, name: &str) -> bool {
+        fn walk(rules: &BTreeMap<String, OverrideValue>, name: &str, depth: usize) -> bool {
+            if depth >= MAX_OVERRIDE_DEPTH {
+                return false;
+            }
             rules.iter().any(|(key, value)| {
                 parse_key_and_spec(key).map_or(key.as_str(), |(key_name, _)| key_name) == name
-                    || matches!(value, OverrideValue::Nested(nested) if walk(nested, name))
+                    || matches!(value, OverrideValue::Nested(nested) if walk(nested, name, depth + 1))
             })
         }
-        walk(&self.rules, name)
+        walk(&self.rules, name, 0)
     }
 
     /// Fast `mentions` bypassing `rules` mutation check.
@@ -2171,5 +2303,13 @@ mod tests {
         assert!(ranges_intersect(&Range::parse("*.*").unwrap(), &r_pre));
         assert!(ranges_intersect(&Range::parse("x.x.x").unwrap(), &r_pre));
         assert!(!ranges_intersect(&r_pre, &Range::parse("*.*").unwrap()));
+    }
+
+    #[test]
+    fn test_has_version_context_non_ascii_leading_byte() {
+        assert!(has_version_context("é@1.0.0".as_bytes()));
+        assert!(has_version_context("  é@>1.0.0".as_bytes()));
+        assert!(!has_version_context("@scope/pkg".as_bytes()));
+        assert!(has_version_context("@scope/pkg@1.0.0".as_bytes()));
     }
 }

@@ -11,6 +11,7 @@ pub fn diagnostic(error: &reqwest::Error) -> Option<(&'static str, String)> {
     while let Some(cause) = source {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             kind = Some(io.kind());
+            dns |= is_dns_io_error(io);
         }
         dns |= cause.to_string().to_ascii_lowercase().contains("dns error");
         source = cause.source();
@@ -95,6 +96,20 @@ fn format_diagnostic_message(
         .replace("npm error \n", "npm error\n")
 }
 
+fn is_dns_io_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(11001..=11004)) {
+        return true;
+    }
+    let msg_lower = err.to_string().to_ascii_lowercase();
+    msg_lower.contains("dns")
+        || msg_lower.contains("failed to lookup address")
+        || msg_lower.contains("no such host")
+        || msg_lower.contains("name or service not known")
+        || msg_lower.contains("temporary failure in name resolution")
+        || msg_lower.contains("nodename nor servname provided")
+}
+
 /// Format a direct IO/transport error for npm error-contract parity.
 pub(crate) fn format_io_error(
     url: &url::Url,
@@ -107,12 +122,7 @@ pub(crate) fn format_io_error(
     };
     let port = url.port_or_known_default().unwrap_or(80);
     let kind = err.kind();
-    let msg_lower = err.to_string().to_ascii_lowercase();
-    let dns = msg_lower.contains("dns")
-        || msg_lower.contains("failed to lookup address")
-        || msg_lower.contains("no such host")
-        || msg_lower.contains("name or service not known")
-        || msg_lower.contains("temporary failure in name resolution");
+    let dns = is_dns_io_error(err);
 
     let (code, syscall, reason) = if dns {
         (
@@ -165,5 +175,32 @@ pub fn format_http(error: &reqwest::Error) -> String {
             source = cause.source();
         }
         msg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_io_error_classifies_dns_errors_locale_independently() {
+        let url = url::Url::parse("http://rnpm-network-test.invalid/dep").unwrap();
+        #[cfg(windows)]
+        {
+            let err = std::io::Error::from_raw_os_error(11001);
+            let formatted = format_io_error(&url, &err, true, false);
+            assert!(
+                formatted.contains("npm error code ENOTFOUND")
+                    && formatted.contains("getaddrinfo ENOTFOUND rnpm-network-test.invalid"),
+                "expected ENOTFOUND for WSAHOST_NOT_FOUND (11001), got:\n{formatted}"
+            );
+        }
+        let err = std::io::Error::other("nodename nor servname provided, or not known");
+        let formatted = format_io_error(&url, &err, true, false);
+        assert!(
+            formatted.contains("npm error code ENOTFOUND")
+                && formatted.contains("getaddrinfo ENOTFOUND rnpm-network-test.invalid"),
+            "expected ENOTFOUND for macOS DNS error, got:\n{formatted}"
+        );
     }
 }

@@ -5,6 +5,8 @@ use crate::manifest::{Manifest, ManifestFormat};
 use crate::ordered_json::{OrderedJsonMap, OrderedJsonValue};
 use crate::semver::Version;
 
+const MAX_PATH_DEPTH: usize = 128;
+
 /// Represents a single segment in a package manifest property path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathSegment {
@@ -192,6 +194,9 @@ pub fn parse_path(path: &str) -> Result<Vec<PathSegment>> {
                     i += 1;
                 }
             }
+            if escaped {
+                bail!("Dangling backslash in path expression: '{}'", path);
+            }
             let key = key.trim();
             if key.is_empty() {
                 bail!("Empty key segment in path expression: '{}'", path);
@@ -202,6 +207,13 @@ pub fn parse_path(path: &str) -> Result<Vec<PathSegment>> {
 
     if segments.is_empty() {
         bail!("No valid segments in path expression: '{}'", path);
+    }
+    if segments.len() > MAX_PATH_DEPTH {
+        bail!(
+            "Path depth {} exceeds maximum allowed limit ({})",
+            segments.len(),
+            MAX_PATH_DEPTH
+        );
     }
 
     Ok(segments)
@@ -286,6 +298,13 @@ pub fn set_value(
 ) -> Result<()> {
     if segments.is_empty() {
         bail!("Path cannot be empty");
+    }
+    if segments.len() > MAX_PATH_DEPTH {
+        bail!(
+            "Path depth {} exceeds maximum allowed limit ({})",
+            segments.len(),
+            MAX_PATH_DEPTH
+        );
     }
 
     if let Some(PathSegment::Key(first_key)) = segments.first() {
@@ -438,7 +457,9 @@ pub fn set_value(
                         };
                         map.insert(key.clone(), new_container);
                     }
-                    current = map.get_mut(key).unwrap();
+                    current = map
+                        .get_mut(key)
+                        .ok_or_else(|| anyhow!("Missing intermediate property '{}'", key))?;
                 }
                 OrderedJsonValue::Array(arr) => {
                     let idx = key.parse::<usize>().map_err(|_| {
@@ -478,7 +499,9 @@ pub fn set_value(
                     map.insert(key.clone(), new_container);
                     *current = OrderedJsonValue::Object(map);
                     if let OrderedJsonValue::Object(m) = current {
-                        current = m.get_mut(key).unwrap();
+                        current = m
+                            .get_mut(key)
+                            .ok_or_else(|| anyhow!("Missing intermediate property '{}'", key))?;
                     }
                 }
             },
@@ -527,7 +550,9 @@ pub fn set_value(
                             };
                             map.insert(key.clone(), new_container);
                         }
-                        current = map.get_mut(&key).unwrap();
+                        current = map
+                            .get_mut(&key)
+                            .ok_or_else(|| anyhow!("Missing intermediate property '{}'", key))?;
                     }
                     _ => {
                         let mut arr = Vec::new();
@@ -553,8 +578,9 @@ pub fn set_value(
                     } else {
                         OrderedJsonValue::Object(OrderedJsonMap::new())
                     };
+                    let idx = arr.len();
                     arr.push(new_container);
-                    current = arr.last_mut().unwrap();
+                    current = &mut arr[idx];
                 }
                 _ => {
                     let new_container = if next_is_array {
@@ -564,7 +590,7 @@ pub fn set_value(
                     };
                     *current = OrderedJsonValue::Array(vec![new_container]);
                     if let OrderedJsonValue::Array(a) = current {
-                        current = a.last_mut().unwrap();
+                        current = &mut a[0];
                     }
                 }
             },
@@ -710,8 +736,7 @@ pub fn resolve_manifest_path(manifest_path: &Path) -> PathBuf {
 ///
 /// - If `field_paths` is empty, returns entire `package.json` formatted as JSON.
 /// - If single field:
-///   - If resolved value is a primitive string and `json` is `false`, returns raw string (without quotes).
-///   - Otherwise, returns resolved value formatted as pretty-printed JSON.
+///   - Returns the resolved value formatted as pretty-printed JSON (`_json` is intentionally ignored for npm 11 parity, which always emits JSON).
 ///   - If the field does not exist, returns `{}`.
 /// - If multiple fields:
 ///   - Returns a JSON object with `{ field_path: resolved_value, ... }` formatted as pretty-printed JSON.

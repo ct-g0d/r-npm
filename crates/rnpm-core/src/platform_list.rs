@@ -53,7 +53,7 @@ impl From<String> for PlatformList {
 
 impl Serialize for PlatformList {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.scalar {
+        if self.scalar && self.values.len() == 1 {
             self.values[0].serialize(serializer)
         } else {
             self.values.serialize(serializer)
@@ -84,5 +84,28 @@ impl<'de> Deserialize<'de> for PlatformList {
             }
         }
         deserializer.deserialize_any(PlatformVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialize_handles_scalar_array_and_empty_defensively() {
+        let scalar = PlatformList::from("linux".to_string());
+        assert_eq!(serde_json::to_string(&scalar).unwrap(), "\"linux\"");
+
+        let list = PlatformList::from(vec!["linux".to_string(), "darwin".to_string()]);
+        assert_eq!(
+            serde_json::to_string(&list).unwrap(),
+            "[\"linux\",\"darwin\"]"
+        );
+
+        let empty_scalar = PlatformList {
+            values: Vec::new(),
+            scalar: true,
+        };
+        assert_eq!(serde_json::to_string(&empty_scalar).unwrap(), "[]");
     }
 }

@@ -78,6 +78,17 @@ fn is_git_spec(s: &str) -> bool {
     }
 }
 
+#[inline]
+fn is_bare_file_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    s.starts_with('.')
+        || s.starts_with("~/")
+        || s.starts_with("~\\")
+        || s.starts_with('/')
+        || s.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
 impl PackageTarget {
     /// Checks if a string is an SCP-syntax git URL, e.g. `git@github.com:org/repo.git`
     /// or `deploy@gitlab.com:org/repo.git`.
@@ -88,32 +99,62 @@ impl PackageTarget {
     /// This prevents misclassifying registry specs like `git@1.0.0`, `git@npm:other`, or `git@file:./foo` as git URLs.
     pub fn is_scp_git_url(s: &str) -> bool {
         let bytes = s.as_bytes();
-        if bytes.is_empty() || bytes[0] == b'@' || !s.contains(':') {
+        if bytes.is_empty() || bytes[0] == b'@' {
             return false;
         }
 
-        if let Some((user, rest)) = s.split_once('@') {
-            if user.is_empty()
-                || user.contains('/')
-                || user.contains('\\')
-                || user.contains(':')
-                || user.chars().any(|c| c.is_whitespace())
-            {
+        let mut at_idx: Option<usize> = None;
+        let mut colon_idx: Option<usize> = None;
+        let mut dot_in_host: Option<usize> = None;
+        let mut saw_non_ascii = false;
+
+        for (i, &b) in bytes.iter().enumerate() {
+            if b >= 0x80 {
+                saw_non_ascii = true;
+                continue;
+            }
+            if b.is_ascii_whitespace() {
                 return false;
             }
-            if let Some((host, path)) = rest.split_once(':') {
-                let valid_host = host
-                    .split_once('.')
-                    .is_some_and(|(left, right)| !left.is_empty() && !right.is_empty())
-                    && !host.contains('/')
-                    && !host.contains('\\')
-                    && !host.chars().any(|c| c.is_whitespace());
-                return valid_host
-                    && !path.is_empty()
-                    && !path.chars().any(|c| c.is_whitespace());
+            match at_idx {
+                None => {
+                    if b == b'@' {
+                        if i == 0 {
+                            return false;
+                        }
+                        at_idx = Some(i);
+                    } else if matches!(b, b'/' | b'\\' | b':') {
+                        return false;
+                    }
+                }
+                Some(at) => {
+                    if colon_idx.is_none() {
+                        if b == b':' {
+                            // Require non-empty left and right parts around the first dot in host.
+                            let Some(dot) = dot_in_host else {
+                                return false;
+                            };
+                            if dot <= at + 1 || dot + 1 >= i {
+                                return false;
+                            }
+                            colon_idx = Some(i);
+                        } else if matches!(b, b'/' | b'\\') {
+                            return false;
+                        } else if b == b'.' && dot_in_host.is_none() {
+                            dot_in_host = Some(i);
+                        }
+                    }
+                }
             }
         }
-        false
+
+        let Some(colon) = colon_idx else {
+            return false;
+        };
+        if colon + 1 >= bytes.len() {
+            return false;
+        }
+        !saw_non_ascii || !s.chars().any(char::is_whitespace)
     }
 
     pub fn parse(spec: &str) -> Result<Self, SpecError> {
@@ -122,16 +163,19 @@ impl PackageTarget {
 
     #[inline]
     fn parse_trimmed(trimmed_spec: &str) -> Result<Self, SpecError> {
-        if trimmed_spec.is_empty() || trimmed_spec == "*" {
+        if trimmed_spec.is_empty() {
             return Ok(PackageTarget::Range(
-                Range::parse("*").map_err(|e| SpecError::Semver(e.to_string()))?,
+                Range::parse("").map_err(|e| SpecError::Semver(e.to_string()))?,
             ));
+        }
+        if trimmed_spec == "*" {
+            return Ok(PackageTarget::Range(Range::wildcard()));
         }
 
         // Fast path for the ~95% most common semver range, exact version, and dist-tag specs:
         // - Ranges starting with '^', '~' (excluding "~/"), '>', '<' -> Range directly (skip Version::parse error alloc!)
         // - '=' -> Version or Range
-        // - Digits or 'v' + digit without ':', '/', '@' -> Version or Range
+        // - Digits or 'v' + digit without ':', '/', '@' -> Version (if >=2 dots & no space/*/| ) or Range
         // - ASCII alphabetic tag (not 'v'/'V'/'x'/'X') without ':', '/', '@', whitespace -> Tag directly
         let bytes = trimmed_spec.as_bytes();
         let first = bytes[0];
@@ -142,7 +186,7 @@ impl PackageTarget {
             return Ok(PackageTarget::Workspace(trimmed_spec[10..].trim().to_string()));
         }
         if matches!(first, b'^' | b'>' | b'<')
-            || (first == b'~' && bytes.get(1) != Some(&b'/'))
+            || (first == b'~' && !matches!(bytes.get(1), Some(b'/') | Some(b'\\')))
         {
             if let Ok(range) = Range::parse(trimmed_spec) {
                 return Ok(PackageTarget::Range(range));
@@ -154,8 +198,22 @@ impl PackageTarget {
                     && bytes[1].is_ascii_digit()))
                 && !bytes.iter().any(|&b| matches!(b, b':' | b'/' | b'@')))
         {
-            if let Ok(ver) = Version::parse(trimmed_spec) {
-                return Ok(PackageTarget::Version(ver));
+            let mut dots = 0u8;
+            let mut has_range_only = false;
+            for &b in bytes {
+                if b == b'.' {
+                    dots = dots.saturating_add(1);
+                } else if matches!(b, b'*' | b'|')
+                    || (first != b'=' && matches!(b, b' ' | b'\t'))
+                {
+                    has_range_only = true;
+                    break;
+                }
+            }
+            if dots >= 2 && !has_range_only {
+                if let Some(ver) = Version::try_parse_strict(trimmed_spec) {
+                    return Ok(PackageTarget::Version(ver));
+                }
             }
             if let Ok(range) = Range::parse(trimmed_spec) {
                 return Ok(PackageTarget::Range(range));
@@ -167,22 +225,7 @@ impl PackageTarget {
             return Ok(PackageTarget::Tag(trimmed_spec.to_string()));
         }
 
-        // Direct protocol prefixes & bare paths before github shorthand expansion
-        if let Some(alias_str) = trimmed_spec.strip_prefix("npm:") {
-            return Self::parse_alias(alias_str);
-        }
-        if let Some(ws_spec) = trimmed_spec.strip_prefix("workspace:") {
-            return Ok(PackageTarget::Workspace(ws_spec.trim().to_string()));
-        }
-        let raw_bytes = trimmed_spec.as_bytes();
-        let is_bare_path = trimmed_spec.starts_with('.')
-            || trimmed_spec.starts_with("~/")
-            || trimmed_spec.starts_with('/')
-            || trimmed_spec.starts_with('\\')
-            || (raw_bytes.len() >= 2
-                && raw_bytes[0].is_ascii_alphabetic()
-                && raw_bytes[1] == b':');
-        if trimmed_spec.starts_with("file:") || is_bare_path {
+        if trimmed_spec.starts_with("file:") || is_bare_file_path(trimmed_spec) {
             return Ok(PackageTarget::File(parse_file_path(trimmed_spec)));
         }
 
@@ -232,7 +275,7 @@ impl PackageTarget {
         }
 
         // Try exact version
-        if let Ok(ver) = Version::parse(s) {
+        if let Some(ver) = Version::try_parse_strict(s) {
             return Ok(PackageTarget::Version(ver));
         }
 
@@ -461,55 +504,57 @@ impl PackageSpec {
         }
 
         let bytes = trimmed_input.as_bytes();
-        let mut at_idx = None;
-        let mut has_delim_before_at = false;
-        for (idx, &b) in bytes.iter().enumerate() {
-            if b == b'@' {
-                at_idx = Some(idx);
-                break;
+        if !matches!(bytes[0], b'.' | b'~' | b'/' | b'\\') {
+            let mut at_idx = None;
+            let mut has_delim_before_at = false;
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b == b'@' {
+                    at_idx = Some(idx);
+                    break;
+                }
+                if matches!(b, b':' | b'/' | b'\\') {
+                    has_delim_before_at = true;
+                    break;
+                }
             }
-            if b == b':' || b == b'/' {
-                has_delim_before_at = true;
-                break;
-            }
-        }
-        if !has_delim_before_at {
-            let Some(at) = at_idx else {
-                return Ok(Self {
-                    name: trimmed_input.to_string(),
-                    target: PackageTarget::Tag("latest".to_string()),
-                });
-            };
-            let name = &trimmed_input[..at];
-            let spec = &trimmed_input[at + 1..];
-            if name.is_empty() || spec.is_empty() {
-                return Err(SpecError::InvalidFormat(trimmed_input.to_string()));
-            }
-            let spec_trimmed = spec.trim();
-            let sb = spec_trimmed.as_bytes();
-            let maybe_scp = sb.contains(&b':')
-                && !spec_trimmed.starts_with("npm:")
-                && !spec_trimmed.starts_with("file:")
-                && !spec_trimmed.starts_with("workspace:")
-                && !spec_trimmed.starts_with("http://")
-                && !spec_trimmed.starts_with("https://")
-                && PackageTarget::is_scp_git_url(trimmed_input);
-            if !maybe_scp {
-                return Ok(Self {
-                    name: name.to_string(),
-                    target: PackageTarget::parse_trimmed(spec_trimmed)?,
-                });
+            if !has_delim_before_at {
+                let Some(at) = at_idx else {
+                    return Ok(Self {
+                        name: trimmed_input.to_string(),
+                        target: PackageTarget::Tag("latest".to_string()),
+                    });
+                };
+                let name = &trimmed_input[..at];
+                let spec = &trimmed_input[at + 1..];
+                if name.is_empty() || spec.is_empty() {
+                    return Err(SpecError::InvalidFormat(trimmed_input.to_string()));
+                }
+                let spec_trimmed = spec.trim();
+                let sb = spec_trimmed.as_bytes();
+                let maybe_scp = sb.contains(&b':')
+                    && !spec_trimmed.starts_with("npm:")
+                    && !spec_trimmed.starts_with("file:")
+                    && !spec_trimmed.starts_with("workspace:")
+                    && !spec_trimmed.starts_with("http://")
+                    && !spec_trimmed.starts_with("https://")
+                    && PackageTarget::is_scp_git_url(trimmed_input);
+                if !maybe_scp {
+                    return Ok(Self {
+                        name: name.to_string(),
+                        target: PackageTarget::parse_trimmed(spec_trimmed)?,
+                    });
+                }
             }
         }
 
-        // Direct protocol prefixes before github shorthand expansion
+        // Direct protocol prefixes & bare paths before github shorthand expansion
         if let Some(ws_str) = trimmed_input.strip_prefix("workspace:") {
             return Ok(Self {
                 name: "workspace".to_string(),
                 target: PackageTarget::Workspace(ws_str.trim().to_string()),
             });
         }
-        if trimmed_input.starts_with("file:") {
+        if trimmed_input.starts_with("file:") || is_bare_file_path(trimmed_input) {
             let path = parse_file_path(trimmed_input);
             let name = extract_path_package_name(&path);
             return Ok(Self {
@@ -529,35 +574,6 @@ impl PackageSpec {
 
         let expanded = expand_github_shorthand(trimmed_input);
         let trimmed = expanded.as_ref();
-
-        // Direct "workspace:" specifier without name (e.g. "workspace:*")
-        if let Some(ws_str) = trimmed.strip_prefix("workspace:") {
-            return Ok(Self {
-                name: "workspace".to_string(),
-                target: PackageTarget::Workspace(ws_str.trim().to_string()),
-            });
-        }
-
-        // Direct "file:" specifier without name (e.g. "file:../foo", "file:///abs")
-        if trimmed.starts_with("file:") {
-            let path = parse_file_path(trimmed);
-            let name = extract_path_package_name(&path);
-            return Ok(Self {
-                name,
-                target: PackageTarget::File(path),
-            });
-        }
-
-        // Direct "npm:" alias without alias name (e.g. "npm:bar@^1.0.0")
-        if let Some(alias_str) = trimmed.strip_prefix("npm:") {
-            let target = PackageTarget::parse_alias(alias_str)?;
-            if let PackageTarget::Alias { ref name, .. } = target {
-                return Ok(Self {
-                    name: name.clone(),
-                    target,
-                });
-            }
-        }
 
         // Direct Git specifier without name (e.g. "github:user/repo", "git+https://github.com/org/repo.git#v1.0.0")
         if is_git_spec(trimmed) {

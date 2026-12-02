@@ -21,6 +21,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const STACK_HEAD_BUF: usize = 4096;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_REDIRECT_DRAIN_BYTES: usize = 16 * 1024;
+const MAX_DECOMPRESS_PREALLOC: usize = 4 * 1024 * 1024;
 const CHUNK_SCRATCH_CAP: usize = 64 * 1024;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 const POOL_SHARDS: usize = 16;
@@ -214,6 +215,96 @@ impl Http1Pool {
         result
     }
 
+    /// Probes all idle keep-alive sockets for `key` after a reused connection fails with a stale
+    /// IO error (EOF/reset/broken-pipe), evicting dead/expired sockets in one batch so subsequent
+    /// requests do not trip one-by-one over a bank of server-closed idle connections.
+    fn purge_stale_for_host(&self, key: &str, max_idle_per_host: usize, idle_timeout: Duration) {
+        let shard = self.shard_for(key);
+        let drained = {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let shard_ref = &mut *guard;
+            let removed = shard_ref.by_host.remove(key);
+            if let Some(ref list) = removed {
+                shard_ref.total_idle = shard_ref.total_idle.saturating_sub(list.len());
+                if shard_ref.total_idle == 0 {
+                    shard_ref.fifo_order.clear();
+                }
+            }
+            removed
+        };
+
+        let Some(mut candidates) = drained else {
+            return;
+        };
+
+        let now = Instant::now();
+        let mut healthy: Vec<IdleConn> = Vec::new();
+        let mut dead: Vec<TcpStream> = Vec::new();
+        let mut probe = [0u8; 1];
+
+        while let Some(conn) = candidates.pop_front() {
+            if idle_timeout.is_zero()
+                || max_idle_per_host == 0
+                || now.saturating_duration_since(conn.last_used) >= idle_timeout
+            {
+                dead.push(conn.stream);
+                continue;
+            }
+            match conn.stream.try_read(&mut probe) {
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    healthy.push(conn);
+                }
+                _ => {
+                    dead.push(conn.stream);
+                }
+            }
+        }
+        drop(dead);
+
+        let mut overflow_drop: Vec<TcpStream> = Vec::new();
+        {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let shard_ref = &mut *guard;
+            if healthy.is_empty() || shard_ref.by_host.contains_key(key) {
+                // Either all probed sockets were dead/expired, or another task already checked in
+                // newer sockets while we probed; drop the older ones outside the lock so
+                // `by_host[key]` stays strictly chronological.
+                for conn in healthy {
+                    overflow_drop.push(conn.stream);
+                }
+            } else {
+                // `healthy` is ordered [oldest .. newest]; if the shard or per-host cap is
+                // smaller than `healthy.len()`, retain the newest `avail` sockets and drop oldest.
+                let avail = MAX_SHARD_IDLE_CONNS
+                    .saturating_sub(shard_ref.total_idle)
+                    .min(max_idle_per_host);
+                let skip = healthy.len().saturating_sub(avail);
+                let mut iter = healthy.into_iter();
+                for conn in iter.by_ref().take(skip) {
+                    overflow_drop.push(conn.stream);
+                }
+                for mut conn in iter {
+                    let seq = shard_ref.next_seq;
+                    shard_ref.next_seq = shard_ref.next_seq.wrapping_add(1);
+                    conn.seq = seq;
+                    if let Some(list) = shard_ref.by_host.get_mut(key) {
+                        list.push_back(conn);
+                    } else {
+                        let mut list = VecDeque::with_capacity(max_idle_per_host.min(16));
+                        list.push_back(conn);
+                        shard_ref.by_host.insert(key.to_owned(), list);
+                    }
+                    shard_ref.fifo_order.push_back((seq, key.to_owned()));
+                    shard_ref.total_idle += 1;
+                }
+            }
+            if shard_ref.fifo_order.len() > MAX_SHARD_IDLE_CONNS * 4 {
+                shard_ref.compact_fifo_order();
+            }
+        }
+        drop(overflow_drop);
+    }
+
     fn checkin(
         &self,
         key: &str,
@@ -255,14 +346,15 @@ impl Http1Pool {
                         shard_ref.fifo_order.pop_front();
                     }
                     1 => {
-                        let (_, evict_key) = shard_ref.fifo_order.pop_front().unwrap();
-                        if let Some(list) = shard_ref.by_host.get_mut(&evict_key) {
-                            if let Some(evicted) = list.pop_front() {
-                                shard_ref.total_idle -= 1;
-                                to_drop.push(evicted.stream);
-                            }
-                            if list.is_empty() {
-                                shard_ref.by_host.remove(&evict_key);
+                        if let Some((_, evict_key)) = shard_ref.fifo_order.pop_front() {
+                            if let Some(list) = shard_ref.by_host.get_mut(&evict_key) {
+                                if let Some(evicted) = list.pop_front() {
+                                    shard_ref.total_idle -= 1;
+                                    to_drop.push(evicted.stream);
+                                }
+                                if list.is_empty() {
+                                    shard_ref.by_host.remove(&evict_key);
+                                }
                             }
                         }
                     }
@@ -643,11 +735,54 @@ struct ParsedHeaders {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContentEncoding {
+pub(crate) enum ContentEncoding {
     Identity,
     Gzip,
     Deflate,
     Unsupported,
+}
+
+pub(crate) fn merge_content_encoding(mut current: ContentEncoding, val: &str) -> ContentEncoding {
+    for enc in val
+        .split(',')
+        .map(trim_ascii_ows_str)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity"))
+    {
+        if current != ContentEncoding::Identity {
+            return ContentEncoding::Unsupported;
+        }
+        if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
+            current = ContentEncoding::Gzip;
+        } else if enc.eq_ignore_ascii_case("deflate") {
+            current = ContentEncoding::Deflate;
+        } else {
+            return ContentEncoding::Unsupported;
+        }
+    }
+    current
+}
+
+pub(crate) fn decode_body_with_encoding(
+    raw_bytes: Vec<u8>,
+    encoding: ContentEncoding,
+    max_size: usize,
+) -> Result<Vec<u8>, RegistryError> {
+    match encoding {
+        ContentEncoding::Identity => Ok(raw_bytes),
+        ContentEncoding::Gzip => decompress_bounded(
+            MultiGzDecoder::new(&raw_bytes[..]),
+            raw_bytes.len(),
+            max_size,
+        ),
+        ContentEncoding::Deflate => decompress_http_deflate(&raw_bytes, max_size),
+        ContentEncoding::Unsupported => Err(RegistryError::Transport(HttpTransportError {
+            message: "Unsupported HTTP Content-Encoding".into(),
+            is_connect: false,
+            is_timeout: false,
+            is_decode: true,
+            is_transient: false,
+        })),
+    }
 }
 
 #[inline]
@@ -915,24 +1050,7 @@ fn parse_headers(raw: &[u8], collect_cache_metadata: bool) -> Result<ParsedHeade
                 content_encoding = ContentEncoding::Unsupported;
                 continue;
             };
-            for enc in val
-                .split(',')
-                .map(trim_ascii_ows_str)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity"))
-            {
-                if content_encoding != ContentEncoding::Identity {
-                    content_encoding = ContentEncoding::Unsupported;
-                    break;
-                }
-                if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") {
-                    content_encoding = ContentEncoding::Gzip;
-                } else if enc.eq_ignore_ascii_case("deflate") {
-                    content_encoding = ContentEncoding::Deflate;
-                } else {
-                    content_encoding = ContentEncoding::Unsupported;
-                    break;
-                }
-            }
+            content_encoding = merge_content_encoding(content_encoding, val);
         } else if name.eq_ignore_ascii_case(b"etag") {
             if etag.is_none() {
                 if let Ok(val) = std::str::from_utf8(val_bytes) {
@@ -1388,7 +1506,7 @@ impl<'a> BodySink<'a> {
             })
         } else {
             let cap = expected_len
-                .map(|l| (l as usize).min(4 * 1024 * 1024))
+                .map(|l| l.min(4 * 1024 * 1024) as usize)
                 .unwrap_or(0);
             Ok(Self {
                 mem: Some(Vec::with_capacity(cap)),
@@ -1426,15 +1544,15 @@ impl<'a> BodySink<'a> {
         if let Some(ref mut mem) = self.mem {
             let spill = self
                 .disk_threshold
-                .is_some_and(|t| mem.len() + data.len() > t);
+                .is_some_and(|t| mem.len().saturating_add(data.len()) > t);
             if !spill {
                 mem.extend_from_slice(data);
                 self.written += data.len() as u64;
                 return Ok(());
             }
-            let tp = self
-                .temp_path
-                .expect("temp_path required when disk_threshold is set");
+            let tp = self.temp_path.ok_or_else(|| {
+                RegistryError::Other("Missing temporary file path for disk spill".into())
+            })?;
             let raw = tokio::fs::File::create(tp).await.map_err(|e| {
                 RegistryError::Other(format!("Failed to create {}: {e}", tp.display()))
             })?;
@@ -1453,7 +1571,9 @@ impl<'a> BodySink<'a> {
             return Ok(());
         }
         if let Some(ref mut bw) = self.file {
-            let tp = self.temp_path.expect("temp_path required for file sink");
+            let tp = self.temp_path.ok_or_else(|| {
+                RegistryError::Other("Missing temporary file path for file sink".into())
+            })?;
             bw.write_all(data).await.map_err(|e| {
                 RegistryError::Other(format!("Failed to write {}: {e}", tp.display()))
             })?;
@@ -1729,6 +1849,12 @@ pub(crate) async fn execute_hop(
         // Fast synchronous try_write first; only arms Tokio timer on WouldBlock.
         if let Err(err) = write_all_fast(&mut stream, req_bytes, params.url, total_deadline).await {
             if reused && can_retry_stale && is_stale_reused_io(&err) {
+                drop(stream);
+                pool.purge_stale_for_host(
+                    pool_key,
+                    params.max_idle_per_host,
+                    params.pool_idle_timeout,
+                );
                 allow_pooled = false;
                 continue;
             }
@@ -1812,6 +1938,11 @@ pub(crate) async fn execute_hop(
                             && !te.is_timeout
                             && te.is_transient =>
                     {
+                        pool.purge_stale_for_host(
+                            pool_key,
+                            params.max_idle_per_host,
+                            params.pool_idle_timeout,
+                        );
                         allow_pooled = false;
                         break 0;
                     }
@@ -1821,6 +1952,11 @@ pub(crate) async fn execute_hop(
 
             if n == 0 {
                 if reused && can_retry_stale && filled == 0 {
+                    pool.purge_stale_for_host(
+                        pool_key,
+                        params.max_idle_per_host,
+                        params.pool_idle_timeout,
+                    );
                     allow_pooled = false;
                     break 0;
                 }
@@ -1972,6 +2108,7 @@ pub(crate) async fn execute_hop(
                         let decoded = match parsed.content_encoding {
                             ContentEncoding::Gzip => decompress_bounded(
                                 MultiGzDecoder::new(&bytes[..]),
+                                bytes.len(),
                                 MAX_ERROR_BODY_BYTES,
                             )
                             .unwrap_or(bytes),
@@ -2114,14 +2251,8 @@ pub(crate) async fn execute_hop(
         match target {
             BodyTarget::Metadata { max_size } => {
                 let raw_bytes = sink.mem.take().unwrap_or_default();
-                let final_bytes = match parsed.content_encoding {
-                    ContentEncoding::Identity => raw_bytes,
-                    ContentEncoding::Gzip => {
-                        decompress_bounded(MultiGzDecoder::new(&raw_bytes[..]), max_size)?
-                    }
-                    ContentEncoding::Deflate => decompress_http_deflate(&raw_bytes, max_size)?,
-                    ContentEncoding::Unsupported => unreachable!(),
-                };
+                let final_bytes =
+                    decode_body_with_encoding(raw_bytes, parsed.content_encoding, max_size)?;
                 return Ok(HopOutcome::Success {
                     etag: parsed.etag,
                     payload: BodyPayload::Bytes {
@@ -2487,7 +2618,7 @@ async fn read_chunked_body(
 
         if chunk_size == 0 {
             loop {
-                if buf.len() - pos >= 2 && &buf[pos..pos + 2] == b"\r\n" {
+                if buf.len().saturating_sub(pos) >= 2 && &buf[pos..pos + 2] == b"\r\n" {
                     pos += 2;
                     return Ok(pos == buf.len());
                 }
@@ -2611,7 +2742,7 @@ async fn read_chunked_body(
             }
         }
 
-        while buf.len() - pos < 2 {
+        while buf.len().saturating_sub(pos) < 2 {
             if pos > 0 {
                 buf.copy_within(pos.., 0);
                 buf.truncate(buf.len() - pos);
@@ -2771,15 +2902,27 @@ async fn read_error_body(
 fn decompress_http_deflate(raw: &[u8], max_size: usize) -> Result<Vec<u8>, RegistryError> {
     // RFC 9110 §8.4.2 specifies zlib-wrapped DEFLATE (RFC 1950) for HTTP `Content-Encoding: deflate`.
     // Fall back to raw DEFLATE (RFC 1951) only if zlib header/framing decoding fails, never on size-limit errors.
-    match decompress_bounded(ZlibDecoder::new(raw), max_size) {
+    match decompress_bounded(ZlibDecoder::new(raw), raw.len(), max_size) {
         Ok(bytes) => Ok(bytes),
         Err(err @ RegistryError::SizeLimitExceeded { .. }) => Err(err),
-        Err(zlib_err) => decompress_bounded(DeflateDecoder::new(raw), max_size).map_err(|_| zlib_err),
+        Err(zlib_err) => {
+            decompress_bounded(DeflateDecoder::new(raw), raw.len(), max_size).map_err(|_| zlib_err)
+        }
     }
 }
 
-fn decompress_bounded<R: Read>(decoder: R, max_size: usize) -> Result<Vec<u8>, RegistryError> {
-    let mut out = Vec::new();
+fn decompress_bounded<R: Read>(
+    decoder: R,
+    compressed_len_hint: usize,
+    max_size: usize,
+) -> Result<Vec<u8>, RegistryError> {
+    // JSON packuments typically expand ~4x-6x; pre-size safely within max_size and a 4 MiB cap
+    // to eliminate repeated Vec realloc+memcpy rounds while staying bounded against zip bombs.
+    let initial_cap = compressed_len_hint
+        .saturating_mul(4)
+        .min(max_size)
+        .min(MAX_DECOMPRESS_PREALLOC);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut limited = decoder.take((max_size as u64).saturating_add(1));
     limited.read_to_end(&mut out).map_err(|err| {
         RegistryError::Transport(HttpTransportError {
@@ -2904,10 +3047,10 @@ mod tests {
             enc.write_all(part).unwrap();
             combined.extend_from_slice(&enc.finish().unwrap());
         }
-        let ok = decompress_bounded(MultiGzDecoder::new(&combined[..]), 64).unwrap();
+        let ok = decompress_bounded(MultiGzDecoder::new(&combined[..]), combined.len(), 64).unwrap();
         assert_eq!(ok, b"hello world");
 
-        let bomb = decompress_bounded(MultiGzDecoder::new(&combined[..]), 5);
+        let bomb = decompress_bounded(MultiGzDecoder::new(&combined[..]), combined.len(), 5);
         assert!(matches!(bomb, Err(RegistryError::SizeLimitExceeded { .. })));
     }
 

@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
 
+const MAX_VERSION_LEN: usize = 65536;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PrereleaseId {
     Numeric(u64),
@@ -128,13 +130,30 @@ fn parse_loose_prefix(bytes: &[u8]) -> Option<(u64, u64, u64, usize)> {
         }
         let mut val = (bytes[i] - b'0') as u64;
         i += 1;
-        while i < len {
-            let b = bytes[i];
-            if !b.is_ascii_digit() {
-                break;
+        // Skip leading zeroes before counting digits so < 18 non-zero digits stay unchecked.
+        if val == 0 {
+            while i < len && bytes[i] == b'0' {
+                i += 1;
             }
-            val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-            i += 1;
+            if i < len && bytes[i].is_ascii_digit() {
+                val = (bytes[i] - b'0') as u64;
+                i += 1;
+            }
+        }
+        if val != 0 {
+            let start = i;
+            while i < len {
+                let d = bytes[i].wrapping_sub(b'0');
+                if d > 9 {
+                    break;
+                }
+                if i - start < 18 {
+                    val = val * 10 + d as u64;
+                } else {
+                    val = val.checked_mul(10)?.checked_add(d as u64)?;
+                }
+                i += 1;
+            }
         }
         vals[seg] = val;
         seg += 1;
@@ -150,14 +169,13 @@ fn parse_loose_prefix(bytes: &[u8]) -> Option<(u64, u64, u64, usize)> {
 }
 
 #[inline]
-fn parse_prerelease_list(
+fn parse_prerelease_list_core(
     pre_str: &str,
     full_tail: &str,
-    orig_input: &str,
     loose: bool,
-) -> Result<Vec<PrereleaseId>, SemverError> {
+) -> Result<Vec<PrereleaseId>, bool> {
     if pre_str.is_empty() {
-        return Err(SemverError::InvalidVersion(orig_input.to_string()));
+        return Err(true);
     }
     let bytes = pre_str.as_bytes();
     let len = bytes.len();
@@ -176,10 +194,7 @@ fn parse_prerelease_list(
                 break;
             }
             if !(b.is_ascii_alphanumeric() || b == b'-') {
-                if full_tail.chars().any(char::is_whitespace) {
-                    return Err(SemverError::InvalidVersion(orig_input.to_string()));
-                }
-                return Err(SemverError::InvalidPrerelease(pre_str.to_string()));
+                return Err(full_tail.chars().any(char::is_whitespace));
             }
             if all_digits {
                 if b.is_ascii_digit() {
@@ -201,19 +216,13 @@ fn parse_prerelease_list(
 
         let seg_len = end - start;
         if seg_len == 0 {
-            if full_tail.chars().any(char::is_whitespace) {
-                return Err(SemverError::InvalidVersion(orig_input.to_string()));
-            }
-            return Err(SemverError::InvalidPrerelease(pre_str.to_string()));
+            return Err(full_tail.chars().any(char::is_whitespace));
         }
 
         if all_digits {
             if !loose {
                 if !num_ok || (seg_len > 1 && bytes[start] == b'0') {
-                    if full_tail.chars().any(char::is_whitespace) {
-                        return Err(SemverError::InvalidVersion(orig_input.to_string()));
-                    }
-                    return Err(SemverError::InvalidPrerelease(pre_str.to_string()));
+                    return Err(full_tail.chars().any(char::is_whitespace));
                 }
                 pres.push(PrereleaseId::Numeric(num_val));
             } else if num_ok {
@@ -235,9 +244,25 @@ fn parse_prerelease_list(
 }
 
 #[inline]
-fn parse_strict_build_list(b_str: &str, orig_input: &str) -> Result<Vec<String>, SemverError> {
+fn parse_prerelease_list(
+    pre_str: &str,
+    full_tail: &str,
+    orig_input: &str,
+    loose: bool,
+) -> Result<Vec<PrereleaseId>, SemverError> {
+    parse_prerelease_list_core(pre_str, full_tail, loose).map_err(|is_ws| {
+        if is_ws {
+            SemverError::InvalidVersion(orig_input.to_string())
+        } else {
+            SemverError::InvalidPrerelease(pre_str.to_string())
+        }
+    })
+}
+
+#[inline]
+fn parse_strict_build_list_core(b_str: &str) -> Option<Vec<String>> {
     if b_str.is_empty() {
-        return Err(SemverError::InvalidVersion(orig_input.to_string()));
+        return None;
     }
     let bytes = b_str.as_bytes();
     let len = bytes.len();
@@ -249,12 +274,12 @@ fn parse_strict_build_list(b_str: &str, orig_input: &str) -> Result<Vec<String>,
         while end < len && bytes[end] != b'.' {
             let b = bytes[end];
             if !(b.is_ascii_alphanumeric() || b == b'-') {
-                return Err(SemverError::InvalidVersion(orig_input.to_string()));
+                return None;
             }
             end += 1;
         }
         if end == start {
-            return Err(SemverError::InvalidVersion(orig_input.to_string()));
+            return None;
         }
         builds.push(b_str[start..end].to_string());
         if end == len {
@@ -263,7 +288,13 @@ fn parse_strict_build_list(b_str: &str, orig_input: &str) -> Result<Vec<String>,
         start = end + 1;
     }
 
-    Ok(builds)
+    Some(builds)
+}
+
+#[inline]
+fn parse_strict_build_list(b_str: &str, orig_input: &str) -> Result<Vec<String>, SemverError> {
+    parse_strict_build_list_core(b_str)
+        .ok_or_else(|| SemverError::InvalidVersion(orig_input.to_string()))
 }
 
 #[inline]
@@ -308,9 +339,10 @@ impl Version {
         }
     }
 
-    pub fn parse(input: &str) -> Result<Self, SemverError> {
+    #[inline]
+    fn strip_strict_prefixes(input: &str) -> &str {
         let raw_bytes = input.as_bytes();
-        let s = if !raw_bytes.is_empty()
+        if !raw_bytes.is_empty()
             && raw_bytes[0].is_ascii_digit()
             && raw_bytes[raw_bytes.len() - 1] > b' '
             && raw_bytes[raw_bytes.len() - 1] < 0x80
@@ -325,7 +357,69 @@ impl Version {
                 .or_else(|| s.strip_prefix('V'))
                 .unwrap_or(s);
             s.trim()
-        };
+        }
+    }
+
+    /// Strict version parser returning `None` on failure without allocating error strings.
+    #[inline]
+    pub(crate) fn try_parse_strict(input: &str) -> Option<Self> {
+        if input.len() > MAX_VERSION_LEN {
+            return None;
+        }
+        let s = Self::strip_strict_prefixes(input);
+        let bytes = s.as_bytes();
+        let (major, minor, patch, pos) = parse_strict_triplet_prefix(bytes)?;
+        if pos == bytes.len() {
+            return Some(Self {
+                major,
+                minor,
+                patch,
+                prerelease: Vec::new(),
+                build: Vec::new(),
+            });
+        }
+
+        let tail = &s[pos..];
+        match bytes[pos] {
+            b'+' => {
+                let build = parse_strict_build_list_core(&s[pos + 1..])?;
+                Some(Self {
+                    major,
+                    minor,
+                    patch,
+                    prerelease: Vec::new(),
+                    build,
+                })
+            }
+            b'-' => {
+                let after_dash = &s[pos + 1..];
+                let (pre_str, build) = if let Some(plus_rel) = after_dash.find('+') {
+                    let b_str = &after_dash[plus_rel + 1..];
+                    let build = parse_strict_build_list_core(b_str)?;
+                    (&after_dash[..plus_rel], build)
+                } else {
+                    (after_dash, Vec::new())
+                };
+                let prerelease = parse_prerelease_list_core(pre_str, tail, false).ok()?;
+                Some(Self {
+                    major,
+                    minor,
+                    patch,
+                    prerelease,
+                    build,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub fn parse(input: &str) -> Result<Self, SemverError> {
+        if input.len() > MAX_VERSION_LEN {
+            return Err(SemverError::InvalidVersion(
+                "Version string exceeds maximum length".to_string(),
+            ));
+        }
+        let s = Self::strip_strict_prefixes(input);
 
         let bytes = s.as_bytes();
         let Some((major, minor, patch, pos)) = parse_strict_triplet_prefix(bytes) else {
@@ -380,6 +474,11 @@ impl Version {
     /// Loose version parsing supporting "v", "=", leading/trailing spaces,
     /// and partial versions like "1", "1.2" which default missing minor/patch to 0.
     pub fn parse_loose(input: &str) -> Result<Self, SemverError> {
+        if input.len() > MAX_VERSION_LEN {
+            return Err(SemverError::InvalidVersion(
+                "Version string exceeds maximum length".to_string(),
+            ));
+        }
         let raw_bytes = input.as_bytes();
         let s = if !raw_bytes.is_empty()
             && raw_bytes[0].is_ascii_digit()
@@ -412,10 +511,7 @@ impl Version {
         let tail = &s[pos..];
         match bytes[pos] {
             b'+' => {
-                if tail.chars().any(char::is_whitespace) {
-                    return Err(SemverError::InvalidVersion(input.to_string()));
-                }
-                let build: Vec<String> = s[pos + 1..].split('.').map(str::to_string).collect();
+                let build = parse_strict_build_list(&s[pos + 1..], input)?;
                 Ok(Self {
                     major,
                     minor,
@@ -427,13 +523,7 @@ impl Version {
             b'-' => {
                 let after_dash = &s[pos + 1..];
                 let (pre_str, build) = if let Some(plus_rel) = after_dash.find('+') {
-                    if tail.chars().any(char::is_whitespace) {
-                        return Err(SemverError::InvalidVersion(input.to_string()));
-                    }
-                    let build: Vec<String> = after_dash[plus_rel + 1..]
-                        .split('.')
-                        .map(str::to_string)
-                        .collect();
+                    let build = parse_strict_build_list(&after_dash[plus_rel + 1..], input)?;
                     (&after_dash[..plus_rel], build)
                 } else {
                     (after_dash, Vec::new())
@@ -549,7 +639,7 @@ impl Version {
             }
         }
 
-        if let Some(id) = identifier {
+        if let Some(id) = identifier.filter(|s| !s.is_empty()) {
             let id_parts: Vec<&str> = id.split('.').collect();
             // Check if current prerelease starts with id_parts
             let mut matches = self.prerelease.len() >= id_parts.len();

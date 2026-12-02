@@ -246,6 +246,10 @@ pub(crate) fn try_parse_fast_set_stack(s: &str, out: &mut [StackComparator; 4]) 
         return Some(len);
     }
 
+    if !trimmed.as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+
     try_parse_fast_multi_set_stack(trimmed, out)
 }
 
@@ -390,12 +394,17 @@ fn parse_fast_partial_token(s: &str) -> Option<FastPartial> {
                 segs[count] = Some(0);
             } else {
                 let mut val = (b0 - b'0') as u64;
+                let start = i;
                 while i < len {
-                    let b = bytes[i];
-                    if !b.is_ascii_digit() {
+                    let d = bytes[i].wrapping_sub(b'0');
+                    if d > 9 {
                         break;
                     }
-                    val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+                    if i - start < 18 {
+                        val = val * 10 + d as u64;
+                    } else {
+                        val = val.checked_mul(10)?.checked_add(d as u64)?;
+                    }
                     i += 1;
                 }
                 segs[count] = Some(val);
@@ -616,6 +625,10 @@ fn try_fast_comparator_set(
         return Some(Ok(ComparatorSet { comparators }));
     }
 
+    if !s.as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+
     let mut stack = [StackComparator::new(Op::Eq, 0, 0, 0, false); 4];
     let len = try_parse_fast_multi_set_stack(s, &mut stack)?;
     let mut comparators = Vec::with_capacity(len);
@@ -626,6 +639,16 @@ fn try_fast_comparator_set(
 }
 
 impl Range {
+    #[inline]
+    pub(crate) fn wildcard() -> Self {
+        Self {
+            raw: "*".to_string(),
+            sets: vec![ComparatorSet {
+                comparators: vec![Comparator::new(Op::Gte, Version::new(0, 0, 0))],
+            }],
+        }
+    }
+
     pub fn parse(input: &str) -> Result<Self, SemverError> {
         let trimmed = input.trim();
 
@@ -635,12 +658,10 @@ impl Range {
             ));
         }
 
-        let raw = trimmed.to_string();
-
         if trimmed.is_empty() || trimmed == "*" || trimmed == "x" || trimmed == "X" {
             // Matches any version >= 0.0.0
             return Ok(Self {
-                raw,
+                raw: trimmed.to_string(),
                 sets: vec![ComparatorSet {
                     comparators: vec![Comparator::new(Op::Gte, Version::new(0, 0, 0))],
                 }],
@@ -651,7 +672,7 @@ impl Range {
         if let Some(res) = try_fast_comparator_set(trimmed, input) {
             let set = res?;
             return Ok(Self {
-                raw,
+                raw: trimmed.to_string(),
                 sets: vec![set],
             });
         }
@@ -660,7 +681,7 @@ impl Range {
         let Some((first_or, rest_or)) = trimmed.split_once("||") else {
             let comparators = parse_comparator_set(trimmed)?;
             return Ok(Self {
-                raw,
+                raw: trimmed.to_string(),
                 sets: vec![ComparatorSet { comparators }],
             });
         };
@@ -703,7 +724,10 @@ impl Range {
             }];
         }
 
-        Ok(Self { raw, sets })
+        Ok(Self {
+            raw: trimmed.to_string(),
+            sets,
+        })
     }
 
     /// Zero-allocation fast evaluation of `range_str` against `version`.
@@ -864,6 +888,10 @@ fn try_eval_fast_set(
     let (op, rest) = split_fast_op_prefix(set_str);
     if let Some(p) = parse_fast_partial_token(rest) {
         return Some(eval_fast_partial_on_release(op, p, v, input_for_err));
+    }
+
+    if !set_str.as_bytes().iter().any(|b| b.is_ascii_whitespace()) {
+        return None;
     }
 
     try_eval_fast_set_multi(set_str, v, input_for_err)
@@ -1254,7 +1282,9 @@ fn parse_comparator_set(input: &str) -> Result<Vec<Comparator>, SemverError> {
 
         if is_hyphen {
             let _hyphen = stream.next_token();
-            let tok2 = stream.next_token().expect("checked peek");
+            let Some(tok2) = stream.next_token() else {
+                return Err(SemverError::InvalidRange(input.to_string()));
+            };
             let from = parse_hyphen_operand(tok0)?;
             let to = parse_hyphen_operand(tok2)?;
 
@@ -1422,34 +1452,29 @@ fn expand_token_into(
             comparators.push(Comparator::new(Op::Gte, lower));
             comparators.push(Comparator::new(Op::Lt, upper));
         }
-        None | Some("=") => {
-            if p.major.is_none() {
+        None | Some("=") => match (p.major, p.minor, p.patch) {
+            (None, _, _) => {
                 comparators.push(Comparator::new(Op::Gte, Version::new(0, 0, 0)));
-            } else if p.minor.is_none() {
-                let major = p.major.unwrap();
+            }
+            (Some(major), None, _) => {
                 let next_major = major.checked_add(1).ok_or_else(|| {
                     SemverError::InvalidRange(format!("Version number overflow: {}", err_ctx()))
                 })?;
                 comparators.push(Comparator::new(Op::Gte, Version::new(major, 0, 0)));
                 comparators.push(Comparator::new(Op::Lt, upper_bound_version(next_major, 0, 0)));
-            } else if p.patch.is_none() {
-                let major = p.major.unwrap();
-                let minor = p.minor.unwrap();
+            }
+            (Some(major), Some(minor), None) => {
                 let next_minor = minor.checked_add(1).ok_or_else(|| {
                     SemverError::InvalidRange(format!("Version number overflow: {}", err_ctx()))
                 })?;
                 comparators.push(Comparator::new(Op::Gte, Version::new(major, minor, 0)));
                 comparators.push(Comparator::new(Op::Lt, upper_bound_version(major, next_minor, 0)));
-            } else {
-                let v = make_version_with_pre(
-                    p.major.unwrap(),
-                    p.minor.unwrap(),
-                    p.patch.unwrap(),
-                    p.prerelease,
-                );
+            }
+            (Some(major), Some(minor), Some(patch)) => {
+                let v = make_version_with_pre(major, minor, patch, p.prerelease);
                 comparators.push(Comparator::new(Op::Eq, v));
             }
-        }
+        },
         Some(">=") => {
             let v = make_version_with_pre(
                 p.major.unwrap_or(0),
@@ -1459,82 +1484,75 @@ fn expand_token_into(
             );
             comparators.push(Comparator::new(Op::Gte, v));
         }
-        Some(">") => {
-            if p.major.is_none() {
+        Some(">") => match (p.major, p.minor, p.patch) {
+            (None, _, _) => {
                 comparators.push(Comparator::new(Op::Lt, upper_bound_version(0, 0, 0)));
-            } else if p.minor.is_none() {
-                let major = p.major.unwrap();
+            }
+            (Some(major), None, _) => {
                 let next_major = major.checked_add(1).ok_or_else(|| {
                     SemverError::InvalidRange(format!("Version number overflow: {}", err_ctx()))
                 })?;
                 comparators.push(Comparator::new(Op::Gte, Version::new(next_major, 0, 0)));
-            } else if p.patch.is_none() {
-                let major = p.major.unwrap();
-                let minor = p.minor.unwrap();
+            }
+            (Some(major), Some(minor), None) => {
                 let next_minor = minor.checked_add(1).ok_or_else(|| {
                     SemverError::InvalidRange(format!("Version number overflow: {}", err_ctx()))
                 })?;
                 comparators.push(Comparator::new(Op::Gte, Version::new(major, next_minor, 0)));
-            } else {
-                let v = make_version_with_pre(
-                    p.major.unwrap(),
-                    p.minor.unwrap(),
-                    p.patch.unwrap(),
-                    p.prerelease,
-                );
+            }
+            (Some(major), Some(minor), Some(patch)) => {
+                let v = make_version_with_pre(major, minor, patch, p.prerelease);
                 comparators.push(Comparator::new(Op::Gt, v));
             }
-        }
-        Some("<") => {
-            if p.major.is_none() {
+        },
+        Some("<") => match (p.major, p.minor, p.patch) {
+            (None, _, _) => {
                 comparators.push(Comparator::new(Op::Lt, upper_bound_version(0, 0, 0)));
-            } else if p.minor.is_none() {
+            }
+            (Some(major), None, _) => {
                 comparators.push(Comparator::new(
                     Op::Lt,
-                    upper_bound_version(p.major.unwrap(), 0, 0),
+                    upper_bound_version(major, 0, 0),
                 ));
-            } else if p.patch.is_none() {
+            }
+            (Some(major), Some(minor), None) => {
                 comparators.push(Comparator::new(
                     Op::Lt,
-                    upper_bound_version(p.major.unwrap(), p.minor.unwrap(), 0),
+                    upper_bound_version(major, minor, 0),
                 ));
-            } else {
-                let v = make_version_with_pre(
-                    p.major.unwrap(),
-                    p.minor.unwrap(),
-                    p.patch.unwrap(),
-                    p.prerelease,
-                );
+            }
+            (Some(major), Some(minor), Some(patch)) => {
+                let v = make_version_with_pre(major, minor, patch, p.prerelease);
                 comparators.push(Comparator::new(Op::Lt, v));
             }
-        }
-        Some("<=") => {
-            if p.major.is_none() {
+        },
+        Some("<=") => match (p.major, p.minor, p.patch) {
+            (None, _, _) => {
                 comparators.push(Comparator::new(Op::Gte, Version::new(0, 0, 0)));
-            } else if p.minor.is_none() {
-                let major = p.major.unwrap();
+            }
+            (Some(major), None, _) => {
                 let next_major = major.checked_add(1).ok_or_else(|| {
                     SemverError::InvalidRange(format!("Version number overflow: {}", err_ctx()))
                 })?;
                 comparators.push(Comparator::new(Op::Lt, upper_bound_version(next_major, 0, 0)));
-            } else if p.patch.is_none() {
-                let major = p.major.unwrap();
-                let minor = p.minor.unwrap();
+            }
+            (Some(major), Some(minor), None) => {
                 let next_minor = minor.checked_add(1).ok_or_else(|| {
                     SemverError::InvalidRange(format!("Version number overflow: {}", err_ctx()))
                 })?;
                 comparators.push(Comparator::new(Op::Lt, upper_bound_version(major, next_minor, 0)));
-            } else {
-                let v = make_version_with_pre(
-                    p.major.unwrap(),
-                    p.minor.unwrap(),
-                    p.patch.unwrap(),
-                    p.prerelease,
-                );
+            }
+            (Some(major), Some(minor), Some(patch)) => {
+                let v = make_version_with_pre(major, minor, patch, p.prerelease);
                 comparators.push(Comparator::new(Op::Lte, v));
             }
+        },
+        Some(other) => {
+            return Err(SemverError::InvalidRange(format!(
+                "Unsupported operator '{other}' in {}",
+                err_ctx()
+            )));
         }
-        _ => unreachable!(),
     }
 
     Ok(())
