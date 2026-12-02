@@ -3681,9 +3681,9 @@ impl Cache {
                 }
             };
             if let Err(err) = integrity.verify_reader(std::io::BufReader::new(staged_file)) {
-                // Confirm corruption against the blob's own cache-key digest before purging so a
-                // weaker digest matching its own key (or a transient staging I/O error) never
-                // deletes a valid cached blob.
+                // Distinguish digest mismatches from transient staging I/O errors, and never
+                // unlink the shared cache blob under a shared lease (a concurrent writer may
+                // replace/repair it; leave deletion to exclusive `purge_corrupted` / `verify`).
                 let own_integrity = Integrity {
                     entries: vec![entry.clone()],
                 };
@@ -3704,8 +3704,7 @@ impl Cache {
                     )
                 });
                 if src_corrupt {
-                    warn!("SSRI verification failed for blob {hex}: {err}. Auto-purging.");
-                    let _ = remove_file_with_retries(&src_path);
+                    warn!("SSRI verification failed for cached blob {hex}: {err}. Treating as cache miss.");
                     continue;
                 }
                 return Err(CacheError::Io(std::io::Error::other(format!(
