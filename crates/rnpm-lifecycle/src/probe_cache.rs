@@ -534,7 +534,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let meta = std::fs::metadata(&cache_file).unwrap();
-            assert_eq!(meta.mode() & 0o077, 0);
+            assert_eq!(meta.permissions().mode() & 0o077, 0);
 
             std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert_eq!(read_safe_cache_file(&cache_file), None);
