@@ -313,17 +313,17 @@ pub(crate) fn compute_bin_target_rel(pkg_dir: &Path, bin_dir: &Path, script_rel:
     // Fallback or global install: package name relative to node_modules
     let clean_pkg = path_clean::clean(pkg_dir);
     let pkg_name = if let Some(parent) = clean_pkg.parent() {
-        if parent
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.starts_with('@'))
-            .unwrap_or(false)
+        if let (Some(parent_name), Some(pkg_file_name)) = (parent.file_name(), clean_pkg.file_name())
         {
-            format!(
-                "{}/{}",
-                parent.file_name().unwrap().to_string_lossy(),
-                clean_pkg.file_name().unwrap().to_string_lossy()
-            )
+            if parent_name.to_str().is_some_and(|n| n.starts_with('@')) {
+                format!(
+                    "{}/{}",
+                    parent_name.to_string_lossy(),
+                    pkg_file_name.to_string_lossy()
+                )
+            } else {
+                pkg_file_name.to_string_lossy().into_owned()
+            }
         } else {
             clean_pkg
                 .file_name()
@@ -631,6 +631,7 @@ struct ShimLinkItem<'a> {
     header: Option<&'a [u8]>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn link_tree_bins(
     package_locs: Vec<String>,

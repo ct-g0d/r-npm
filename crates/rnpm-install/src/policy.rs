@@ -1201,7 +1201,7 @@ pub fn check_engines(
         } else {
             None
         };
-        let disk = disk_dir.and_then(|d| Manifest::from_file(d.join("package.json")).ok());
+        let disk = disk_dir.and_then(|d| Manifest::from_file_readonly(d.join("package.json")).ok());
         let engines: Vec<(String, String)> = match &disk {
             Some(m) => m
                 .engines

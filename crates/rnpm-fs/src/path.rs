@@ -47,7 +47,7 @@ fn is_clean_windows_tail_ascii(bytes: &[u8]) -> Option<bool> {
 #[cfg(windows)]
 #[inline]
 pub(crate) fn is_clean_already_verbatim(bytes: &[u8]) -> bool {
-    if !(bytes.starts_with(br"\\?\") || bytes.starts_with(br"\??\")) {
+    if !bytes.starts_with(br"\\?\") {
         return false;
     }
     is_clean_windows_tail_ascii(&bytes[4..]).is_some()
@@ -81,7 +81,7 @@ pub(crate) fn encode_verbatim_wide(path: &Path, buf: &mut Vec<u16>) {
         buf.push(0);
         return;
     }
-    if bytes.starts_with(br"\\?\") || bytes.starts_with(br"\??\") {
+    if bytes.starts_with(br"\\?\") {
         if let Some(all_ascii) = is_clean_windows_tail_ascii(&bytes[4..]) {
             if all_ascii {
                 buf.reserve(bytes.len() + 1);
@@ -235,21 +235,33 @@ pub fn to_verbatim_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Strips the Windows verbatim prefix (`\\?\` or `\\?\UNC\`) if present.
-/// Useful for external tools or child processes that do not support verbatim prefixes.
+/// Strips the Windows verbatim prefix (`\\?\`, `\\?\UNC\`, `\??\`, or `\??\UNC\`) if present.
+/// Operates losslessly on OS-encoded bytes so non-UTF-8 paths (WTF-8 on Windows or raw bytes on Unix)
+/// are preserved without lossy replacement characters.
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{stripped}"))
-    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else if let Some(stripped) = s.strip_prefix(r"\??\UNC\") {
-        PathBuf::from(format!(r"\\{stripped}"))
-    } else if let Some(stripped) = s.strip_prefix(r"\??\") {
-        PathBuf::from(stripped)
-    } else {
-        path.to_path_buf()
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if let Some(rest) = bytes
+        .strip_prefix(br"\\?\UNC\")
+        .or_else(|| bytes.strip_prefix(br"\??\UNC\"))
+    {
+        let mut out = Vec::with_capacity(2 + rest.len());
+        out.extend_from_slice(br"\\");
+        out.extend_from_slice(rest);
+        // SAFETY: `bytes` came from a valid `OsStr`; stripping a pure-ASCII prefix and
+        // prepending pure-ASCII `\\` preserves valid OS-encoded bytes (WTF-8 / Unix bytes).
+        let os = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(out) };
+        return PathBuf::from(os);
     }
+    if let Some(rest) = bytes
+        .strip_prefix(br"\\?\")
+        .or_else(|| bytes.strip_prefix(br"\??\"))
+    {
+        // SAFETY: `bytes` came from a valid `OsStr` and the stripped prefix is pure ASCII,
+        // so the remaining suffix is valid OS-encoded bytes.
+        let os = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rest) };
+        return PathBuf::from(os);
+    }
+    path.to_path_buf()
 }
 
 #[cfg(windows)]

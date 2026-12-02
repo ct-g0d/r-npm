@@ -135,19 +135,19 @@ pub fn compute(
 
     // Children are keyed by their parent's location. A workspace folder's
     // dependencies belong to the root (arborist's allChildren over fsChildren).
-    let parent_of = |loc: &str| -> String {
+    fn parent_of(loc: &str) -> &str {
         let (parent, _) = split_location(loc).unwrap_or(("", loc));
         if split_location(parent).is_some() {
-            parent.to_string()
+            parent
         } else {
-            String::new()
+            ""
         }
-    };
-    let mut actual_kids: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    }
+    let mut actual_kids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for loc in actual_live.keys() {
         actual_kids.entry(parent_of(loc)).or_default().push(loc);
     }
-    let mut ideal_kids: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    let mut ideal_kids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for loc in ideal_live.keys() {
         ideal_kids.entry(parent_of(loc)).or_default().push(loc);
     }
@@ -178,8 +178,8 @@ pub fn compute(
     // ones; unchanged nodes contribute their own changed descendants.
     fn diff_children<'a>(
         parent: &str,
-        actual_kids: &BTreeMap<String, Vec<&'a str>>,
-        ideal_kids: &BTreeMap<String, Vec<&'a str>>,
+        actual_kids: &BTreeMap<&'a str, Vec<&'a str>>,
+        ideal_kids: &BTreeMap<&'a str, Vec<&'a str>>,
         classify: &dyn Fn(&str) -> Option<&'static str>,
         out: &mut Vec<(&'a str, &'static str)>,
     ) {
@@ -209,12 +209,24 @@ pub fn compute(
         let actual_pkg = actual_live.get(loc).copied();
         let ideal_pkg = ideal_live.get(loc).copied();
         match act {
-            "ADD" => changes.push(ReifyChange::Add(entry(loc, ideal_pkg.unwrap(), ideal))),
-            "REMOVE" => changes.push(ReifyChange::Remove(entry(loc, actual_pkg.unwrap(), actual))),
-            _ => changes.push(ReifyChange::Change {
-                from: entry(loc, actual_pkg.unwrap(), actual),
-                to: entry(loc, ideal_pkg.unwrap(), ideal),
-            }),
+            "ADD" => {
+                if let Some(pkg) = ideal_pkg {
+                    changes.push(ReifyChange::Add(entry(loc, pkg, ideal)));
+                }
+            }
+            "REMOVE" => {
+                if let Some(pkg) = actual_pkg {
+                    changes.push(ReifyChange::Remove(entry(loc, pkg, actual)));
+                }
+            }
+            _ => {
+                if let (Some(a_pkg), Some(i_pkg)) = (actual_pkg, ideal_pkg) {
+                    changes.push(ReifyChange::Change {
+                        from: entry(loc, a_pkg, actual),
+                        to: entry(loc, i_pkg, ideal),
+                    });
+                }
+            }
         }
         diff_children(loc, &actual_kids, &ideal_kids, &classify, &mut stack);
     }
@@ -332,7 +344,7 @@ pub fn placement_rank(
         if old && replaced.contains(node.as_str()) && rank.contains_key(&node) {
             continue;
         }
-        let packages = if old { previous.unwrap() } else { ideal };
+        let packages = if old { previous.unwrap_or(ideal) } else { ideal };
         let Some(pkg) = packages.get(&node) else {
             continue;
         };

@@ -382,20 +382,27 @@ fn thread_depths_inc(lock_id: u64, is_exclusive: bool) {
 }
 
 #[inline]
-fn thread_depths_dec(lock_id: u64, is_exclusive: bool) {
+fn thread_depths_dec(lock_id: u64, is_exclusive: bool) -> bool {
     THREAD_MAINT_DEPTHS.with(|cell| {
         let mut depths = cell.borrow_mut();
         if let Some(pos) = depths.iter().position(|(id, _, _)| *id == lock_id) {
-            if is_exclusive {
-                depths[pos].2 = depths[pos].2.saturating_sub(1);
+            let became_zero = if is_exclusive {
+                let prev = depths[pos].2;
+                depths[pos].2 = prev.saturating_sub(1);
+                prev > 0 && depths[pos].2 == 0
             } else {
-                depths[pos].1 = depths[pos].1.saturating_sub(1);
-            }
+                let prev = depths[pos].1;
+                depths[pos].1 = prev.saturating_sub(1);
+                prev > 0 && depths[pos].1 == 0
+            };
             if depths[pos].1 == 0 && depths[pos].2 == 0 {
                 depths.swap_remove(pos);
             }
+            became_zero
+        } else {
+            false
         }
-    });
+    })
 }
 
 fn normalize_maintenance_lock_key(path: &Path) -> PathBuf {
@@ -612,7 +619,16 @@ impl MaintenanceLockGuard {
     ) -> Result<Self, std::io::Error> {
         let lock_id = entry.id;
         let (thread_shared, thread_excl) = thread_depths_get(lock_id);
-        if thread_shared > 0 || thread_excl > 0 {
+        if thread_shared > 0 {
+            thread_depths_inc(lock_id, false);
+            return Ok(Self {
+                lock_id,
+                entry: Arc::clone(entry),
+                is_exclusive: false,
+                _not_send: PhantomData,
+            });
+        }
+        if thread_excl > 0 {
             let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.shared_leases += 1;
             drop(guard);
@@ -748,44 +764,48 @@ impl MaintenanceLockGuard {
         root: &Path,
     ) -> std::io::Result<()> {
         debug_assert!(self.is_exclusive);
-        thread_depths_dec(self.lock_id, self.is_exclusive);
+        let became_zero = thread_depths_dec(self.lock_id, self.is_exclusive);
 
-        let mut guard = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.excl_leases = guard.excl_leases.saturating_sub(1);
-        let remove_res = if guard.excl_leases == 0 && guard.shared_leases == 0 {
-            if guard.os_mode != OsLockMode::None {
-                if let Some(ref file) = guard.file {
-                    let _ = file.unlock();
-                }
-                guard.os_mode = OsLockMode::None;
-            }
-            if guard.pending_excl == 0 {
-                // Close cached handle while holding the coordinator mutex so no in-process
-                // thread can enter `acquire_shared` while we unlink `.maintenance.lock` and `root`.
-                guard.file = None;
-                let _ = std::fs::remove_file(lock_path);
-                match std::fs::remove_dir(root) {
-                    Ok(()) => Ok(()),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound
-                                | std::io::ErrorKind::DirectoryNotEmpty
-                                | std::io::ErrorKind::PermissionDenied
-                        ) =>
-                    {
-                        Ok(())
+        let remove_res = if became_zero {
+            let mut guard = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.excl_leases = guard.excl_leases.saturating_sub(1);
+            let res = if guard.excl_leases == 0 && guard.shared_leases == 0 {
+                if guard.os_mode != OsLockMode::None {
+                    if let Some(ref file) = guard.file {
+                        let _ = file.unlock();
                     }
-                    Err(e) => Err(e),
+                    guard.os_mode = OsLockMode::None;
+                }
+                if guard.pending_excl == 0 {
+                    // Close cached handle while holding the coordinator mutex so no in-process
+                    // thread can enter `acquire_shared` while we unlink `.maintenance.lock` and `root`.
+                    guard.file = None;
+                    let _ = std::fs::remove_file(lock_path);
+                    match std::fs::remove_dir(root) {
+                        Ok(()) => Ok(()),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::DirectoryNotEmpty
+                                    | std::io::ErrorKind::PermissionDenied
+                            ) =>
+                        {
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
                 }
             } else {
                 Ok(())
-            }
+            };
+            self.entry.condvar.notify_all();
+            res
         } else {
             Ok(())
         };
-        self.entry.condvar.notify_all();
-        drop(guard);
 
         // Prevent `Drop` from double-decrementing after manual release.
         self.lock_id = 0;
@@ -812,9 +832,6 @@ impl MaintenanceLockGuard {
         let lock_id = entry.id;
         let (thread_shared, thread_excl) = thread_depths_get(lock_id);
         if thread_excl > 0 {
-            let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.excl_leases += 1;
-            drop(guard);
             thread_depths_inc(lock_id, true);
             return Ok(Self {
                 lock_id,
@@ -998,7 +1015,9 @@ impl MaintenanceLockGuard {
 
 impl Drop for MaintenanceLockGuard {
     fn drop(&mut self) {
-        thread_depths_dec(self.lock_id, self.is_exclusive);
+        if !thread_depths_dec(self.lock_id, self.is_exclusive) {
+            return;
+        }
 
         let mut guard = self.entry.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_exclusive {
@@ -1278,6 +1297,63 @@ mod tests {
                 assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
                 assert!(start.elapsed() < Duration::from_secs(1));
             }
+        }
+    }
+
+    #[test]
+    fn maintenance_lock_tls_reentrancy_and_non_lifo_drop_stress() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(".maintenance.lock");
+
+        // Deep shared reentrancy (3 guards) dropped non-LIFO keeps exclusive blocked until final drop.
+        {
+            let s1 = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            let s2 = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            let s3 = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            drop(s2);
+            drop(s1);
+
+            let excl_entered = Arc::new(AtomicBool::new(false));
+            let excl_bg = Arc::clone(&excl_entered);
+            let lp = lock_path.clone();
+            let h = std::thread::spawn(move || {
+                let _e = MaintenanceLockGuard::acquire_exclusive(&lp).unwrap();
+                excl_bg.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(
+                !excl_entered.load(Ordering::SeqCst),
+                "Exclusive must remain blocked while last TLS shared guard s3 is still held"
+            );
+            drop(s3);
+            h.join().unwrap();
+            assert!(excl_entered.load(Ordering::SeqCst));
+        }
+
+        // Nested exclusive + shared dropped out of order (e1 -> e2 -> s_in_e -> e2 -> s_in_e).
+        {
+            let e1 = MaintenanceLockGuard::acquire_exclusive(&lock_path).unwrap();
+            let e2 = MaintenanceLockGuard::acquire_exclusive(&lock_path).unwrap();
+            let s_in_e = MaintenanceLockGuard::acquire_shared(&lock_path).unwrap();
+            drop(e1);
+            drop(s_in_e);
+
+            let excl_entered = Arc::new(AtomicBool::new(false));
+            let excl_bg = Arc::clone(&excl_entered);
+            let lp = lock_path.clone();
+            let h = std::thread::spawn(move || {
+                let _e = MaintenanceLockGuard::acquire_exclusive(&lp).unwrap();
+                excl_bg.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(
+                !excl_entered.load(Ordering::SeqCst),
+                "Other exclusive must block while nested e2 is still held"
+            );
+            drop(e2);
+            h.join().unwrap();
+            assert!(excl_entered.load(Ordering::SeqCst));
         }
     }
 }

@@ -8,12 +8,12 @@ use data_encoding::{BASE64, HEXLOWER};
 use rnpm_core::{Algorithm, Integrity, IntegrityError};
 use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
+#[cfg(windows)]
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-#[cfg(not(windows))]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -911,7 +911,7 @@ fn rename_handle_win32(
         *(buf_ptr.add(header_offset) as *mut u16).add(target_chars) = 0;
     }
 
-    let struct_size = (header_offset + target_chars * 2)
+    let struct_size = (header_offset + (target_chars + 1) * 2)
         .max(std::mem::size_of::<FileRenameInfoRaw>()) as u32;
 
     let try_rename = |info_class: i32, flags: u32| -> Result<(), u32> {
@@ -1017,34 +1017,50 @@ fn write_win32_handle_parts(handle: *mut std::ffi::c_void, parts: &[&[u8]]) -> s
     }
 
     // Coalesce many small slices (e.g. streamed file payloads + 4 KiB padding) into
-    // bounded 64 KiB writes without allocating a full-pack contiguous buffer.
-    const STAGE_CAP: usize = 64 * 1024;
-    let mut stage = Vec::with_capacity(STAGE_CAP);
-    for &data in parts {
-        if data.is_empty() {
-            continue;
+    // bounded 256 KiB writes using a reusable thread-local staging buffer.
+    const STAGE_CAP: usize = 256 * 1024;
+    thread_local! {
+        static WRITE_STAGE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(STAGE_CAP));
+    }
+    let write_staged = |stage: &mut Vec<u8>| -> std::io::Result<()> {
+        stage.clear();
+        if stage.capacity() < STAGE_CAP {
+            stage.reserve(STAGE_CAP - stage.capacity());
         }
-        if data.len() >= STAGE_CAP {
-            if !stage.is_empty() {
-                write_slice(&stage)?;
+        for &data in parts {
+            if data.is_empty() {
+                continue;
+            }
+            if data.len() >= STAGE_CAP {
+                if !stage.is_empty() {
+                    write_slice(stage)?;
+                    stage.clear();
+                }
+                write_slice(data)?;
+                continue;
+            }
+            if stage.len() + data.len() > STAGE_CAP {
+                write_slice(stage)?;
                 stage.clear();
             }
-            write_slice(data)?;
-            continue;
+            stage.extend_from_slice(data);
         }
-        if stage.len() + data.len() > STAGE_CAP {
-            write_slice(&stage)?;
+        if !stage.is_empty() {
+            write_slice(stage)?;
             stage.clear();
         }
-        stage.extend_from_slice(data);
-    }
-    if !stage.is_empty() {
-        write_slice(&stage)?;
-    }
-    Ok(())
+        Ok(())
+    };
+    WRITE_STAGE_BUF.with(|cell| {
+        if let Ok(mut stage) = cell.try_borrow_mut() {
+            write_staged(&mut stage)
+        } else {
+            let mut stage = Vec::with_capacity(STAGE_CAP);
+            write_staged(&mut stage)
+        }
+    })
 }
 
-/// `write_and_rename_atomic_wide` on any error (including `ERROR_FILE_EXISTS`).
 #[cfg(windows)]
 pub(crate) fn write_create_new_wide_set_mtime(
     wide_target_null: &[u16],
@@ -1060,6 +1076,16 @@ pub(crate) fn write_create_new_wide_set_mtime_parts(
     parts: &[&[u8]],
     set_mtime_nanos: Option<u64>,
 ) -> std::io::Result<()> {
+    write_create_new_wide_impl(wide_target_null, parts, false, set_mtime_nanos).map(|_| ())
+}
+
+#[cfg(windows)]
+fn write_create_new_wide_impl(
+    wide_target_null: &[u16],
+    parts: &[&[u8]],
+    capture_mtime: bool,
+    set_mtime_nanos: Option<u64>,
+) -> std::io::Result<Option<u64>> {
     #[repr(C)]
     #[allow(non_snake_case)]
     struct FileTimeRaw {
@@ -1076,6 +1102,12 @@ pub(crate) fn write_create_new_wide_set_mtime_parts(
             dwFlagsAndAttributes: u32,
             hTemplateFile: *mut std::ffi::c_void,
         ) -> *mut std::ffi::c_void;
+        fn GetFileTime(
+            hFile: *mut std::ffi::c_void,
+            lpCreationTime: *mut FileTimeRaw,
+            lpLastAccessTime: *mut FileTimeRaw,
+            lpLastWriteTime: *mut FileTimeRaw,
+        ) -> i32;
         fn SetFileTime(
             hFile: *mut std::ffi::c_void,
             lpCreationTime: *const FileTimeRaw,
@@ -1092,6 +1124,7 @@ pub(crate) fn write_create_new_wide_set_mtime_parts(
         fn GetLastError() -> u32;
     }
     const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -1099,10 +1132,16 @@ pub(crate) fn write_create_new_wide_set_mtime_parts(
     const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
     const WINDOWS_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
 
+    let access = if capture_mtime {
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE_ACCESS
+    } else {
+        GENERIC_WRITE | DELETE_ACCESS
+    };
+
     let handle = unsafe {
         CreateFileW(
             wide_target_null.as_ptr(),
-            GENERIC_WRITE | DELETE_ACCESS,
+            access,
             0, // Exclusive during the brief write so concurrent readers retry until complete.
             std::ptr::null_mut(),
             CREATE_NEW,
@@ -1125,21 +1164,160 @@ pub(crate) fn write_create_new_wide_set_mtime_parts(
         return Err(err);
     }
 
-    if let Some(ns) = set_mtime_nanos {
+    let effective_mtime = set_mtime_nanos.or_else(|| {
+        capture_mtime.then(|| {
+            let ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (ns / 100) * 100
+        })
+    });
+
+    let mut set_ok = false;
+    if let Some(ns) = effective_mtime {
         let ft_100ns = (ns / 100).saturating_add(WINDOWS_EPOCH_OFFSET);
         let ft = FileTimeRaw {
             dwLowDateTime: ft_100ns as u32,
             dwHighDateTime: (ft_100ns >> 32) as u32,
         };
-        unsafe {
-            SetFileTime(handle, std::ptr::null(), std::ptr::null(), &ft);
-        }
+        set_ok = unsafe { SetFileTime(handle, std::ptr::null(), std::ptr::null(), &ft) } != 0;
     }
+
+    let mtime = if capture_mtime {
+        let mut lwt = FileTimeRaw {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        if unsafe { GetFileTime(handle, std::ptr::null_mut(), std::ptr::null_mut(), &mut lwt) } != 0
+        {
+            let ft = ((lwt.dwHighDateTime as u64) << 32) | (lwt.dwLowDateTime as u64);
+            ft.checked_sub(WINDOWS_EPOCH_OFFSET).map(|t| t * 100)
+        } else if set_ok {
+            effective_mtime
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     unsafe {
         CloseHandle(handle);
     }
-    Ok(())
+    Ok(mtime)
+}
+
+#[cfg(windows)]
+fn append_existing_if_small_wide(
+    wide_target_null: &[u16],
+    data: &[u8],
+    max_bytes: u64,
+) -> std::io::Result<bool> {
+    extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *mut std::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn GetFileSizeEx(hFile: *mut std::ffi::c_void, lpFileSize: *mut i64) -> i32;
+        fn ReadFile(
+            hFile: *mut std::ffi::c_void,
+            lpBuffer: *mut std::ffi::c_void,
+            nNumberOfBytesToRead: u32,
+            lpNumberOfBytesRead: *mut u32,
+            lpOverlapped: *mut std::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const FILE_READ_DATA: u32 = 0x0001;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_SHARE_ALL: u32 = 1 | 2 | 4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_SHARING_VIOLATION: u32 = 32;
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+
+    let mut handle = INVALID_HANDLE_VALUE;
+    for attempt in 0..4 {
+        handle = unsafe {
+            CreateFileW(
+                wide_target_null.as_ptr(),
+                FILE_READ_DATA | FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_ALL,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            break;
+        }
+        let err = unsafe { GetLastError() };
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) && attempt < 3 {
+            yield_now();
+            continue;
+        }
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+
+    let mut size: i64 = 0;
+    if unsafe { GetFileSizeEx(handle, &mut size) } == 0 {
+        let err = unsafe { GetLastError() };
+        unsafe { CloseHandle(handle) };
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+    let existing_len = usize::try_from(size.max(0)).unwrap_or(usize::MAX);
+    if size <= 0
+        || existing_len > 4096
+        || (size as u64).saturating_add(data.len() as u64) > max_bytes
+    {
+        unsafe { CloseHandle(handle) };
+        return Ok(false);
+    }
+
+    let mut existing = [0u8; 4096];
+    let mut total_read = 0usize;
+    while total_read < existing_len {
+        let mut n_read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                existing.as_mut_ptr().add(total_read) as *mut _,
+                (existing_len - total_read) as u32,
+                &mut n_read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || n_read == 0 {
+            unsafe { CloseHandle(handle) };
+            return Ok(false);
+        }
+        total_read += n_read as usize;
+    }
+
+    // Compact instead of appending if the existing file is non-UTF-8, ends without `\n`,
+    // is a pretty-printed legacy JSON object, contains a tombstone, or has a crash-truncated/corrupt
+    // line that `verify()` would purge.
+    let existing_slice = &existing[..total_read];
+    if !existing_slice.ends_with(b"\n")
+        || parse_index_bytes(existing_slice, None, true).is_none()
+    {
+        unsafe { CloseHandle(handle) };
+        return Ok(false);
+    }
+
+    let write_res = write_win32_handle_parts(handle, &[data]);
+    unsafe { CloseHandle(handle) };
+    write_res.map(|()| true)
 }
 
 #[cfg(windows)]
@@ -1419,7 +1597,7 @@ pub(crate) fn write_and_rename_atomic_parts_with_set_mtime(
         let write_res = if parts.len() <= 2 {
             parts.iter().try_for_each(|&part| file.write_all(part))
         } else {
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
+            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, &mut file);
             parts
                 .iter()
                 .try_for_each(|&part| writer.write_all(part))
@@ -1563,12 +1741,75 @@ fn read_file_win32_once(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// Helper to reliably read a file with retries on Windows transient file sharing locks.
-fn read_file_with_retries(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_file_with_retries(path: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(windows)]
     let read_once = read_file_win32_once;
     #[cfg(not(windows))]
     let read_once = |p: &Path| fs::read(p);
     with_file_read_retries(path, read_once)
+}
+
+#[inline]
+fn is_transient_open_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ResourceBusy => true,
+        _ => {
+            #[cfg(windows)]
+            if let Some(code) = err.raw_os_error() {
+                return code == 5      // ERROR_ACCESS_DENIED
+                    || code == 32     // ERROR_SHARING_VIOLATION
+                    || code == 33     // ERROR_LOCK_VIOLATION
+                    || code == 170    // ERROR_BUSY
+                    || code == 1224; // ERROR_USER_MAPPED_FILE
+            }
+            false
+        }
+    }
+}
+
+/// Open a file for reading with retries on Windows sharing/access violations and POSIX interruptions.
+pub(crate) fn open_file_read_with_retries(path: &Path) -> std::io::Result<fs::File> {
+    let open_once = |p: &Path| {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0x1 | 0x2 | 0x4);
+        }
+        opts.open(p)
+    };
+    match open_once(path) {
+        Ok(f) => return Ok(f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+        Err(e) if !is_transient_open_error(&e) => return Err(e),
+        Err(_) => {}
+    }
+    for _ in 0..8 {
+        yield_now();
+        match open_once(path) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) if !is_transient_open_error(&e) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let mut attempts = 1u32;
+    let mut delay = Duration::from_micros(500);
+    loop {
+        retry_backoff(attempts, &mut delay, Duration::from_millis(100));
+        attempts += 1;
+        match open_once(path) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => {
+                if attempts >= 10 || !is_transient_open_error(&e) {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 fn with_file_read_retries<T>(
@@ -1607,26 +1848,25 @@ fn with_file_read_retries<T>(
 
 fn digest_file_with_retries(path: &Path) -> std::io::Result<([u8; 64], u64)> {
     with_file_read_retries(path, |path| {
-        let mut file = fs::File::open(rnpm_fs::to_verbatim_path(path))?;
+        let mut file = open_file_read_with_retries(&rnpm_fs::to_verbatim_path(path))?;
         let mut hasher = ring::digest::Context::new(&ring::digest::SHA512);
-        let bytes = std::io::copy(&mut file, &mut DigestWriter(&mut hasher))?;
+        let mut buf = [0u8; 65536];
+        let mut total = 0u64;
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    total += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
         let mut digest = [0u8; 64];
         digest.copy_from_slice(hasher.finish().as_ref());
-        Ok((digest, bytes))
+        Ok((digest, total))
     })
-}
-
-struct DigestWriter<'a>(&'a mut ring::digest::Context);
-
-impl Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 fn parse_metadata_bytes(metadata: Option<&[u8]>) -> Option<serde_json::Value> {
@@ -1737,19 +1977,14 @@ fn parse_index_bytes(
     expected_key: Option<&str>,
     strict_all_lines: bool,
 ) -> Option<(IndexEntry, ParsedIntegrity)> {
-    let non_empty: Vec<&[u8]> = bytes
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()))
-        .collect();
-    if non_empty.is_empty() {
-        return None;
-    }
-
     if strict_all_lines {
         let mut last: Option<(IndexEntry, ParsedIntegrity)> = None;
-        for line_bytes in &non_empty {
-            let trimmed = std::str::from_utf8(line_bytes).ok()?.trim();
+        for line_bytes in bytes.split(|&b| b == b'\n') {
+            let line = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            let trimmed = std::str::from_utf8(line).ok()?.trim();
             last = Some(parse_index_line(trimmed, expected_key)?);
         }
         return last;
@@ -1757,19 +1992,33 @@ fn parse_index_bytes(
 
     // Validate lines from the end: recognize tombstones immediately and tolerate ONLY a single
     // incomplete/corrupt trailing line (e.g. crash mid-write or mid-UTF-8 at EOF).
-    let last_idx = non_empty.len() - 1;
-    let last_status = match std::str::from_utf8(non_empty[last_idx]) {
+    let mut last_line: Option<&[u8]> = None;
+    let mut prev_line: Option<&[u8]> = None;
+    for line_bytes in bytes.rsplit(|&b| b == b'\n') {
+        let line = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if last_line.is_none() {
+            last_line = Some(line);
+        } else {
+            prev_line = Some(line);
+            break;
+        }
+    }
+    let last = last_line?;
+    let last_status = match std::str::from_utf8(last) {
         Ok(s) => parse_index_line_status(s.trim(), expected_key),
         Err(_) => ParsedIndexLine::Invalid,
     };
     match last_status {
         ParsedIndexLine::Entry(entry, parsed) => Some((entry, parsed)),
         ParsedIndexLine::Tombstone => None,
-        ParsedIndexLine::Invalid if last_idx > 0 => {
-            let prev_str = std::str::from_utf8(non_empty[last_idx - 1]).ok()?;
+        ParsedIndexLine::Invalid => {
+            let prev = prev_line?;
+            let prev_str = std::str::from_utf8(prev).ok()?;
             parse_index_line(prev_str.trim(), expected_key)
         }
-        ParsedIndexLine::Invalid => None,
     }
 }
 
@@ -2311,6 +2560,13 @@ impl Cache {
                             )?;
                         }
 
+                        if write_create_new_wide_set_mtime(wide_target, data, None).is_ok() {
+                            p1_bitset_set(&self.blob_p1_dirs, sha512_hex);
+                            prefix_bitset_set(&self.blob_prefix_dirs, sha512_hex);
+                            debug!("Directly stored blob {}", npm_path.display());
+                            return Ok(Some(()));
+                        }
+
                         let atomic_ok =
                             with_sibling_temp_wide_stack(wide_target, "b", |wide_tmp, tmp_hint| {
                                 write_and_rename_atomic_wide(
@@ -2563,6 +2819,7 @@ impl Cache {
         &self,
         key: &str,
     ) -> Result<Option<(IndexEntry, ParsedIntegrity)>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         // First try exact key
         if let Some(pair) = self.get_index_entry_internal(key)? {
             return Ok(Some(pair));
@@ -2683,6 +2940,7 @@ impl Cache {
     }
 
     fn write_index_entry(&self, key: &str, entry: &IndexEntry) -> Result<(), CacheError> {
+        const INDEX_COMPACT_MAX_BYTES: u64 = 4096;
         let _maint = self.acquire_maintenance_shared()?;
         let mut hex_buf = [0u8; 64];
         let hash = sha256_hex_stack(key.as_bytes(), &mut hex_buf);
@@ -2702,6 +2960,8 @@ impl Cache {
 
         #[cfg(windows)]
         {
+            const ERROR_FILE_EXISTS: i32 = 80;
+            const ERROR_ALREADY_EXISTS: i32 = 183;
             let res: Result<bool, CacheError> = with_verbatim_wide_stack(&npm_path, |wide_target| {
                 ensure_sharded_parent_win32_cached(
                     wide_target,
@@ -2728,6 +2988,12 @@ impl Cache {
                         p1_bitset_set(&self.index_p1_dirs, hash);
                         prefix_bitset_set(&self.index_prefix_dirs, hash);
                         write_create_new_wide_set_mtime(wide_target, &buf, None).is_ok()
+                            || append_existing_if_small_wide(
+                                wide_target,
+                                &buf,
+                                INDEX_COMPACT_MAX_BYTES,
+                            )
+                            .unwrap_or(false)
                             || with_sibling_temp_wide_stack(
                                 wide_target,
                                 "i",
@@ -2742,6 +3008,37 @@ impl Cache {
                                     .is_ok()
                                 },
                             )
+                    }
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
+                        ) =>
+                    {
+                        if append_existing_if_small_wide(
+                            wide_target,
+                            &buf,
+                            INDEX_COMPACT_MAX_BYTES,
+                        )
+                        .unwrap_or(false)
+                        {
+                            true
+                        } else {
+                            with_sibling_temp_wide_stack(
+                                wide_target,
+                                "i",
+                                |wide_tmp, tmp_hint| {
+                                    write_and_rename_atomic_wide(
+                                        wide_tmp,
+                                        wide_target,
+                                        tmp_hint,
+                                        &npm_path,
+                                        &buf,
+                                    )
+                                    .is_ok()
+                                },
+                            )
+                        }
                     }
                     Err(_) => {
                         with_sibling_temp_wide_stack(wide_target, "i", |wide_tmp, tmp_hint| {
@@ -2765,6 +3062,27 @@ impl Cache {
 
         #[cfg(not(windows))]
         {
+            if let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&npm_path) {
+                if let Ok(meta) = f.metadata() {
+                    let size = meta.len();
+                    if size > 0
+                        && size <= 4096
+                        && size.saturating_add(buf.len() as u64) <= INDEX_COMPACT_MAX_BYTES
+                    {
+                        let existing_len = size as usize;
+                        let mut existing = [0u8; 4096];
+                        if f.read_exact(&mut existing[..existing_len]).is_ok()
+                            && existing[..existing_len].ends_with(b"\n")
+                            && parse_index_bytes(&existing[..existing_len], None, true)
+                                .is_some()
+                            && f.write_all(&buf).is_ok()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
             let temp_path = self.create_temp_path("index");
             if !prefix_bitset_has(&self.index_prefix_dirs, hash) {
                 if let Some(parent) = npm_path.parent() {
@@ -2944,6 +3262,7 @@ impl Cache {
     /// If the blob is missing or corrupted, both the blob and index entry are purged,
     /// and `Ok(None)` is returned to signal a cache miss for re-fetching.
     pub fn get(&self, key: &str) -> Result<Option<(IndexEntry, Vec<u8>)>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let Some((entry, parsed_integrity)) = self.get_index_entry_with_parsed(key)? else {
             return Ok(None);
         };
@@ -3012,8 +3331,6 @@ impl Cache {
         expected_integrity: Option<&Integrity>,
         metadata: Option<&[u8]>,
     ) -> Result<IndexEntry, CacheError> {
-        use std::io::Read;
-
         let _maint = self.acquire_maintenance_shared()?;
         let mut src_file = fs::File::open(source_path).map_err(CacheError::Io)?;
         let temp_blob = self.create_temp_path("blob");
@@ -3085,14 +3402,14 @@ impl Cache {
                 }
             }
             if !verified {
-                let staged_bytes = match fs::read(&temp_blob) {
-                    Ok(b) => b,
+                let staged_file = match fs::File::open(&temp_blob) {
+                    Ok(f) => f,
                     Err(e) => {
                         let _ = remove_file_with_retries(&temp_blob);
                         return Err(CacheError::Io(e));
                     }
                 };
-                if let Err(e) = expected.verify(&staged_bytes) {
+                if let Err(e) = expected.verify_reader(std::io::BufReader::new(staged_file)) {
                     let _ = remove_file_with_retries(&temp_blob);
                     return Err(CacheError::IntegrityMismatch {
                         key: key.to_string(),
@@ -3296,6 +3613,109 @@ impl Cache {
         Ok(None)
     }
 
+    /// Stream-copy a cached blob matching `integrity` directly into `dest` and verify it via
+    /// a streaming reader without buffering the full payload in memory. Auto-purges corrupt blobs.
+    pub fn copy_by_integrity_to_file(
+        &self,
+        integrity: &Integrity,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<Option<u64>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
+        let mut sorted_entries = integrity.entries.clone();
+        if sorted_entries.len() > 1 {
+            sorted_entries.sort_by_key(|a| std::cmp::Reverse(a.algorithm));
+        }
+
+        for entry in sorted_entries {
+            let hex = HEXLOWER.encode(&entry.digest);
+            let npm_path = self.npm_blob_path_for_algo(entry.algorithm, &hex);
+            let src_path = if npm_path.is_file() {
+                npm_path
+            } else {
+                let legacy_path = Self::legacy_blob_path_from_npm(&npm_path, &hex);
+                if legacy_path.is_file() {
+                    self.legacy_blob_state
+                        .store(LEGACY_BLOBS_PRESENT, Ordering::Relaxed);
+                    legacy_path
+                } else {
+                    continue;
+                }
+            };
+            let meta = match fs::metadata(&src_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.len() > max_bytes {
+                return Err(CacheError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Cached blob exceeds maximum allowed size of {} bytes",
+                        max_bytes
+                    ),
+                )));
+            }
+            let copied = match fs::copy(&src_path, dest) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let _ = fs::remove_file(dest);
+                    return Err(CacheError::Io(e));
+                }
+            };
+            if copied > max_bytes {
+                let _ = fs::remove_file(dest);
+                return Err(CacheError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "Cached blob exceeds maximum allowed size of {} bytes",
+                        max_bytes
+                    ),
+                )));
+            }
+            let staged_file = match fs::File::open(dest) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = fs::remove_file(dest);
+                    return Err(CacheError::Io(e));
+                }
+            };
+            if let Err(err) = integrity.verify_reader(std::io::BufReader::new(staged_file)) {
+                // Distinguish digest mismatches from transient staging I/O errors, and never
+                // unlink the shared cache blob under a shared lease (a concurrent writer may
+                // replace/repair it; leave deletion to exclusive `purge_corrupted` / `verify`).
+                let own_integrity = Integrity {
+                    entries: vec![entry.clone()],
+                };
+                let staged_matches_own = fs::File::open(dest).is_ok_and(|f| {
+                    own_integrity
+                        .verify_reader(std::io::BufReader::new(f))
+                        .is_ok()
+                });
+                let _ = fs::remove_file(dest);
+                if staged_matches_own {
+                    continue;
+                }
+                let src_corrupt = fs::File::open(&src_path).is_ok_and(|sf| {
+                    matches!(
+                        own_integrity.verify_reader(std::io::BufReader::new(sf)),
+                        Err(rnpm_core::error::IntegrityError::Mismatch { ref actual, .. })
+                            if !actual.starts_with("i/o error reading stream:")
+                    )
+                });
+                if src_corrupt {
+                    warn!("SSRI verification failed for cached blob {hex}: {err}. Treating as cache miss.");
+                    continue;
+                }
+                return Err(CacheError::Io(std::io::Error::other(format!(
+                    "Failed to verify staged copy of cached blob {hex}: {err}"
+                ))));
+            }
+            return Ok(Some(copied));
+        }
+        Ok(None)
+    }
+
     /// Remove the URL index entry. Other URLs can still reference its blob.
     pub fn purge_key(&self, key: &str) -> Result<(), CacheError> {
         let _maint = self.acquire_maintenance_shared()?;
@@ -3328,6 +3748,7 @@ impl Cache {
         name: &str,
         accept: Option<&str>,
     ) -> Result<Option<(IndexEntry, Vec<u8>)>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let accept = accept.filter(|a| !a.is_empty());
         let key = Self::packument_key(registry, name, accept);
         if let Some(res) = self.get_exact(&key)? {
@@ -3421,6 +3842,7 @@ impl Cache {
         name: &str,
         accept: Option<&str>,
     ) -> Result<Option<(IndexEntry, PathBuf)>, CacheError> {
+        let _maint = self.acquire_maintenance_shared()?;
         let accept = accept.filter(|a| !a.is_empty());
         let key = Self::packument_key(registry, name, accept);
         if let Some(res) = self.get_blob_path(&key)? {
@@ -3479,6 +3901,10 @@ impl Cache {
     /// Clean up any orphaned temporary files in `<cache_root>/tmp` older than `max_age`.
     pub fn clean_stale_temp_files(&self, max_age: Duration) -> Result<usize, CacheError> {
         let _maint = self.acquire_maintenance_shared()?;
+        self.clean_stale_temp_files_unlocked(max_age)
+    }
+
+    fn clean_stale_temp_files_unlocked(&self, max_age: Duration) -> Result<usize, CacheError> {
         let mut count = 0;
         let clean_entry = |path: &Path, now: SystemTime| -> bool {
             let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -3759,7 +4185,7 @@ impl Cache {
     /// scan `index-v5` entries, purge corrupted indices or orphaned indices pointing to missing blobs,
     /// clean stale temporary files in `tmp`, and return a detailed `VerifyReport`.
     pub fn verify(&self) -> Result<VerifyReport, CacheError> {
-        let _maint = self.acquire_maintenance_shared()?;
+        let _maint = self.acquire_maintenance_exclusive()?;
         let mut report = VerifyReport::default();
         let mut valid_blobs: HashSet<[u8; 64]> = HashSet::new();
 
@@ -3795,9 +4221,12 @@ impl Cache {
                             digests.push(d);
                         }
                     }
-                    results.lock().unwrap().push((v, c, b, digests));
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((v, c, b, digests));
                 });
-                for (v, c, b, digests) in results.into_inner().unwrap() {
+                for (v, c, b, digests) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
                     report.verified_blobs += v;
                     report.corrupted_blobs += c;
                     report.total_blob_bytes += b;
@@ -3844,9 +4273,12 @@ impl Cache {
                         c += ci;
                         o += oi;
                     }
-                    results.lock().unwrap().push((v, c, o));
+                    results
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((v, c, o));
                 });
-                for (v, c, o) in results.into_inner().unwrap() {
+                for (v, c, o) in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
                     report.verified_indices += v;
                     report.corrupted_indices += c;
                     report.orphaned_indices += o;
@@ -3865,7 +4297,8 @@ impl Cache {
         }
 
         // 3. Clean stale temporary files in tmp
-        report.stale_temp_files_cleaned = self.clean_stale_temp_files(Duration::from_secs(0))?;
+        report.stale_temp_files_cleaned =
+            self.clean_stale_temp_files_unlocked(Duration::from_secs(0))?;
 
         Ok(report)
     }
@@ -3873,64 +4306,99 @@ impl Cache {
     /// Audit and purge all corrupted entries in the cache (blobs and index entries).
     /// Returns the number of purged corrupted files.
     pub fn purge_corrupted(&self) -> Result<usize, CacheError> {
-        let _maint = self.acquire_maintenance_shared()?;
+        let _maint = self.acquire_maintenance_exclusive()?;
         let mut purged = 0;
 
-        // 1. Audit content blobs
+        // 1. Audit content blobs in parallel using streaming SHA-512 verification
+        // and skipping active sibling temporary files.
         let content_dir = self.root.join("content-v2").join("sha512");
         if content_dir.exists() {
-            purged += self.audit_and_purge_dir(&content_dir, true)?;
-        }
-
-        // 2. Audit index entries
-        let index_dir = self.root.join("index-v5");
-        if index_dir.exists() {
-            purged += self.audit_and_purge_dir(&index_dir, false)?;
-        }
-
-        Ok(purged)
-    }
-
-    fn audit_and_purge_dir(&self, dir: &Path, is_blob: bool) -> Result<usize, CacheError> {
-        let mut count = 0;
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                let path = entry.path();
-                if ft.is_dir() {
-                    count += self.audit_and_purge_dir(&path, is_blob)?;
-                } else if ft.is_file() {
-                    if is_blob {
-                        if let Some(expected) = Self::expected_blob_digest(&path) {
-                            if let Ok(bytes) = fs::read(&path) {
-                                let actual = sha512_digest(&bytes);
-                                if actual != expected {
-                                    let _ = remove_file_with_retries(&path);
-                                    count += 1;
-                                }
-                            } else {
-                                let _ = remove_file_with_retries(&path);
-                                count += 1;
-                            }
-                        } else {
-                            let _ = remove_file_with_retries(&path);
-                            count += 1;
+            let mut blob_paths = Vec::new();
+            collect_files_recursive(&content_dir, &mut blob_paths);
+            if blob_paths.len() >= 4 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 16))
+                    .unwrap_or(8)
+                    .min(blob_paths.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let purged_count = std::sync::atomic::AtomicUsize::new(0);
+                rnpm_fs::run_parallel(workers, &|| {
+                    let mut local_purged = 0usize;
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= blob_paths.len() {
+                            break;
                         }
-                    } else if let Ok(content) = fs::read_to_string(&path) {
-                        if parse_index_content(&content, None, true).is_none() {
-                            let _ = remove_file_with_retries(&path);
-                            count += 1;
-                        }
-                    } else {
-                        let _ = remove_file_with_retries(&path);
-                        count += 1;
+                        let (_, c, _, _) = Self::verify_single_blob(&blob_paths[idx]);
+                        local_purged += c;
                     }
+                    if local_purged > 0 {
+                        purged_count.fetch_add(local_purged, Ordering::Relaxed);
+                    }
+                });
+                purged += purged_count.load(Ordering::Relaxed);
+            } else {
+                for path in &blob_paths {
+                    let (_, c, _, _) = Self::verify_single_blob(path);
+                    purged += c;
                 }
             }
         }
-        Ok(count)
+
+        // 2. Audit index entries in parallel, skipping active sibling temporary files.
+        let index_dir = self.root.join("index-v5");
+        if index_dir.exists() {
+            let mut index_paths = Vec::new();
+            collect_files_recursive(&index_dir, &mut index_paths);
+            let audit_index_file = |path: &Path| -> usize {
+                if Self::handle_sibling_temp_file(path) {
+                    return 0;
+                }
+                match read_file_with_retries(path) {
+                    Ok(bytes) => {
+                        if parse_index_content_bytes(&bytes, None, true).is_none() {
+                            let _ = remove_file_with_retries(path);
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                    Err(_) => {
+                        let _ = remove_file_with_retries(path);
+                        1
+                    }
+                }
+            };
+            if index_paths.len() >= 4 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get().clamp(2, 16))
+                    .unwrap_or(8)
+                    .min(index_paths.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let purged_count = std::sync::atomic::AtomicUsize::new(0);
+                rnpm_fs::run_parallel(workers, &|| {
+                    let mut local_purged = 0usize;
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= index_paths.len() {
+                            break;
+                        }
+                        local_purged += audit_index_file(&index_paths[idx]);
+                    }
+                    if local_purged > 0 {
+                        purged_count.fetch_add(local_purged, Ordering::Relaxed);
+                    }
+                });
+                purged += purged_count.load(Ordering::Relaxed);
+            } else {
+                for path in &index_paths {
+                    purged += audit_index_file(path);
+                }
+            }
+        }
+
+        Ok(purged)
     }
 
     fn canonical_project_dir(&self, project_dir: &Path) -> PathBuf {
@@ -3950,9 +4418,10 @@ impl Cache {
             .canonical_dirs
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if guard.len() < 64 {
-            guard.insert(project_dir.to_path_buf(), canonical.clone());
+        if guard.len() >= 64 && !guard.contains_key(project_dir) {
+            guard.clear();
         }
+        guard.insert(project_dir.to_path_buf(), canonical.clone());
         canonical
     }
 
@@ -4194,10 +4663,13 @@ mod atomic_win_tests {
             .expect("valid earlier index line must survive truncated trailing line");
         assert_eq!(got, b"valid payload");
 
-        // Re-putting over an existing entry must overwrite cleanly via atomic rename fallback.
+        // Re-putting over an existing entry with a corrupt/truncated tail must compact
+        // cleanly so subsequent verify() and purge_corrupted() do not purge the live entry.
         cache.put(key, b"updated payload", None).unwrap();
         let (_, updated) = cache.get(key).unwrap().unwrap();
         assert_eq!(updated, b"updated payload");
+        assert!(cache.verify().unwrap().is_clean());
+        assert_eq!(cache.purge_corrupted().unwrap(), 0);
 
         // Mid-UTF-8 truncated trailing line must still recover the valid preceding line.
         let mut raw_utf8 = fs::read(&idx_path).unwrap();
@@ -4208,6 +4680,16 @@ mod atomic_win_tests {
             .unwrap()
             .expect("mid-UTF-8 truncated tail must recover preceding valid line");
         assert_eq!(recovered, b"updated payload");
+
+        // Re-putting over a non-UTF-8 corrupt tail must also compact rather than leaving
+        // invalid bytes behind the live line.
+        cache.put(key, b"healed after non-utf8 tail", None).unwrap();
+        assert!(cache.verify().unwrap().is_clean());
+        assert_eq!(cache.purge_corrupted().unwrap(), 0);
+        assert_eq!(
+            cache.get(key).unwrap().unwrap().1,
+            b"healed after non-utf8 tail"
+        );
 
         // A valid `integrity: null` tombstone must NOT resurrect the preceding entry.
         cache.put(key, b"before tombstone", None).unwrap();
@@ -4304,5 +4786,72 @@ mod atomic_win_tests {
             LEGACY_BLOBS_ABSENT
         );
         assert!(reopened.maintenance_lock_path().is_file());
+    }
+
+    #[test]
+    fn purge_corrupted_preserves_live_sibling_temp_files_and_purges_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path()).unwrap();
+
+        let valid_key = "https://registry.npmjs.org/valid-keep/-/valid-keep-1.0.0.tgz";
+        let valid_data = b"valid payload keep me";
+        let valid_entry = cache.put(valid_key, valid_data, None).unwrap();
+        let valid_blob = cache.blob_path(&valid_entry.sha512_hex);
+        let valid_idx = IndexEntry::path_for_key(cache.root(), valid_key);
+
+        let bad_key = "https://registry.npmjs.org/bad-purge/-/bad-purge-1.0.0.tgz";
+        let bad_entry = cache.put(bad_key, b"will be corrupted", None).unwrap();
+        let bad_blob = cache.blob_path(&bad_entry.sha512_hex);
+        let bad_idx = IndexEntry::path_for_key(cache.root(), bad_key);
+        fs::write(&bad_blob, b"corrupted blob bytes").unwrap();
+        fs::write(&bad_idx, b"{bad json").unwrap();
+
+        // Active sibling temp files owned by a live PID must not be purged.
+        let pid = std::process::id();
+        let live_blob_tmp = valid_blob.parent().unwrap().join(format!(".b_{pid}_999.tmp"));
+        let live_idx_tmp = valid_idx.parent().unwrap().join(format!(".i_{pid}_999.tmp"));
+        fs::write(&live_blob_tmp, b"in-flight blob tmp").unwrap();
+        fs::write(&live_idx_tmp, b"in-flight idx tmp").unwrap();
+
+        let purged = cache.purge_corrupted().unwrap();
+        assert_eq!(purged, 2, "only the corrupted blob and corrupted index should be purged");
+        assert!(!bad_blob.exists());
+        assert!(!bad_idx.exists());
+        assert!(valid_blob.is_file());
+        assert!(valid_idx.is_file());
+        assert!(live_blob_tmp.is_file(), "live sibling blob temp file must be preserved");
+        assert!(live_idx_tmp.is_file(), "live sibling index temp file must be preserved");
+    }
+
+    #[test]
+    fn index_append_reput_and_compaction_crash_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path()).unwrap();
+        let key = "https://registry.npmjs.org/reput-compact/-/reput-compact-1.0.0.tgz";
+
+        let mut hex_buf = [0u8; 64];
+        let hash = sha256_hex_stack(key.as_bytes(), &mut hex_buf);
+        let idx_path = npm_index_path_from_hash(cache.root(), hash);
+
+        for i in 0..50usize {
+            let payload = format!("packument-revision-{i:02}").into_bytes();
+            cache.put(key, &payload, None).unwrap();
+            let (_, got) = cache.get(key).unwrap().unwrap();
+            assert_eq!(got, payload);
+        }
+
+        let len = fs::metadata(&idx_path).unwrap().len();
+        assert!(
+            len <= 4096,
+            "compaction must keep index file bounded (<= 4096 bytes), got {len}"
+        );
+        assert!(cache.verify().unwrap().is_clean());
+
+        // Simulate a partial crash write appended at EOF and verify recovery to latest complete entry.
+        let mut raw = fs::read(&idx_path).unwrap();
+        raw.extend_from_slice(b"deadbeef\t{\"key\":\"partial-tail");
+        fs::write(&idx_path, &raw).unwrap();
+        let (_, recovered) = cache.get(key).unwrap().unwrap();
+        assert_eq!(recovered, b"packument-revision-49");
     }
 }

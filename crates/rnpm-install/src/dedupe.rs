@@ -809,11 +809,7 @@ pub fn execute_dedupe_with_report(options: &DedupeOptions) -> Result<DedupeExecu
         None
     };
     let mut hidden_lockfile = if lockfile.is_none() && hidden_lockfile_path.is_file() {
-        let loaded = if options.dry_run {
-            LockfileV3::load_from_file_readonly(&hidden_lockfile_path)
-        } else {
-            LockfileV3::load_from_file(&hidden_lockfile_path)
-        };
+        let loaded = LockfileV3::load_from_file_readonly(&hidden_lockfile_path);
         Some(loaded.with_context(|| {
             format!(
                 "Failed to load hidden lockfile at {}",
@@ -1588,6 +1584,7 @@ pub fn execute_dedupe_with_report(options: &DedupeOptions) -> Result<DedupeExecu
                 .then_with(|| a.original_path.cmp(&b.original_path))
         });
 
+        let mut used_fast_trash = false;
         for action in delete_actions {
             let effective_src = remap_path(&action.original_path, &hoist_remaps);
             if !options.dry_run {
@@ -1618,7 +1615,9 @@ pub fn execute_dedupe_with_report(options: &DedupeOptions) -> Result<DedupeExecu
                     .map(|p| p.bin_entries.as_slice())
                     .unwrap_or(&[]);
                 if path_occupied(&src_full) {
-                    remove_dir_all_safe(&src_full)?;
+                    if crate::trash::fast_trash_delete(&src_full, &node_modules_dir)?.is_some() {
+                        used_fast_trash = true;
+                    }
                     remove_package_bin_shims(
                         &src_full,
                         &root_bin_dir,
@@ -1642,6 +1641,10 @@ pub fn execute_dedupe_with_report(options: &DedupeOptions) -> Result<DedupeExecu
 
             after_tree.remove(effective_src.as_ref());
             summary.removed_packages.push(action.original_path.clone());
+        }
+
+        if used_fast_trash {
+            crate::trash::wait_all_trash_deletions();
         }
 
         // Persist updated lockfiles

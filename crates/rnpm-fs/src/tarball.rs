@@ -52,6 +52,52 @@ pub struct ExtractionSummary {
     pub materialize_duration: std::time::Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DestCleanupMode {
+    RemoveDir,
+    ClearContents,
+    None,
+}
+
+pub(crate) fn classify_existing_dest(dest_v: &Path, allow_clear: bool) -> (bool, DestCleanupMode) {
+    match fs::read_dir(dest_v) {
+        Ok(mut it) => {
+            if it.next().is_none() {
+                (
+                    true,
+                    if allow_clear {
+                        DestCleanupMode::ClearContents
+                    } else {
+                        DestCleanupMode::None
+                    },
+                )
+            } else {
+                (false, DestCleanupMode::None)
+            }
+        }
+        Err(e) if !allow_clear && e.kind() == io::ErrorKind::NotFound => {
+            (true, DestCleanupMode::None)
+        }
+        Err(_) => (false, DestCleanupMode::None),
+    }
+}
+
+pub(crate) fn cleanup_partial_extraction(dest_v: &Path, mode: DestCleanupMode) {
+    match mode {
+        DestCleanupMode::RemoveDir => {
+            let _ = crate::junction::remove_dir_all_safe(dest_v);
+        }
+        DestCleanupMode::ClearContents => {
+            if let Ok(entries) = fs::read_dir(dest_v) {
+                for entry in entries.flatten() {
+                    let _ = crate::junction::remove_dir_all_safe(&entry.path());
+                }
+            }
+        }
+        DestCleanupMode::None => {}
+    }
+}
+
 static FILES_CREATED: AtomicU64 = AtomicU64::new(0);
 static BYTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
@@ -555,6 +601,42 @@ pub fn extract_tar_gz<R: Read>(
     destination: &Path,
     limits: Option<TarLimits>,
 ) -> Result<ExtractionSummary, FsError> {
+    let verbatim_dest = crate::path::to_verbatim_path(destination);
+
+    // Fast-path detection: if `create_dir` creates `verbatim_dest`, it is guaranteed fresh/empty
+    // without issuing a `read_dir` syscall.
+    let (is_fresh_dest, cleanup_mode) = match fs::create_dir(&verbatim_dest) {
+        Ok(()) => (true, DestCleanupMode::RemoveDir),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            classify_existing_dest(&verbatim_dest, true)
+        }
+        Err(_) => {
+            let existed_before = fs::symlink_metadata(&verbatim_dest).is_ok();
+            fs::create_dir_all(&verbatim_dest)?;
+            if !existed_before {
+                (true, DestCleanupMode::RemoveDir)
+            } else {
+                classify_existing_dest(&verbatim_dest, true)
+            }
+        }
+    };
+
+    match extract_tar_gz_inner(reader, destination, &verbatim_dest, is_fresh_dest, limits) {
+        Ok(summary) => Ok(summary),
+        Err(err) => {
+            cleanup_partial_extraction(&verbatim_dest, cleanup_mode);
+            Err(err)
+        }
+    }
+}
+
+fn extract_tar_gz_inner<R: Read>(
+    reader: R,
+    destination: &Path,
+    verbatim_dest: &Path,
+    is_fresh_dest: bool,
+    limits: Option<TarLimits>,
+) -> Result<ExtractionSummary, FsError> {
     struct PendingTarFile {
         path: PathBuf,
         start: usize,
@@ -565,42 +647,25 @@ pub fn extract_tar_gz<R: Read>(
     let start_extract = std::time::Instant::now();
     let mut inflate_nanos = 0u64;
     let limits = limits.unwrap_or_default();
-    let verbatim_dest = crate::path::to_verbatim_path(destination);
 
-    // Fast-path detection: if `create_dir` creates `verbatim_dest`, it is guaranteed fresh/empty
-    // without issuing a `read_dir` syscall.
-    let is_fresh_dest = match fs::create_dir(&verbatim_dest) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match fs::read_dir(&verbatim_dest) {
-            Ok(mut it) => it.next().is_none(),
-            Err(_) => true,
-        },
-        Err(_) => {
-            fs::create_dir_all(&verbatim_dest)?;
-            match fs::read_dir(&verbatim_dest) {
-                Ok(mut it) => it.next().is_none(),
-                Err(_) => true,
-            }
-        }
-    };
     let clean_dest = if crate::path::is_clean_already_verbatim(
         verbatim_dest.as_os_str().as_encoded_bytes(),
     ) {
-        verbatim_dest.clone()
+        verbatim_dest.to_path_buf()
     } else {
-        clean(&verbatim_dest)
+        clean(verbatim_dest)
     };
 
     let mut created_dirs: FxHashSet<PathBuf> = fx_set(16);
     created_dirs.insert(clean_dest.clone());
-    created_dirs.insert(verbatim_dest.clone());
+    created_dirs.insert(verbatim_dest.to_path_buf());
 
     let mut verified_safe_ancestors: HashSet<PathBuf> = if is_fresh_dest {
         HashSet::new()
     } else {
         let mut s = HashSet::new();
         s.insert(clean_dest.clone());
-        s.insert(verbatim_dest.clone());
+        s.insert(verbatim_dest.to_path_buf());
         s
     };
 
@@ -626,7 +691,7 @@ pub fn extract_tar_gz<R: Read>(
     let mut recorded_files: u64 = 0;
     let mut recorded_bytes: u64 = 0;
     const PENDING_FLUSH_BYTES: usize = 4 * 1024 * 1024;
-    let cached_cfg = crate::writer::determine_writer_config(&verbatim_dest, None);
+    let cached_cfg = crate::writer::determine_writer_config(verbatim_dest, None);
 
     let flush_pending = |pending_files: &mut Vec<PendingTarFile>,
                          pending_arena: &mut Vec<u8>,
@@ -656,7 +721,7 @@ pub fn extract_tar_gz<R: Read>(
             for dir in unique_dirs {
                 let mut curr = Some(dir);
                 while let Some(p) = curr {
-                    if !p.starts_with(&verbatim_dest) {
+                    if !p.starts_with(verbatim_dest) {
                         break;
                     }
                     let inserted = created_dirs.insert(p.to_path_buf());
@@ -711,7 +776,8 @@ pub fn extract_tar_gz<R: Read>(
     for entry_res in entries {
         let mut entry = entry_res.map_err(FsError::Io)?;
 
-        let Some((entry_type, mode)) = checked_archive_entry(&entry, &mut entry_count, &limits)? else {
+        let Some((entry_type, mode)) = checked_archive_entry(&entry, &mut entry_count, &limits)?
+        else {
             continue;
         };
 
@@ -905,7 +971,7 @@ pub fn extract_tar_gz<R: Read>(
             let empty_set = HashSet::new();
             ensure_no_symlink_ancestors_with_cache(
                 &target_path,
-                &verbatim_dest,
+                verbatim_dest,
                 &empty_set,
                 &rel_for_check,
                 Some(&mut verified_safe_ancestors),
@@ -980,7 +1046,7 @@ pub fn extract_tar_gz<R: Read>(
                     if let Some(parent) = target_path.parent() {
                         ensure_dir_created(
                             parent,
-                            &verbatim_dest,
+                            verbatim_dest,
                             &mut created_dirs,
                             &mut verified_safe_ancestors,
                             !is_fresh_dest,
@@ -993,21 +1059,23 @@ pub fn extract_tar_gz<R: Read>(
                     #[cfg(unix)]
                     {
                         let _ = &cleaned_rel;
-                        let _ = std::os::unix::fs::symlink(&link_target, &target_path);
+                        std::os::unix::fs::symlink(&link_target, &target_path)
+                            .map_err(FsError::Io)?;
                     }
                     #[cfg(windows)]
                     {
                         let target_full = verbatim_dest.join(&cleaned_rel);
                         if target_full.is_dir() {
-                            let _ = crate::junction::create_junction(&target_path, &target_full);
+                            crate::junction::create_junction(&target_path, &target_full)?;
                         } else if target_full.is_file() {
-                            let _ = fs::copy(&target_full, &target_path);
+                            crate::writer::copy_file_fast(&target_full, &target_path)
+                                .map_err(FsError::Io)?;
                         }
                     }
                 } else if entry_type.is_hard_link() {
                     // For hardlinks, the target is often archived as package/...
-                    let normalized_target =
-                        strip_package_prefix(&link_target).unwrap_or_else(|| link_target.to_path_buf());
+                    let normalized_target = strip_package_prefix(&link_target)
+                        .unwrap_or_else(|| link_target.to_path_buf());
                     // Hardlinks in tar are relative to archive root (destination), NOT relative to link_dir!
                     if normalized_target.is_absolute() || normalized_target.has_root() {
                         return Err(FsError::AbsolutePath {
@@ -1074,14 +1142,12 @@ pub fn extract_tar_gz<R: Read>(
                     #[cfg(not(windows))]
                     let is_symlink_or_junction = source_full.is_symlink();
 
-                    let norm_cleaned_str = cleaned_target
-                        .to_string_lossy()
-                        .replace('\\', "/");
+                    let norm_cleaned_str = cleaned_target.to_string_lossy().replace('\\', "/");
                     let norm_cleaned_trimmed = norm_cleaned_str
                         .trim_start_matches("./")
                         .trim_start_matches('/');
-                    let mut has_symlink_ancestor =
-                        is_symlink_or_junction || tracker.has_symlink_ancestor(norm_cleaned_trimmed).is_some();
+                    let mut has_symlink_ancestor = is_symlink_or_junction
+                        || tracker.has_symlink_ancestor(norm_cleaned_trimmed).is_some();
 
                     if !has_symlink_ancestor {
                         let mut curr_p = source_full.parent();
@@ -1089,7 +1155,7 @@ pub fn extract_tar_gz<R: Read>(
                             if p == verbatim_dest || p.as_os_str().is_empty() {
                                 break;
                             }
-                            if !p.starts_with(&verbatim_dest) {
+                            if !p.starts_with(verbatim_dest) {
                                 break;
                             }
                             if let Ok(meta) = fs::symlink_metadata(p) {
@@ -1151,7 +1217,7 @@ pub fn extract_tar_gz<R: Read>(
                     if let Some(parent) = target_path.parent() {
                         ensure_dir_created(
                             parent,
-                            &verbatim_dest,
+                            verbatim_dest,
                             &mut created_dirs,
                             &mut verified_safe_ancestors,
                             !is_fresh_dest,
@@ -1160,8 +1226,13 @@ pub fn extract_tar_gz<R: Read>(
 
                     unlink_target_path(&target_path);
 
-                    if fs::hard_link(&source_full, &target_path).is_err() && source_full.is_file() {
-                        let _ = fs::copy(&source_full, &target_path);
+                    if let Err(link_err) = fs::hard_link(&source_full, &target_path) {
+                        if source_full.is_file() {
+                            crate::writer::copy_file_fast(&source_full, &target_path)
+                                .map_err(FsError::Io)?;
+                        } else {
+                            return Err(FsError::Io(link_err));
+                        }
                     }
 
                     hardlink_targets.insert(relative_path, cleaned_target);
@@ -1190,7 +1261,7 @@ pub fn extract_tar_gz<R: Read>(
                 }
                 ensure_dir_created(
                     &target_path,
-                    &verbatim_dest,
+                    verbatim_dest,
                     &mut created_dirs,
                     &mut verified_safe_ancestors,
                     !is_fresh_dest,
@@ -1302,7 +1373,7 @@ pub fn extract_tar_gz<R: Read>(
             if let Some(parent) = target_path.parent() {
                 ensure_dir_created(
                     parent,
-                    &verbatim_dest,
+                    verbatim_dest,
                     &mut created_dirs,
                     &mut verified_safe_ancestors,
                     !is_fresh_dest,
@@ -1426,7 +1497,7 @@ pub fn extract_tar_gz<R: Read>(
                     if let Some(parent) = target_path.parent() {
                         ensure_dir_created(
                             parent,
-                            &verbatim_dest,
+                            verbatim_dest,
                             &mut created_dirs,
                             &mut verified_safe_ancestors,
                             !is_fresh_dest,
@@ -1589,12 +1660,16 @@ pub(crate) fn unlink_target_path_wide(wide: &[u16], path_hint: &Path) {
         fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
         fn DeleteFileW(lpFileName: *const u16) -> i32;
         fn RemoveDirectoryW(lpPathName: *const u16) -> i32;
+        fn GetLastError() -> u32;
     }
     const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
     const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
 
     let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
     if attrs == INVALID_FILE_ATTRIBUTES {
@@ -1606,16 +1681,50 @@ pub(crate) fn unlink_target_path_wide(wide: &[u16], path_hint: &Path) {
         }
     }
     if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-        let removed = unsafe { RemoveDirectoryW(wide.as_ptr()) };
-        if removed == 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            use std::os::windows::ffi::OsStringExt;
-            let _ = path_hint;
-            let actual = std::ffi::OsString::from_wide(&wide[..wide.len().saturating_sub(1)]);
-            let _ = crate::junction::remove_junction(Path::new(&actual));
+        for attempt in 1..=5 {
+            if unsafe { RemoveDirectoryW(wide.as_ptr()) } != 0 {
+                return;
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                return;
+            }
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                use std::os::windows::ffi::OsStringExt;
+                let _ = path_hint;
+                let actual = std::ffi::OsString::from_wide(&wide[..wide.len().saturating_sub(1)]);
+                if crate::junction::remove_junction(Path::new(&actual)).is_ok() {
+                    return;
+                }
+            }
+            if attempt >= 5 || !crate::atomic::is_transient_lock_code(err) {
+                return;
+            }
+            if err == ERROR_ACCESS_DENIED {
+                unsafe {
+                    SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+                }
+            }
+            crate::atomic::retry_sleep_bounded(attempt, 2, 20);
         }
     } else {
-        unsafe {
-            DeleteFileW(wide.as_ptr());
+        for attempt in 1..=5 {
+            if unsafe { DeleteFileW(wide.as_ptr()) } != 0 {
+                return;
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                return;
+            }
+            if attempt >= 5 || !crate::atomic::is_transient_lock_code(err) {
+                return;
+            }
+            if err == ERROR_ACCESS_DENIED {
+                unsafe {
+                    SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+                }
+            }
+            crate::atomic::retry_sleep_bounded(attempt, 2, 20);
         }
     }
 }

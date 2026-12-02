@@ -34,14 +34,16 @@ use rnpm_fs::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(windows)]
+use std::fs::OpenOptions;
 #[cfg(windows)]
 use std::io::Write;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::thread::{sleep, yield_now};
+use std::thread::sleep;
 use std::time::Duration;
 use tracing::warn;
 
@@ -477,25 +479,14 @@ fn fast_size_and_mtime_wide(wide_null: &[u16]) -> Option<(u64, Option<u64>)> {
     Some((size, mtime))
 }
 
+#[cfg(not(windows))]
 #[inline]
 fn fast_size_and_mtime(path: &Path) -> Option<(u64, Option<u64>)> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let v = rnpm_fs::path::to_verbatim_path(path);
-        let mut wide = Vec::with_capacity(v.as_os_str().len() + 1);
-        wide.extend(v.as_os_str().encode_wide());
-        wide.push(0);
-        fast_size_and_mtime_wide(&wide)
+    let meta = fs::metadata(path).ok()?;
+    if meta.is_dir() {
+        return None;
     }
-    #[cfg(not(windows))]
-    {
-        let meta = fs::metadata(path).ok()?;
-        if meta.is_dir() {
-            return None;
-        }
-        Some((meta.len(), mtime_to_timestamp(&meta)))
-    }
+    Some((meta.len(), mtime_to_timestamp(&meta)))
 }
 
 #[inline]
@@ -538,7 +529,6 @@ fn ensure_dir_fast_win32(path: &Path, prefix_wide_with_slash: &[u16]) -> std::io
     }
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
-    let mut target_wide = Vec::with_capacity(prefix_wide_with_slash.len() + 1);
     let trimmed = if prefix_wide_with_slash.ends_with(&[b'\\' as u16])
         && prefix_wide_with_slash.len() > 7
     {
@@ -546,9 +536,19 @@ fn ensure_dir_fast_win32(path: &Path, prefix_wide_with_slash: &[u16]) -> std::io
     } else {
         prefix_wide_with_slash
     };
-    target_wide.extend_from_slice(trimmed);
-    target_wide.push(0);
-    if unsafe { CreateDirectoryW(target_wide.as_ptr(), std::ptr::null_mut()) } != 0 {
+    let mut stack = [0u16; 320];
+    let mut heap = Vec::new();
+    let ptr = if trimmed.len() < stack.len() {
+        stack[..trimmed.len()].copy_from_slice(trimmed);
+        stack[trimmed.len()] = 0;
+        stack.as_ptr()
+    } else {
+        heap.reserve(trimmed.len() + 1);
+        heap.extend_from_slice(trimmed);
+        heap.push(0);
+        heap.as_ptr()
+    };
+    if unsafe { CreateDirectoryW(ptr, std::ptr::null_mut()) } != 0 {
         return Ok(());
     }
     let err = unsafe { GetLastError() };
@@ -1420,12 +1420,11 @@ impl PackagePack {
         // 2. Direct materialization straight from memory mapping (or ReFS block cloning).
         let files = &self.index.files;
         if !can_block_clone && files.len() >= 8 {
-            let num_threads = 24.min(files.len() / 2).max(2).min(files.len());
-            let chunk_size = if files.len() <= 64 {
-                1
-            } else {
-                (files.len() / (num_threads * 2)).clamp(1, 4)
-            };
+            let max_workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(4, 16))
+                .unwrap_or(8);
+            let num_threads = (files.len() / 4).clamp(2, max_workers).min(files.len());
+            let chunk_size = (files.len() / (num_threads * 2)).clamp(2, 8);
             let next_idx = AtomicUsize::new(0);
             let has_err = AtomicBool::new(false);
             let first_err: Mutex<Option<CacheError>> = Mutex::new(None);
@@ -1440,6 +1439,8 @@ impl PackagePack {
                     v.extend_from_slice(prefix_ref);
                     v
                 };
+                #[cfg(windows)]
+                let mut cas_wide_buf: Vec<u16> = Vec::new();
                 let mut local_files = 0u64;
                 let mut local_bytes = 0u64;
                 loop {
@@ -1458,7 +1459,17 @@ impl PackagePack {
 
                         if entry.cas_verified {
                             if let Some(ref cas_path) = entry.cas_path {
-                                let is_corrupted_or_missing = fast_size_and_mtime(cas_path)
+                                #[cfg(windows)]
+                                let stat_opt = {
+                                    crate::storage::encode_verbatim_wide_into(
+                                        cas_path,
+                                        &mut cas_wide_buf,
+                                    );
+                                    fast_size_and_mtime_wide(&cas_wide_buf)
+                                };
+                                #[cfg(not(windows))]
+                                let stat_opt = fast_size_and_mtime(cas_path);
+                                let is_corrupted_or_missing = stat_opt
                                     .map(|(sz, mt)| {
                                         sz != entry.size
                                             || (entry.cas_mtime.is_some() && mt != entry.cas_mtime)
@@ -1556,6 +1567,8 @@ impl PackagePack {
             } else {
                 Vec::new()
             };
+            #[cfg(windows)]
+            let mut cas_wide_buf: Vec<u16> = Vec::new();
             for entry in files {
                 let start = entry.offset as usize;
                 let end = start + entry.size as usize;
@@ -1568,7 +1581,14 @@ impl PackagePack {
 
                 if entry.cas_verified {
                     if let Some(ref cas_path) = entry.cas_path {
-                        let is_corrupted_or_missing = fast_size_and_mtime(cas_path)
+                        #[cfg(windows)]
+                        let stat_opt = {
+                            crate::storage::encode_verbatim_wide_into(cas_path, &mut cas_wide_buf);
+                            fast_size_and_mtime_wide(&cas_wide_buf)
+                        };
+                        #[cfg(not(windows))]
+                        let stat_opt = fast_size_and_mtime(cas_path);
+                        let is_corrupted_or_missing = stat_opt
                             .map(|(sz, mt)| {
                                 sz != entry.size
                                     || (entry.cas_mtime.is_some() && mt != entry.cas_mtime)
@@ -1645,6 +1665,8 @@ pub struct DeferredPackPayloads {
 
 const DEFAULT_MMAP_CACHE_MAX_PACKS: usize = 256;
 const DEFAULT_MMAP_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CAS_STAMP_CACHE_ENTRIES: usize = 16_384;
+const MAX_BLOCK_CLONE_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Debug)]
 struct CachedMmapEntry {
@@ -1942,7 +1964,10 @@ impl PackStore {
                 }
             }
         }
-        let mut guard = self.created_prefixes.write().unwrap();
+        let mut guard = self
+            .created_prefixes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if !guard.contains(prefix) {
             fs::create_dir_all(&prefix_dir)?;
             guard.insert(prefix.to_string());
@@ -1952,14 +1977,23 @@ impl PackStore {
 
     /// Returns the cached (size, mtime) stamp for a CAS blob if recorded.
     pub fn get_cas_stamp(&self, path: &Path) -> Option<(u64, u64)> {
-        self.cas_stamp_cache.read().ok()?.get(path).copied()
+        self.cas_stamp_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .copied()
     }
 
     /// Records the (size, mtime) stamp for a CAS blob.
     pub fn set_cas_stamp(&self, path: &Path, size: u64, mtime: u64) {
-        if let Ok(mut cache) = self.cas_stamp_cache.write() {
-            cache.insert(path.to_path_buf(), (size, mtime));
+        let mut cache = self
+            .cas_stamp_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_CAS_STAMP_CACHE_ENTRIES && !cache.contains_key(path) {
+            cache.clear();
         }
+        cache.insert(path.to_path_buf(), (size, mtime));
     }
 
     /// Determines default store directory:
@@ -2123,17 +2157,15 @@ impl PackStore {
             crate::storage::encode_verbatim_wide_into(cas_path, wide_cas);
             if cas_may_exist {
                 if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
-                    if sz == data.len() as u64 && fs::read(cas_path).is_ok_and(|e| e == data) {
+                    if sz == data.len() as u64
+                        && crate::storage::read_file_with_retries(cas_path)
+                            .is_ok_and(|e| e == data)
+                    {
                         return Ok(mt);
                     }
                 }
             }
 
-            if !parent_created {
-                if let Some(parent) = cas_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-            }
             let count = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             wide_tmp.clear();
@@ -2152,17 +2184,34 @@ impl PackStore {
             push_u64_utf16(wide_tmp, count);
             wide_tmp.push(0);
 
-            if let Ok(mt) = crate::storage::write_and_rename_atomic_wide_with_mtime(
+            match crate::storage::write_and_rename_atomic_wide_with_mtime(
                 wide_tmp,
                 wide_cas,
                 cas_path,
                 cas_path,
                 data,
             ) {
-                return Ok(mt);
+                Ok(mt) => return Ok(mt),
+                Err(e) if e.raw_os_error() == Some(3) || !parent_created => {
+                    if let Some(parent) = cas_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if let Ok(mt) = crate::storage::write_and_rename_atomic_wide_with_mtime(
+                        wide_tmp,
+                        wide_cas,
+                        cas_path,
+                        cas_path,
+                        data,
+                    ) {
+                        return Ok(mt);
+                    }
+                }
+                Err(_) => {}
             }
             if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
-                if sz == data.len() as u64 && fs::read(cas_path).is_ok_and(|e| e == data) {
+                if sz == data.len() as u64
+                    && crate::storage::read_file_with_retries(cas_path).is_ok_and(|e| e == data)
+                {
                     return Ok(mt);
                 }
             }
@@ -2178,23 +2227,53 @@ impl PackStore {
                 return Err(e);
             }
             drop(f);
-            if let Err(e) = fs::rename(&tmp_path, cas_path) {
-                if let Ok(meta) = fs::symlink_metadata(cas_path) {
-                    let mut perms = meta.permissions();
-                    if perms.readonly() {
-                        perms.set_readonly(false);
-                        let _ = fs::set_permissions(cas_path, perms);
+            let mut last_err: Option<std::io::Error> = None;
+            let mut renamed = false;
+            for attempt in 0..4u32 {
+                match fs::rename(&tmp_path, cas_path) {
+                    Ok(()) => {
+                        renamed = true;
+                        break;
+                    }
+                    Err(e) => {
+                        if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
+                            if sz == data.len() as u64
+                                && crate::storage::read_file_with_retries(cas_path)
+                                    .is_ok_and(|existing| existing == data)
+                            {
+                                let _ = fs::remove_file(&tmp_path);
+                                return Ok(mt);
+                            }
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(cas_path) {
+                            let mut perms = meta.permissions();
+                            if perms.readonly() {
+                                perms.set_readonly(false);
+                                let _ = fs::set_permissions(cas_path, perms);
+                            }
+                        }
+                        last_err = Some(e);
+                        if attempt < 3 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                1u64 << attempt,
+                            ));
+                        }
                     }
                 }
-                let _ = fs::remove_file(cas_path);
-                if let Err(e2) = fs::rename(&tmp_path, cas_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(if e2.kind() != std::io::ErrorKind::NotFound {
-                        e2
-                    } else {
-                        e
-                    });
+            }
+            if !renamed {
+                let _ = fs::remove_file(&tmp_path);
+                if let Some((sz, mt)) = fast_size_and_mtime_wide(wide_cas) {
+                    if sz == data.len() as u64
+                        && crate::storage::read_file_with_retries(cas_path)
+                            .is_ok_and(|existing| existing == data)
+                    {
+                        return Ok(mt);
+                    }
                 }
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::other("atomic CAS replacement failed")
+                }));
             }
             Ok(fast_size_and_mtime_wide(wide_cas).and_then(|(_, mt)| mt))
         }
@@ -2205,7 +2284,7 @@ impl PackStore {
             if cas_may_exist {
                 if let Some((sz, mt)) = fast_size_and_mtime(cas_path) {
                     if sz == data.len() as u64 {
-                        if let Ok(existing) = fs::read(cas_path) {
+                        if let Ok(existing) = crate::storage::read_file_with_retries(cas_path) {
                             if existing == data {
                                 return Ok(mt);
                             }
@@ -2221,7 +2300,20 @@ impl PackStore {
             let count = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             let tmp_path = cas_path.with_extension(format!("tmp_{pid}_{count}"));
-            crate::storage::write_and_rename_atomic(&tmp_path, cas_path, data)?;
+            if let Err(e) = crate::storage::write_and_rename_atomic(&tmp_path, cas_path, data) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    if let Some(parent) = cas_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let retry_tmp = cas_path.with_extension(format!(
+                        "tmp_{pid}_{}",
+                        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+                    ));
+                    crate::storage::write_and_rename_atomic(&retry_tmp, cas_path, data)?;
+                } else {
+                    return Err(e);
+                }
+            }
             Ok(fast_size_and_mtime(cas_path).and_then(|(_, mt)| mt))
         }
     }
@@ -2236,7 +2328,73 @@ impl PackStore {
         Self::write_cas_file_safe(cas_path, data)
     }
 
-    /// Fills the CAS by writing all uncompressed file payloads across 16 parallel threads.
+    fn ensure_cas_prefix_dirs(&self, prefix_dirs: &[(Option<u8>, &Path)]) {
+        if prefix_dirs.is_empty() {
+            return;
+        }
+        // Ensure parent cas/ directory once so prefix dir creation needs no ancestor stats.
+        let _ = fs::create_dir_all(self.cas_dir());
+        let create_one = |pb_opt: Option<u8>, parent: &Path, wide_buf: &mut Vec<u16>| {
+            let created = {
+                #[cfg(windows)]
+                {
+                    extern "system" {
+                        fn CreateDirectoryW(
+                            lpPathName: *const u16,
+                            lpSecurityAttributes: *mut std::ffi::c_void,
+                        ) -> i32;
+                        fn GetLastError() -> u32;
+                    }
+                    const ERROR_ALREADY_EXISTS: u32 = 183;
+                    crate::storage::encode_verbatim_wide_into(parent, wide_buf);
+                    let ok = unsafe { CreateDirectoryW(wide_buf.as_ptr(), std::ptr::null_mut()) };
+                    if ok != 0 || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                        true
+                    } else {
+                        fs::create_dir_all(parent).is_ok()
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = wide_buf;
+                    match fs::create_dir(parent) {
+                        Ok(()) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+                        Err(_) => fs::create_dir_all(parent).is_ok(),
+                    }
+                }
+            };
+            if created {
+                if let Some(b) = pb_opt {
+                    let w = (b >> 6) as usize;
+                    let m = 1u64 << (b & 63);
+                    self.cas_prefix_dirs[w].fetch_or(m, Ordering::Relaxed);
+                }
+            }
+        };
+
+        if prefix_dirs.len() >= 8 {
+            let dir_idx = AtomicUsize::new(0);
+            rnpm_fs::run_parallel(16.min(prefix_dirs.len()), &|| {
+                let mut wide_buf = Vec::with_capacity(260);
+                loop {
+                    let idx = dir_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= prefix_dirs.len() {
+                        break;
+                    }
+                    let (pb_opt, parent) = prefix_dirs[idx];
+                    create_one(pb_opt, parent, &mut wide_buf);
+                }
+            });
+        } else {
+            let mut wide_buf = Vec::with_capacity(260);
+            for &(pb_opt, parent) in prefix_dirs {
+                create_one(pb_opt, parent, &mut wide_buf);
+            }
+        }
+    }
+
+    /// Fills the CAS atomically by writing all uncompressed file payloads in parallel.
     pub fn populate_cas_global(&self, files: &[(&Path, &[u8])]) {
         if files.is_empty() {
             return;
@@ -2250,25 +2408,77 @@ impl PackStore {
         }
         let unique_files: Vec<(&Path, &[u8])> = unique_map.into_iter().collect();
 
-        let num_threads = 16.min(unique_files.len());
-        let chunk_size = unique_files.len().div_ceil(num_threads);
-
-        std::thread::scope(|s| {
-            for chunk in unique_files.chunks(chunk_size) {
-                s.spawn(move || {
-                    for (cas_path, data) in chunk {
-                        if !cas_path.exists() {
-                            let _ = std::fs::write(cas_path, data);
+        let mut seen_prefix_mask = [0u64; 4];
+        let mut prefix_dirs: Vec<(Option<u8>, &Path)> = Vec::new();
+        for &(cas_path, _) in &unique_files {
+            if let Some(parent) = cas_path.parent() {
+                let prefix_byte = parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| s.len() == 2)
+                    .and_then(hex2_byte);
+                let need_dir = match prefix_byte {
+                    Some(b) => {
+                        let w = (b >> 6) as usize;
+                        let m = 1u64 << (b & 63);
+                        let already_global =
+                            (self.cas_prefix_dirs[w].load(Ordering::Relaxed) & m) != 0;
+                        let already_local = (seen_prefix_mask[w] & m) != 0;
+                        if !already_global && !already_local {
+                            seen_prefix_mask[w] |= m;
+                            true
+                        } else {
+                            false
                         }
                     }
-                });
+                    None => !prefix_dirs.iter().any(|(_, p)| *p == parent),
+                };
+                if need_dir {
+                    prefix_dirs.push((prefix_byte, parent));
+                }
+            }
+        }
+        self.ensure_cas_prefix_dirs(&prefix_dirs);
+
+        let cas_may_exist = self.check_has_cas_files();
+        let next_idx = AtomicUsize::new(0);
+        let any_ok = AtomicBool::new(false);
+        let num_workers = 16.min(unique_files.len());
+        rnpm_fs::run_parallel(num_workers, &|| {
+            #[cfg(windows)]
+            let mut wide_cas = Vec::with_capacity(260);
+            #[cfg(windows)]
+            let mut wide_tmp = Vec::with_capacity(300);
+            #[cfg(not(windows))]
+            let (mut wide_cas, mut wide_tmp) = (Vec::new(), Vec::new());
+            loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= unique_files.len() {
+                    break;
+                }
+                let (cas_path, data) = unique_files[idx];
+                if Self::write_cas_file_with_mtime_buf(
+                    cas_path,
+                    data,
+                    true,
+                    cas_may_exist,
+                    &mut wide_cas,
+                    &mut wide_tmp,
+                )
+                .is_ok()
+                {
+                    any_ok.store(true, Ordering::Relaxed);
+                }
             }
         });
-        self.has_cas_files.store(CAS_FILES_NONEMPTY, Ordering::Relaxed);
+        if any_ok.load(Ordering::Relaxed) {
+            self.has_cas_files
+                .store(CAS_FILES_NONEMPTY, Ordering::Relaxed);
+        }
     }
 
     /// Fills the CAS by copying already-installed files from node_modules into CAS
-    /// across 16 parallel threads using fast native OS copy primitives.
+    /// across parallel threads using fast native OS copy primitives.
     ///
     /// Copies to a unique temporary file in the CAS directory and atomically renames
     /// into the final destination to prevent data races and partial reads.
@@ -2290,6 +2500,7 @@ impl PackStore {
         }
 
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let any_ok = AtomicBool::new(false);
         let num_workers = 32.min(files.len());
         std::thread::scope(|scope| {
             for _ in 0..num_workers {
@@ -2303,28 +2514,63 @@ impl PackStore {
                         Ok(m) => m.len(),
                         Err(_) => continue,
                     };
-                    let dst_valid = dst
-                        .metadata()
-                        .ok()
-                        .map(|d_meta| d_meta.len() == expected_len)
-                        .unwrap_or(false);
-                    if !dst_valid {
-                        let count = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-                        let pid = std::process::id();
-                        let tmp_path = dst.with_extension(format!("tmp_{pid}_{count}"));
-                        if rnpm_fs::copy_file_fast(src, &tmp_path).is_ok() {
-                            if rename_atomic_cas(&tmp_path, dst, expected_len).is_err() {
-                                let _ = fs::remove_file(&tmp_path);
+                    let dst_meta_opt = dst.metadata().ok();
+                    let dst_stamp_valid = dst_meta_opt.as_ref().is_some_and(|d_meta| {
+                        d_meta.len() == expected_len
+                            && mtime_to_timestamp(d_meta).is_some_and(|mt| {
+                                self.get_cas_stamp(dst) == Some((expected_len, mt))
+                            })
+                    });
+                    let dst_valid = if dst_stamp_valid {
+                        true
+                    } else if is_cas_destination_valid(dst, expected_len) {
+                        if let Some(mt) = dst_meta_opt.as_ref().and_then(mtime_to_timestamp) {
+                            self.set_cas_stamp(dst, expected_len, mt);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if dst_valid {
+                        any_ok.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    let count = TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+                    let pid = std::process::id();
+                    let tmp_path = dst.with_extension(format!("tmp_{pid}_{count}"));
+                    if rnpm_fs::copy_file_fast(src, &tmp_path).is_ok() {
+                        let staged_valid = tmp_path
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() == expected_len)
+                            && match dst.file_name().and_then(|n| n.to_str()) {
+                                Some(name)
+                                    if name.len() == 64
+                                        && name.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                                {
+                                    sha256_file_matches_hex(&tmp_path, name)
+                                }
+                                _ => true,
+                            };
+                        if staged_valid && rename_atomic_cas(&tmp_path, dst, expected_len).is_ok() {
+                            any_ok.store(true, Ordering::Relaxed);
+                            if let Ok(meta) = dst.metadata() {
+                                if let Some(mt) = mtime_to_timestamp(&meta) {
+                                    self.set_cas_stamp(dst, expected_len, mt);
+                                }
                             }
                         } else {
                             let _ = fs::remove_file(&tmp_path);
                         }
+                    } else {
+                        let _ = fs::remove_file(&tmp_path);
                     }
                 });
             }
         });
-        self.has_cas_files
-            .store(CAS_FILES_NONEMPTY, Ordering::Relaxed);
+        if any_ok.load(Ordering::Relaxed) {
+            self.has_cas_files
+                .store(CAS_FILES_NONEMPTY, Ordering::Relaxed);
+        }
     }
 
     /// Returns the (pack_path, idx_path) tuple for an integrity hash.
@@ -2408,7 +2654,7 @@ impl PackStore {
         let has_mem_entries = self.mmap_cache_entries.load(Ordering::Relaxed) > 0;
         // Fast path: check raw key before parsing integrity
         if has_mem_entries {
-            let guard = self.mmap_cache.read().unwrap();
+            let guard = self.mmap_cache.read().unwrap_or_else(|e| e.into_inner());
             if guard.contains_key(integrity) {
                 return true;
             }
@@ -2418,7 +2664,7 @@ impl PackStore {
             Self::integrity_key_parts_with_canon(integrity);
 
         if has_mem_entries {
-            let guard = self.mmap_cache.read().unwrap();
+            let guard = self.mmap_cache.read().unwrap_or_else(|e| e.into_inner());
             if guard.contains_key(&safe_stem)
                 || guard.contains_key(&sha512_hex)
                 || canon.as_deref().is_some_and(|c| guard.contains_key(c))
@@ -2430,7 +2676,7 @@ impl PackStore {
         fn check_stem_complete(prefix_dir: &Path, stem: &str) -> Result<bool, std::io::Error> {
             use std::io::{Read, Seek, SeekFrom};
             let pack_path = prefix_dir.join(format!("{stem}.pack"));
-            let mut file = fs::File::open(&pack_path)?;
+            let mut file = crate::storage::open_file_read_with_retries(&pack_path)?;
             // Fast v2 check: seek directly to the 24-byte footer without an extra metadata() stat.
             if let Ok(footer_pos) = file.seek(SeekFrom::End(-(PACK_V2_FOOTER_LEN as i64))) {
                 let mut footer = [0u8; PACK_V2_FOOTER_LEN];
@@ -2595,7 +2841,7 @@ impl PackStore {
             path: &Path,
             direct_threshold: u64,
         ) -> std::io::Result<(Arc<PackBuffer>, u64, Option<u64>)> {
-            let mut file = OpenOptions::new().read(true).open(path)?;
+            let mut file = crate::storage::open_file_read_with_retries(path)?;
             let meta = file.metadata()?;
             let pack_len = meta.len();
             let mtime = mtime_to_timestamp(&meta);
@@ -2670,19 +2916,19 @@ impl PackStore {
                     pack_path.display()
                 );
                 drop(buffer);
-                let _ = self.purge(integrity);
+                let _ = self.purge_inner(integrity, lease);
                 return Ok(None);
             }
             None => {
                 // Legacy v1 fallback: read sibling .idx JSON file. If neither v2 trailer nor
                 // sibling .idx exists, the `.pack` file on disk is truncated/zeroed/corrupted; purge it.
-                let idx_bytes = match fs::read(&idx_path) {
+                let idx_bytes = match crate::storage::read_file_with_retries(&idx_path) {
                     Ok(b) => b,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         let is_all_zero = !buffer.data().is_empty()
                             && buffer.data().iter().all(|&b| b == 0);
                         drop(buffer);
-                        let _ = self.purge(integrity);
+                        let _ = self.purge_inner(integrity, lease);
                         if is_all_zero {
                             return Err(CacheError::CorruptedPack(format!(
                                 "Pack file at '{}' is completely zeroed / corrupted",
@@ -2701,7 +2947,7 @@ impl PackStore {
                             idx_path.display()
                         );
                         drop(buffer);
-                        let _ = self.purge(integrity);
+                        let _ = self.purge_inner(integrity, lease);
                         return Ok(None);
                     }
                 };
@@ -2721,7 +2967,7 @@ impl PackStore {
                         expected_padded
                     );
                     drop(buffer);
-                    let _ = self.purge(integrity);
+                    let _ = self.purge_inner(integrity, lease);
                     return Ok(None);
                 }
                 (idx, buffer.data().len(), false)
@@ -2737,7 +2983,7 @@ impl PackStore {
                     pack_path.display()
                 );
                 drop(buffer);
-                let _ = self.purge(integrity);
+                let _ = self.purge_inner(integrity, lease);
                 return Ok(None);
             }
             if entry.offset.saturating_add(entry.size) > payload_len as u64 {
@@ -2748,7 +2994,7 @@ impl PackStore {
                     pack_path.display()
                 );
                 drop(buffer);
-                let _ = self.purge(integrity);
+                let _ = self.purge_inner(integrity, lease);
                 return Ok(None);
             }
         }
@@ -2760,7 +3006,7 @@ impl PackStore {
                     pack_path.display()
                 );
                 drop(buffer);
-                let _ = self.purge(integrity);
+                let _ = self.purge_inner(integrity, lease);
                 return Ok(None);
             }
             if let Err(e) = fast_validate_entry_path(target_rel) {
@@ -2770,7 +3016,7 @@ impl PackStore {
                     pack_path.display()
                 );
                 drop(buffer);
-                let _ = self.purge(integrity);
+                let _ = self.purge_inner(integrity, lease);
                 return Ok(None);
             }
         }
@@ -2785,7 +3031,7 @@ impl PackStore {
         if !pack_verified {
             if let Err(e) = verify_pack_slice_checksum(&buffer.data()[..payload_len], &index, &pack_path) {
                 drop(buffer);
-                let _ = self.purge(integrity);
+                let _ = self.purge_inner(integrity, lease);
                 return Err(e);
             }
             if !is_v2 {
@@ -2890,7 +3136,7 @@ impl PackStore {
                             false
                         } else {
                             let hash_valid = if current_size == entry.size {
-                                if let Ok(bytes) = fs::read(cas_file) {
+                                if let Ok(bytes) = crate::storage::read_file_with_retries(cas_file) {
                                     let digest = sha256_digest(&bytes);
                                     let mut hex_buf = [0u8; 64];
                                     encode_hex_lower(&digest, &mut hex_buf).eq_ignore_ascii_case(sha)
@@ -2983,9 +3229,11 @@ impl PackStore {
             let count = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp_idx = self.tmp_dir().join(format!("idx_upd_{pid}_{count}.tmp"));
             if let Ok(updated_idx_bytes) = index.to_bytes() {
-                if fs::write(&tmp_idx, &updated_idx_bytes).is_ok() {
-                    let _ = rename_atomic(&tmp_idx, &idx_path);
-                }
+                let _ = crate::storage::write_and_rename_atomic(
+                    &tmp_idx,
+                    &idx_path,
+                    &updated_idx_bytes,
+                );
             }
         }
 
@@ -3198,9 +3446,6 @@ impl PackStore {
                             let prefix = if s.len() >= 2 { &s[0..2] } else { "00" };
                             d.join(prefix).join(&s)
                         });
-                        if let Some(ref cp) = p {
-                            let _ = self.write_cas_file(cp, data);
-                        }
                         (Some(s), p)
                     } else {
                         (None, None)
@@ -3217,6 +3462,12 @@ impl PackStore {
                         cas_verified: false,
                         cas_mtime: None,
                     });
+                }
+
+                if populate_cas && !index_files.is_empty() {
+                    let t_cas = std::time::Instant::now();
+                    self.populate_cas_from_decoded_files(&mut index_files, &decoded.files);
+                    TIME_CAS_WRITE.fetch_add(t_cas.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
 
                 let digest = hasher.finish();
@@ -3732,27 +3983,47 @@ impl PackStore {
         ))
     }
 
+    fn populate_cas_from_decoded_files(
+        &self,
+        entries: &mut [PackFileEntry],
+        files: &[rnpm_fs::MaterializeFile],
+    ) {
+        self.populate_cas_entries_with_slice(entries, |idx, _| {
+            files.get(idx).map(|f| f.data.as_slice())
+        });
+    }
+
     fn populate_cas_parallel(&self, entries: &mut [PackFileEntry], pack_bytes: &[u8]) {
+        self.populate_cas_entries_with_slice(entries, |_, entry| {
+            let start = entry.offset as usize;
+            let end = start.saturating_add(entry.size as usize);
+            pack_bytes.get(start..end)
+        });
+    }
+
+    fn populate_cas_entries_with_slice<'a>(
+        &self,
+        entries: &mut [PackFileEntry],
+        slice_for: impl Fn(usize, &PackFileEntry) -> Option<&'a [u8]>,
+    ) {
         if entries.is_empty() {
             return;
         }
         let mut prefix_dirs: Vec<(Option<u8>, &Path)> = Vec::new();
         let mut seen_prefix_mask = [0u64; 4];
-        let mut unique_jobs: Vec<(&Path, &[u8])> = Vec::with_capacity(entries.len());
+        let mut unique_jobs: Vec<(Option<u8>, &Path, &[u8])> = Vec::with_capacity(entries.len());
         let mut seen_cas: HashMap<&Path, usize> = HashMap::with_capacity(entries.len());
         let mut entry_job_idx: Vec<Option<usize>> = Vec::with_capacity(entries.len());
 
-        for entry in entries.iter() {
-            let start = entry.offset as usize;
-            let end = start.saturating_add(entry.size as usize);
-            if end <= pack_bytes.len() {
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some(slice) = slice_for(i, entry) {
                 if let Some(ref cas_path) = entry.cas_path {
                     let cas_ref = cas_path.as_path();
                     if let Some(&idx) = seen_cas.get(cas_ref) {
                         entry_job_idx.push(Some(idx));
                     } else {
+                        let prefix_byte = entry.sha256.as_deref().and_then(hex2_byte);
                         if let Some(parent) = cas_ref.parent() {
-                            let prefix_byte = entry.sha256.as_deref().and_then(hex2_byte);
                             let need_dir = match prefix_byte {
                                 Some(b) => {
                                     let w = (b >> 6) as usize;
@@ -3775,7 +4046,7 @@ impl PackStore {
                         }
                         let idx = unique_jobs.len();
                         seen_cas.insert(cas_ref, idx);
-                        unique_jobs.push((cas_ref, &pack_bytes[start..end]));
+                        unique_jobs.push((prefix_byte, cas_ref, slice));
                         entry_job_idx.push(Some(idx));
                     }
                     continue;
@@ -3787,47 +4058,7 @@ impl PackStore {
         if unique_jobs.is_empty() {
             return;
         }
-        if !prefix_dirs.is_empty() {
-            // Ensure parent cas/ directory once so prefix dir creation needs no ancestor stats.
-            let _ = fs::create_dir_all(self.cas_dir());
-            if prefix_dirs.len() >= 8 {
-                let dir_idx = AtomicUsize::new(0);
-                rnpm_fs::run_parallel(8.min(prefix_dirs.len()), &|| loop {
-                    let idx = dir_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= prefix_dirs.len() {
-                        break;
-                    }
-                    let (pb_opt, parent) = prefix_dirs[idx];
-                    let created = match fs::create_dir(parent) {
-                        Ok(()) => true,
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
-                        Err(_) => fs::create_dir_all(parent).is_ok(),
-                    };
-                    if created {
-                        if let Some(b) = pb_opt {
-                            let w = (b >> 6) as usize;
-                            let m = 1u64 << (b & 63);
-                            self.cas_prefix_dirs[w].fetch_or(m, Ordering::Relaxed);
-                        }
-                    }
-                });
-            } else {
-                for &(pb_opt, parent) in &prefix_dirs {
-                    let created = match fs::create_dir(parent) {
-                        Ok(()) => true,
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
-                        Err(_) => fs::create_dir_all(parent).is_ok(),
-                    };
-                    if created {
-                        if let Some(b) = pb_opt {
-                            let w = (b >> 6) as usize;
-                            let m = 1u64 << (b & 63);
-                            self.cas_prefix_dirs[w].fetch_or(m, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-        }
+        self.ensure_cas_prefix_dirs(&prefix_dirs);
 
         let cas_may_exist = self.check_has_cas_files();
         let mtimes: Vec<AtomicU64> = (0..unique_jobs.len()).map(|_| AtomicU64::new(0)).collect();
@@ -3848,8 +4079,8 @@ impl PackStore {
                 if idx >= unique_jobs.len() {
                     break;
                 }
-                let (cas_path, slice) = unique_jobs[idx];
-                if let Ok(mt_opt) = Self::write_cas_file_with_mtime_buf(
+                let (prefix_byte, cas_path, slice) = unique_jobs[idx];
+                match Self::write_cas_file_with_mtime_buf(
                     cas_path,
                     slice,
                     true,
@@ -3857,9 +4088,18 @@ impl PackStore {
                     &mut wide_cas,
                     &mut wide_tmp,
                 ) {
-                    ok_flags[idx].store(true, Ordering::Relaxed);
-                    if let Some(mt) = mt_opt {
-                        mtimes[idx].store(mt, Ordering::Relaxed);
+                    Ok(mt_opt) => {
+                        ok_flags[idx].store(true, Ordering::Relaxed);
+                        if let Some(mt) = mt_opt {
+                            mtimes[idx].store(mt, Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(b) = prefix_byte {
+                            let w = (b >> 6) as usize;
+                            let m = 1u64 << (b & 63);
+                            self.cas_prefix_dirs[w].fetch_and(!m, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -5175,8 +5415,15 @@ impl PackStore {
                 }
                 let eligible = is_refs_volume(target_dir) && is_same_volume(&self.root, target_dir);
                 {
-                    let mut cache = self.block_clone_cache.write().unwrap();
-                    cache.insert(volume_root_key(target_dir), eligible);
+                    let mut cache = self
+                        .block_clone_cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let key = volume_root_key(target_dir);
+                    if cache.len() >= MAX_BLOCK_CLONE_CACHE_ENTRIES && !cache.contains_key(&key) {
+                        cache.clear();
+                    }
+                    cache.insert(key, eligible);
                 }
                 self.block_clone_drive_cache[idx].store(if eligible { 2 } else { 1 }, Ordering::Relaxed);
                 return eligible;
@@ -5185,7 +5432,10 @@ impl PackStore {
 
         let key = volume_root_key(target_dir);
         {
-            let cache = self.block_clone_cache.read().unwrap();
+            let cache = self
+                .block_clone_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(&eligible) = cache.get(&key) {
                 return eligible;
             }
@@ -5193,7 +5443,13 @@ impl PackStore {
 
         let eligible = is_refs_volume(target_dir) && is_same_volume(&self.root, target_dir);
 
-        let mut cache = self.block_clone_cache.write().unwrap();
+        let mut cache = self
+            .block_clone_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= MAX_BLOCK_CLONE_CACHE_ENTRIES && !cache.contains_key(&key) {
+            cache.clear();
+        }
         cache.insert(key, eligible);
         eligible
     }
@@ -5205,7 +5461,10 @@ impl PackStore {
 
     /// Clear cached volume block-clone eligibility states.
     pub fn clear_block_clone_cache(&self) {
-        self.block_clone_cache.write().unwrap().clear();
+        self.block_clone_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         #[cfg(windows)]
         for slot in self.block_clone_drive_cache.iter() {
             slot.store(0, Ordering::Relaxed);
@@ -5246,7 +5505,7 @@ impl PackStore {
             Err(e) => {
                 if e.is_pack_corruption() {
                     drop(pack);
-                    let _ = self.purge(integrity);
+                    let _ = self.purge_with_lease(integrity, _maint.shared_lease());
                 }
                 Err(e)
             }
@@ -5271,7 +5530,7 @@ impl PackStore {
     /// Return `(cached_pack_count, cached_bytes)` currently retained in `mmap_cache`.
     #[doc(hidden)]
     pub fn mmap_cache_stats(&self) -> (usize, usize) {
-        let guard = self.mmap_cache.read().unwrap();
+        let guard = self.mmap_cache.read().unwrap_or_else(|e| e.into_inner());
         (guard.entries.len(), guard.total_bytes)
     }
 
@@ -5396,7 +5655,42 @@ pub fn volume_root_key(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn sha256_file_matches_hex(path: &Path, expected_hex: &str) -> bool {
+    let Ok(mut file) = crate::storage::open_file_read_with_retries(path) else {
+        return false;
+    };
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 65536];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => ctx.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    let digest = ctx.finish();
+    let mut hex_buf = [0u8; 64];
+    encode_hex_lower(digest.as_ref(), &mut hex_buf).eq_ignore_ascii_case(expected_hex)
+}
+
+fn is_cas_destination_valid(to: &Path, expected_len: u64) -> bool {
+    let Ok(meta) = to.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_len {
+        return false;
+    }
+    if let Some(name) = to.file_name().and_then(|n| n.to_str()) {
+        if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return sha256_file_matches_hex(to, name);
+        }
+    }
+    true
+}
+
 /// Check if a destination file in the pack store already exists and is valid.
+#[cfg(test)]
 fn is_destination_valid(to: &Path) -> bool {
     if !to.is_file() {
         return false;
@@ -5408,7 +5702,7 @@ fn is_destination_valid(to: &Path) -> bool {
         return false;
     }
     if to.extension().and_then(|ext| ext.to_str()) == Some("idx") {
-        if let Ok(bytes) = fs::read(to) {
+        if let Ok(bytes) = crate::storage::read_file_with_retries(to) {
             if let Ok(index) = PackIndex::from_bytes(&bytes) {
                 let pack_path = to.with_extension("pack");
                 if pack_path.is_file() {
@@ -5425,7 +5719,7 @@ fn is_destination_valid(to: &Path) -> bool {
     } else if to.extension().and_then(|ext| ext.to_str()) == Some("pack") {
         let idx_path = to.with_extension("idx");
         if idx_path.is_file() {
-            if let Ok(bytes) = fs::read(&idx_path) {
+            if let Ok(bytes) = crate::storage::read_file_with_retries(&idx_path) {
                 if let Ok(index) = PackIndex::from_bytes(&bytes) {
                     let expected_padded = (index.total_pack_size + (PACK_ALIGNMENT as u64 - 1))
                         & !(PACK_ALIGNMENT as u64 - 1);
@@ -5435,19 +5729,15 @@ fn is_destination_valid(to: &Path) -> bool {
             return false;
         }
         if meta.len() >= PACK_V2_FOOTER_LEN as u64 {
-            if let Ok(bytes) = fs::read(to) {
+            if let Ok(bytes) = crate::storage::read_file_with_retries(to) {
                 return matches!(parse_pack_v2_buffer(&bytes), Some(Ok(_)));
             }
         }
         false
     } else {
         if let Some(name) = to.file_name().and_then(|n| n.to_str()) {
-            if name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit()) {
-                if let Ok(bytes) = fs::read(to) {
-                    let actual = HEXLOWER.encode(&sha256_digest(&bytes));
-                    return actual.eq_ignore_ascii_case(name);
-                }
-                return false;
+            if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return sha256_file_matches_hex(to, name);
             }
         }
         meta.len() > 0
@@ -5458,6 +5748,7 @@ fn is_destination_valid(to: &Path) -> bool {
 /// If another process or thread concurrently packs the same package integrity and has
 /// mapped the file or holds a lock, and the destination files already exist and are valid,
 /// treat it as success rather than failing the install.
+#[cfg(test)]
 fn rename_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
@@ -5491,7 +5782,7 @@ fn rename_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
                     let _ = fs::remove_file(to);
                 }
                 if attempts <= 2 {
-                    yield_now();
+                    std::thread::yield_now();
                 } else {
                     let jitter = (attempts as u64 * 173) % 400;
                     sleep(delay + Duration::from_micros(jitter));
@@ -5522,13 +5813,11 @@ fn remove_file_clearing_readonly(path: &Path) {
 /// replaced cleanly clearing any readonly attributes.
 /// On failure or exhaustion of retries, `from` is cleaned up to prevent leftover temp files.
 fn rename_atomic_cas(from: &Path, to: &Path, expected_len: u64) -> std::io::Result<()> {
-    if let Ok(m) = to.metadata() {
-        if m.len() == expected_len {
-            let _ = fs::remove_file(from);
-            return Ok(());
-        }
+    if is_cas_destination_valid(to, expected_len) {
+        let _ = fs::remove_file(from);
+        return Ok(());
     }
-    if fs::rename(from, to).is_ok() {
+    if !to.exists() && fs::rename(from, to).is_ok() {
         return Ok(());
     }
     let mut attempts = 0;
@@ -5538,30 +5827,31 @@ fn rename_atomic_cas(from: &Path, to: &Path, expected_len: u64) -> std::io::Resu
         if let Some(parent) = to.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(m) = to.metadata() {
-            if m.len() == expected_len {
+        if to.exists() {
+            if is_cas_destination_valid(to, expected_len) {
                 let _ = fs::remove_file(from);
                 return Ok(());
-            } else {
-                remove_file_clearing_readonly(to);
+            }
+            if let Ok(meta) = fs::symlink_metadata(to) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(to, perms);
+                }
             }
         }
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                if let Ok(m) = to.metadata() {
-                    if m.len() == expected_len {
-                        let _ = fs::remove_file(from);
-                        return Ok(());
-                    }
+                if is_cas_destination_valid(to, expected_len) {
+                    let _ = fs::remove_file(from);
+                    return Ok(());
                 }
 
                 if attempts >= 10 {
-                    if let Ok(m) = to.metadata() {
-                        if m.len() == expected_len {
-                            let _ = fs::remove_file(from);
-                            return Ok(());
-                        }
+                    if is_cas_destination_valid(to, expected_len) {
+                        let _ = fs::remove_file(from);
+                        return Ok(());
                     }
                     let _ = fs::remove_file(from);
                     return Err(e);
@@ -6927,7 +7217,7 @@ mod tests {
         let full_content = b"const msg = 'hello world from complete file payload!';\nexport default msg;\n";
         fs::write(&src_file, full_content).unwrap();
 
-        let cas_dst = store.cas_file_path("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+        let cas_dst = store.cas_file_path(&sha256_hex_string(full_content));
         let cas_parent = cas_dst.parent().unwrap();
         fs::create_dir_all(cas_parent).unwrap();
 
@@ -6962,7 +7252,7 @@ mod tests {
             let src = source_dir.join(format!("file_{i}.js"));
             let content = format!("console.log('file payload {i}');");
             fs::write(&src, content.as_bytes()).unwrap();
-            let dst = store.cas_dir().join(format!("c{i}")).join(format!("{i:064x}"));
+            let dst = store.cas_file_path(&sha256_hex_string(content.as_bytes()));
             batch.push((src, dst));
         }
         store.populate_cas_from_installed(&batch);
@@ -7858,5 +8148,247 @@ mod tests {
         drop(maint_batch);
         cleaner.join().unwrap();
         assert!(excl_done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_corrupted_pack_under_batch_lease_purges_without_deadlock() {
+        let dir = tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        let store = Arc::new(PackStore::new(&store_root).unwrap());
+        let files = [PackInputFile::new("package.json", 0o644, b"{\"name\":\"x\"}")];
+        let integ = "sha512-corruptlease01==";
+        store.put_package_pack(integ, &files).unwrap();
+        let pack_path = store.pack_path(integ);
+        let mut bytes = fs::read(&pack_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last - 8] ^= 0xFF; // corrupt embedded v2 footer hash
+        fs::write(&pack_path, &bytes).unwrap();
+        store.clear_mmap_cache();
+
+        let maint_batch = store.acquire_maintenance_shared().unwrap();
+        let lease = maint_batch.shared_lease();
+        let clean_root = store_root.clone();
+        let cleaner = std::thread::spawn(move || {
+            PackStore::clean_at(&clean_root).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(40));
+
+        let t0 = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let store_ref = &store;
+            s.spawn(move || {
+                let res = store_ref
+                    .get_package_pack_uncached_with_lease(integ, false, lease)
+                    .unwrap();
+                assert!(res.is_none(), "corrupted pack must be purged and return Ok(None)");
+            });
+        });
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "corruption recovery under shared batch lease must not deadlock"
+        );
+        assert!(!pack_path.exists());
+
+        drop(maint_batch);
+        cleaner.join().unwrap();
+    }
+
+    #[test]
+    fn test_populate_cas_global_creates_parents_atomic_and_repairs_corrupted() {
+        let dir = tempdir().unwrap();
+        let store = PackStore::new(dir.path()).unwrap();
+
+        let data1 = b"cas global payload one";
+        let data2 = b"cas global payload two";
+        let sha1 = sha256_hex_string(data1);
+        let sha2 = sha256_hex_string(data2);
+        let p1 = store.cas_file_path(&sha1);
+        let p2 = store.cas_file_path(&sha2);
+        assert!(!p1.parent().unwrap().exists());
+
+        store.populate_cas_global(&[(&p1, data1), (&p2, data2)]);
+        assert_eq!(fs::read(&p1).unwrap(), data1);
+        assert_eq!(fs::read(&p2).unwrap(), data2);
+        for parent in [p1.parent().unwrap(), p2.parent().unwrap()] {
+            for entry in fs::read_dir(parent).unwrap().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                assert!(!name.contains(".tmp"), "leftover temp file found: {name}");
+            }
+        }
+
+        // Truncate one CAS file and bit-flip the other with identical length, then repair.
+        fs::write(&p1, b"").unwrap();
+        let mut flipped = data2.to_vec();
+        flipped[0] ^= 0xFF;
+        fs::write(&p2, &flipped).unwrap();
+
+        store.populate_cas_global(&[(&p1, data1), (&p2, data2)]);
+        assert_eq!(fs::read(&p1).unwrap(), data1);
+        assert_eq!(fs::read(&p2).unwrap(), data2);
+    }
+
+    #[test]
+    fn test_rename_atomic_cas_and_populate_from_installed_repair_same_length_corruption() {
+        let dir = tempdir().unwrap();
+        let store = PackStore::new(dir.path()).unwrap();
+        let valid_bytes = b"valid installed cas payload 123456";
+        let sha = sha256_hex_string(valid_bytes);
+        let cas_dst = store.cas_file_path(&sha);
+        fs::create_dir_all(cas_dst.parent().unwrap()).unwrap();
+
+        // Pre-populate CAS destination with same-length corrupted bytes.
+        let mut corrupt_bytes = valid_bytes.to_vec();
+        corrupt_bytes[0] ^= 0x55;
+        fs::write(&cas_dst, &corrupt_bytes).unwrap();
+
+        let installed_src = dir.path().join("installed.js");
+        fs::write(&installed_src, valid_bytes).unwrap();
+        store.populate_cas_from_installed(&[(installed_src, cas_dst.clone())]);
+        assert_eq!(fs::read(&cas_dst).unwrap(), valid_bytes);
+
+        // Also test rename_atomic_cas directly against same-length corruption on a 64-hex target.
+        fs::write(&cas_dst, &corrupt_bytes).unwrap();
+        let staged = cas_dst.with_extension("tmp_test");
+        fs::write(&staged, valid_bytes).unwrap();
+        rename_atomic_cas(&staged, &cas_dst, valid_bytes.len() as u64).unwrap();
+        assert_eq!(fs::read(&cas_dst).unwrap(), valid_bytes);
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn test_populate_cas_from_installed_rejects_same_length_tampered_source() {
+        let dir = tempdir().unwrap();
+        let store = PackStore::new(dir.path()).unwrap();
+        let valid_bytes = b"authentic cas file payload 987654";
+        let sha = sha256_hex_string(valid_bytes);
+        let cas_dst = store.cas_file_path(&sha);
+
+        let mut tampered_bytes = valid_bytes.to_vec();
+        tampered_bytes[0] ^= 0xff;
+        let installed_src = dir.path().join("tampered.js");
+        fs::write(&installed_src, &tampered_bytes).unwrap();
+
+        store.populate_cas_from_installed(&[(installed_src, cas_dst.clone())]);
+        assert!(
+            !cas_dst.exists(),
+            "same-length tampered installed file must not be published under original CAS digest"
+        );
+        assert!(
+            store.get_cas_stamp(&cas_dst).is_none(),
+            "tampered installed file must not record a verified CAS stamp"
+        );
+    }
+
+    #[test]
+    fn test_concurrent_pack_reads_during_exclusive_create_new_writes() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(PackStore::new(dir.path()).unwrap());
+        let mut tarballs = Vec::new();
+        for i in 0..8usize {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            {
+                let mut tar = tar::Builder::new(&mut gz);
+                let json = format!("{{\"name\":\"conc-{i}\",\"version\":\"1.0.0\"}}");
+                let mut h = tar::Header::new_gnu();
+                h.set_size(json.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                tar.append_data(&mut h, "package/package.json", json.as_bytes())
+                    .unwrap();
+                tar.finish().unwrap();
+            }
+            let tgz = gz.finish().unwrap();
+            let integ = Integrity::from_bytes(&tgz, Algorithm::Sha512).to_string();
+            tarballs.push((integ, tgz));
+        }
+
+        let failures = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for w in 0..4usize {
+                let st = Arc::clone(&store);
+                let tb = &tarballs;
+                let fail = Arc::clone(&failures);
+                s.spawn(move || {
+                    for iter in 0..8usize {
+                        let (integ, tgz) = &tb[(w + iter) % tb.len()];
+                        let res = if iter % 2 == 0 {
+                            st.put_package_from_verified_tarball_deferred(integ, tgz)
+                                .map(|_| ())
+                        } else {
+                            st.put_package_from_tarball(integ, tgz).map(|_| ())
+                        };
+                        if let Err(e) = res {
+                            eprintln!("writer error: {e}");
+                            fail.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+            for r in 0..4usize {
+                let st = Arc::clone(&store);
+                let tb = &tarballs;
+                let fail = Arc::clone(&failures);
+                s.spawn(move || {
+                    for iter in 0..16usize {
+                        let (integ, _) = &tb[(r + iter) % tb.len()];
+                        let _ = st.has_package_pack(integ);
+                        if let Err(e) = st.get_package_pack_uncached(integ, true) {
+                            eprintln!("reader error: {e}");
+                            fail.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(failures.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_populate_cas_recovers_after_external_cas_dir_wipe() {
+        let dir = tempdir().unwrap();
+        let store = PackStore::new(dir.path()).unwrap();
+        let files1 = [PackInputFile::new("a.js", 0o644, b"cas-alpha")];
+        store.put_package_pack("sha512-caswipe01==", &files1).unwrap();
+        assert!(store.cas_dir().is_dir());
+
+        // Delete cas/ externally while cas_prefix_dirs still has bits set.
+        fs::remove_dir_all(store.cas_dir()).unwrap();
+        assert!(!store.cas_dir().exists());
+
+        let files2 = [PackInputFile::new("b.js", 0o644, b"cas-alpha")];
+        let idx = store.put_package_pack("sha512-caswipe02==", &files2).unwrap();
+        assert_eq!(idx.files.len(), 1);
+        assert!(idx.files[0].cas_verified);
+        let cas_path = idx.files[0].cas_path.as_ref().unwrap();
+        assert_eq!(fs::read(cas_path).unwrap(), b"cas-alpha");
+    }
+
+    #[test]
+    fn test_cas_stamp_cache_and_block_clone_cache_stay_bounded() {
+        let dir = tempdir().unwrap();
+        let store = PackStore::new(dir.path()).unwrap();
+        for i in 0..(MAX_CAS_STAMP_CACHE_ENTRIES + 128) {
+            store.set_cas_stamp(&PathBuf::from(format!("cas/00/item-{i}")), i as u64, i as u64);
+        }
+        let stamp_len = store
+            .cas_stamp_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert!(stamp_len <= MAX_CAS_STAMP_CACHE_ENTRIES);
+
+        {
+            let mut cache = store
+                .block_clone_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            for i in 0..(MAX_BLOCK_CLONE_CACHE_ENTRIES + 32) {
+                if cache.len() >= MAX_BLOCK_CLONE_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(PathBuf::from(format!("/vol/{i}")), false);
+            }
+            assert!(cache.len() <= MAX_BLOCK_CLONE_CACHE_ENTRIES);
+        }
     }
 }

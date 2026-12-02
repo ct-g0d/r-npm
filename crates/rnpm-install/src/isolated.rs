@@ -2203,7 +2203,7 @@ pub fn unpack_store_package(
         .and_then(|n| n.to_str())
         .unwrap_or("pkg");
     let staging_temp = tempfile::Builder::new()
-        .prefix(&format!(".{pkg_name}.tmp-"))
+        .prefix(&format!(".{pkg_name}.tmp-p{}-", std::process::id()))
         .tempdir_in(parent)?;
     let staging_path = staging_temp.path();
 
@@ -2436,73 +2436,32 @@ impl crate::Installer {
             rnpm_fs::junction::remove_junction(&nm_v)?;
         }
         std::fs::create_dir_all(&nm_v)?;
+        let store_root_v = nm_v.join(".store");
+        if store_root_v.is_dir() {
+            crate::trash::cleanup_leftover_store_staging(&store_root_v);
+        }
 
-        // Remove what the isolated tree does not hold: a hoisted layout left
-        // behind, and store folders for other trees.
-        let mut keep: HashSet<String> = [".store", ".package-lock.json"]
-            .into_iter()
-            .map(fs_path_key)
-            .collect();
-        if self.options.bin_links {
-            keep.insert(fs_path_key(".bin"));
-        }
-        for link in &plan.links {
-            if let Some(rest) = link.location.strip_prefix("node_modules/") {
-                if !rest.starts_with(".store/") {
-                    keep.insert(fs_path_key(rest.split('/').next().unwrap_or(rest)));
-                }
-            }
-        }
-        let remove = |path: &Path| {
-            let path_v = rnpm_fs::to_verbatim_path(path);
-            if rnpm_fs::junction::is_junction(&path_v).unwrap_or(false) {
-                let _ = rnpm_fs::junction::remove_junction(&path_v);
-            } else if path_v.is_dir() {
-                let _ = rnpm_fs::remove_dir_all_safe(&path_v);
-            } else {
-                let _ = std::fs::remove_file(&path_v);
-            }
-        };
-        for entry in std::fs::read_dir(&nm_v)?.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !keep.contains(&fs_path_key(&name)) {
-                remove(&entry.path());
-            }
-        }
-        // Store folders by path under .store; a scoped one sits in its
-        // scope folder (`.store/@scope/pkg@1.0.0-<hash>`).
-        let store_dirs: HashSet<String> = plan
+        let occupied_store_paths: HashMap<String, &str> = plan
             .store
             .iter()
-            .filter_map(|e| {
-                e.store_dir
-                    .strip_prefix("node_modules/.store/")
-                    .map(fs_path_key)
-            })
+            .map(|e| (fs_path_key(&e.location), e.location.as_str()))
             .collect();
-        if let Ok(entries) = std::fs::read_dir(nm_v.join(".store")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let entry_path_v = rnpm_fs::to_verbatim_path(&entry.path());
-                if name.starts_with('@') && entry_path_v.is_dir() {
-                    for child in std::fs::read_dir(&entry_path_v)
-                        .into_iter()
-                        .flatten()
-                        .flatten()
-                    {
-                        let rel = format!("{name}/{}", child.file_name().to_string_lossy());
-                        if !store_dirs.contains(&fs_path_key(&rel)) {
-                            remove(&child.path());
-                        }
-                    }
-                    let _ = std::fs::remove_dir(&entry_path_v);
-                } else if !store_dirs.contains(&fs_path_key(&name)) {
-                    remove(&entry.path());
+        for link in &plan.links {
+            let loc_key = fs_path_key(&link.location);
+            if let Some(&store_loc) = occupied_store_paths.get(&loc_key) {
+                if fs_path_key(&link.target) != loc_key {
+                    anyhow::bail!(
+                        "Link '{}' (target '{}') collides with occupied store package '{}'",
+                        link.location,
+                        link.target,
+                        store_loc
+                    );
                 }
             }
         }
 
-        // Unpack the store in parallel.
+        // Unpack the store in parallel BEFORE deleting existing live/store entries so
+        // any download or integrity failure preserves the previous tree.
         let writer_cfg = std::sync::Arc::new(rnpm_fs::determine_writer_config(&project, None));
         let mut added = 0usize;
         let mut lifecycle_nodes = Vec::new();
@@ -2585,7 +2544,7 @@ impl crate::Installer {
                     }
 
                     let lifecycle_node = if pkg.has_install_script == Some(true) {
-                        rnpm_core::manifest::Manifest::from_file(dest_v.join("package.json"))
+                        rnpm_core::manifest::Manifest::from_file_readonly(dest_v.join("package.json"))
                             .ok()
                             .map(|manifest| rnpm_lifecycle::LifecyclePackageNode {
                                 // Use the original hoisted lockfile key so `policy::apply_script_policy`
@@ -2652,24 +2611,29 @@ impl crate::Installer {
             }
         }
 
-        // Validate link destinations against occupied store paths before touching disk,
-        // then create links (rejecting missing required targets and removing stale optional links).
-        let occupied_store_paths: HashMap<String, &str> = plan
-            .store
-            .iter()
-            .map(|e| (fs_path_key(&e.location), e.location.as_str()))
-            .collect();
+        let remove = |path: &Path| {
+            let path_v = rnpm_fs::to_verbatim_path(path);
+            if rnpm_fs::junction::is_junction(&path_v).unwrap_or(false) {
+                let _ = rnpm_fs::junction::remove_junction(&path_v);
+            } else if path_v.is_dir() {
+                let _ = rnpm_fs::remove_dir_all_safe(&path_v);
+            } else {
+                let _ = std::fs::remove_file(&path_v);
+            }
+        };
+
+        // Validate required link targets BEFORE deleting obsolete node_modules/.store entries.
         for link in &plan.links {
             let loc_key = fs_path_key(&link.location);
-            if let Some(&store_loc) = occupied_store_paths.get(&loc_key) {
-                if fs_path_key(&link.target) != loc_key {
-                    anyhow::bail!(
-                        "Link '{}' (target '{}') collides with occupied store package '{}'",
-                        link.location,
-                        link.target,
-                        store_loc
-                    );
-                }
+            if occupied_store_paths.contains_key(&loc_key) && fs_path_key(&link.target) == loc_key {
+                continue;
+            }
+            if !link.optional && !rnpm_fs::to_verbatim_path(&project.join(&link.target)).exists() {
+                anyhow::bail!(
+                    "Cannot link '{}' to nonexistent target '{}'",
+                    link.location,
+                    link.target
+                );
             }
         }
 
@@ -2705,6 +2669,65 @@ impl crate::Installer {
                 }
             }
             crate::linked::create_or_replace_junction(&link_path, &target)?;
+        }
+
+        // Now that the new store packages and links are in place, remove obsolete top-level
+        // node_modules entries and obsolete .store directories.
+        let mut keep: HashSet<String> = [".store", ".package-lock.json"]
+            .into_iter()
+            .map(fs_path_key)
+            .collect();
+        if self.options.bin_links {
+            keep.insert(fs_path_key(".bin"));
+        }
+        for link in &plan.links {
+            if let Some(rest) = link.location.strip_prefix("node_modules/") {
+                if !rest.starts_with(".store/") {
+                    keep.insert(fs_path_key(rest.split('/').next().unwrap_or(rest)));
+                }
+            }
+        }
+        for entry in std::fs::read_dir(&nm_v)?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !keep.contains(&fs_path_key(&name)) {
+                remove(&entry.path());
+            }
+        }
+        let store_dirs: HashSet<String> = plan
+            .store
+            .iter()
+            .filter_map(|e| {
+                e.store_dir
+                    .strip_prefix("node_modules/.store/")
+                    .map(fs_path_key)
+            })
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(&store_root_v) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let entry_path_v = rnpm_fs::to_verbatim_path(&entry.path());
+                if name.starts_with('@') && entry_path_v.is_dir() {
+                    for child in std::fs::read_dir(&entry_path_v)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                    {
+                        let child_name = child.file_name().to_string_lossy().to_string();
+                        if crate::trash::is_live_store_staging_name(&child_name) {
+                            continue;
+                        }
+                        let rel = format!("{name}/{child_name}");
+                        if !store_dirs.contains(&fs_path_key(&rel)) {
+                            remove(&child.path());
+                        }
+                    }
+                    let _ = std::fs::remove_dir(&entry_path_v);
+                } else if !crate::trash::is_live_store_staging_name(&name)
+                    && !store_dirs.contains(&fs_path_key(&name))
+                {
+                    remove(&entry.path());
+                }
+            }
         }
 
         // Bins go in the `.bin` beside each package and each link.
@@ -2787,7 +2810,7 @@ impl crate::Installer {
         }
         let mut text = serde_json::to_string_pretty(&realized_hidden_lock)?;
         text.push('\n');
-        std::fs::write(nm_v.join(".package-lock.json"), text)?;
+        rnpm_core::atomic_write_file(nm_v.join(".package-lock.json"), text.as_bytes())?;
         Ok(added)
     }
 }

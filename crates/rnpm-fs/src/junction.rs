@@ -134,8 +134,7 @@ pub fn create_directory_link(link: &Path, target: &Path) -> Result<(), FsError> 
 }
 
 #[cfg(windows)]
-fn unlink_file_preserving_readonly(path_v: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+fn unlink_wide_preserving_readonly(wide: &[u16]) -> std::io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
     const DELETE: u32 = 0x0001_0000;
@@ -172,7 +171,6 @@ fn unlink_file_preserving_readonly(path_v: &Path) -> std::io::Result<()> {
         ) -> i32;
     }
 
-    let wide: Vec<u16> = path_v.as_os_str().encode_wide().chain(Some(0)).collect();
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -223,6 +221,11 @@ fn unlink_file_preserving_readonly(path_v: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+fn unlink_file_preserving_readonly(path_v: &Path) -> std::io::Result<()> {
+    crate::path::with_verbatim_wide(path_v, unlink_wide_preserving_readonly)
+}
+
 /// Create a directory junction (if target is a directory) or a file hardlink/copy (if target is a file).
 pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
     let link_v = crate::path::to_verbatim_path(link);
@@ -252,18 +255,15 @@ pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
                 // with FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE before falling back.
                 if meta.permissions().readonly() {
                     if unlink_file_preserving_readonly(&link_v).is_err() {
-                        let mut perms = meta.permissions();
-                        perms.set_readonly(false);
-                        let _ = fs::set_permissions(&link_v, perms);
-                        let _ = fs::remove_file(&link_v);
+                        let _ = remove_file_safe(&link_v, Some(&meta), false);
                     }
                 } else {
-                    let _ = fs::remove_file(&link_v);
+                    let _ = remove_file_safe(&link_v, Some(&meta), false);
                 }
             }
             #[cfg(not(windows))]
             {
-                let _ = fs::remove_file(&link_v);
+                let _ = remove_file_safe(&link_v, Some(&meta), false);
             }
         }
     }
@@ -284,9 +284,23 @@ pub fn create_link_or_copy(link: &Path, target: &Path) -> Result<(), FsError> {
                 }
             }
         } else if target_v.is_file() {
-            // Target is a file: try hardlink first, fall back to copy (never requires 1314 privilege)
-            if fs::hard_link(&target_v, &link_v).is_err() {
-                fs::copy(&target_v, &link_v).map_err(FsError::Io)?;
+            // Target is a file: try hardlink first (retrying briefly on transient locks),
+            // then fall back to copy_file_fast (never requires 1314 privilege).
+            let mut linked = false;
+            for attempt in 1..=3 {
+                match fs::hard_link(&target_v, &link_v) {
+                    Ok(()) => {
+                        linked = true;
+                        break;
+                    }
+                    Err(e) if attempt < 3 && crate::atomic::is_retryable_error(&e) => {
+                        crate::atomic::retry_sleep_bounded(attempt, 2, 20);
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !linked {
+                crate::writer::copy_file_fast(&target_v, &link_v).map_err(FsError::Io)?;
             }
             Ok(())
         } else {
@@ -387,7 +401,6 @@ fn remove_junction_with_meta(
         let is_dir = (meta.file_attributes() & 0x10) != 0;
 
         let mut attempts = 0;
-        let mut delay = std::time::Duration::from_millis(5);
         loop {
             attempts += 1;
             let res = if is_dir {
@@ -411,11 +424,7 @@ fn remove_junction_with_meta(
                             ),
                         });
                     }
-                    let jitter_ms = (attempts as u64 * 3) % 7;
-                    std::thread::sleep(delay + std::time::Duration::from_millis(jitter_ms));
-                    delay = delay
-                        .saturating_mul(2)
-                        .min(std::time::Duration::from_millis(250));
+                    crate::atomic::retry_sleep_bounded(attempts, 2, 200);
                 }
             }
         }
@@ -487,7 +496,6 @@ fn remove_file_safe(
     let mut attempts = 0;
     #[cfg(unix)]
     let mut retried_writable_parent = false;
-    let mut delay = std::time::Duration::from_millis(5);
     loop {
         attempts += 1;
         match fs::remove_file(path) {
@@ -515,11 +523,7 @@ fn remove_file_safe(
                 if attempts >= 15 || !crate::atomic::is_retryable_error(&err) {
                     return Err(FsError::Io(err));
                 }
-                let jitter_ms = (attempts as u64 * 3) % 7;
-                std::thread::sleep(delay + std::time::Duration::from_millis(jitter_ms));
-                delay = delay
-                    .saturating_mul(2)
-                    .min(std::time::Duration::from_millis(250));
+                crate::atomic::retry_sleep_bounded(attempts, 2, 200);
             }
         }
     }
@@ -533,7 +537,6 @@ fn remove_dir_safe(path: &Path, repair_parent: bool) -> Result<(), FsError> {
     let mut attempts = 0;
     #[cfg(unix)]
     let mut retried_writable_parent = false;
-    let mut delay = std::time::Duration::from_millis(5);
     loop {
         attempts += 1;
         match fs::remove_dir(path) {
@@ -561,11 +564,7 @@ fn remove_dir_safe(path: &Path, repair_parent: bool) -> Result<(), FsError> {
                 if attempts >= 15 || !crate::atomic::is_retryable_error(&err) {
                     return Err(FsError::Io(err));
                 }
-                let jitter_ms = (attempts as u64 * 3) % 7;
-                std::thread::sleep(delay + std::time::Duration::from_millis(jitter_ms));
-                delay = delay
-                    .saturating_mul(2)
-                    .min(std::time::Duration::from_millis(250));
+                crate::atomic::retry_sleep_bounded(attempts, 2, 200);
             }
         }
     }
@@ -651,6 +650,11 @@ mod win_rm {
     #[inline]
     fn remove_file_wide(wide: &[u16], is_ro: bool) -> Result<(), FsError> {
         if is_ro {
+            // Single-open POSIX disposition unlink ignores read-only without mutating
+            // attributes on shared hardlink targets; fall back if unsupported (e.g. FAT32).
+            if unlink_wide_preserving_readonly(wide).is_ok() {
+                return Ok(());
+            }
             unsafe {
                 SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
             }
@@ -658,16 +662,27 @@ mod win_rm {
         if unsafe { DeleteFileW(wide.as_ptr()) } != 0 {
             return Ok(());
         }
+        remove_file_wide_slow(wide)
+    }
+
+    #[cold]
+    fn remove_file_wide_slow(wide: &[u16]) -> Result<(), FsError> {
         let mut attempts = 0;
-        let mut delay = std::time::Duration::from_millis(5);
         loop {
             let err_code = unsafe { GetLastError() };
             if err_code == ERROR_FILE_NOT_FOUND || err_code == ERROR_PATH_NOT_FOUND {
                 return Ok(());
             }
-            if err_code == ERROR_ACCESS_DENIED && attempts == 0 {
-                unsafe {
-                    SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+            if attempts == 0 {
+                // POSIX delete semantics removes the directory entry immediately even if
+                // Defender holds a read-only scan handle, preventing parent ERROR_DIR_NOT_EMPTY.
+                if unlink_wide_preserving_readonly(wide).is_ok() {
+                    return Ok(());
+                }
+                if err_code == ERROR_ACCESS_DENIED {
+                    unsafe {
+                        SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+                    }
                 }
             }
             let err = std::io::Error::from_raw_os_error(err_code as i32);
@@ -675,11 +690,7 @@ mod win_rm {
             if attempts >= 15 || !crate::atomic::is_retryable_error(&err) {
                 return Err(FsError::Io(err));
             }
-            let jitter_ms = (attempts as u64 * 3) % 7;
-            std::thread::sleep(delay + std::time::Duration::from_millis(jitter_ms));
-            delay = delay
-                .saturating_mul(2)
-                .min(std::time::Duration::from_millis(250));
+            crate::atomic::retry_sleep_bounded(attempts, 1, 200);
             if unsafe { DeleteFileW(wide.as_ptr()) } != 0 {
                 return Ok(());
             }
@@ -696,8 +707,12 @@ mod win_rm {
         if unsafe { RemoveDirectoryW(wide.as_ptr()) } != 0 {
             return Ok(());
         }
+        remove_dir_wide_slow(wide)
+    }
+
+    #[cold]
+    fn remove_dir_wide_slow(wide: &[u16]) -> Result<(), FsError> {
         let mut attempts = 0;
-        let mut delay = std::time::Duration::from_millis(5);
         loop {
             let err_code = unsafe { GetLastError() };
             if err_code == ERROR_FILE_NOT_FOUND || err_code == ERROR_PATH_NOT_FOUND {
@@ -713,11 +728,7 @@ mod win_rm {
             if attempts >= 15 || !crate::atomic::is_retryable_error(&err) {
                 return Err(FsError::Io(err));
             }
-            let jitter_ms = (attempts as u64 * 3) % 7;
-            std::thread::sleep(delay + std::time::Duration::from_millis(jitter_ms));
-            delay = delay
-                .saturating_mul(2)
-                .min(std::time::Duration::from_millis(250));
+            crate::atomic::retry_sleep_bounded(attempts, 1, 200);
             if unsafe { RemoveDirectoryW(wide.as_ptr()) } != 0 {
                 return Ok(());
             }
@@ -736,8 +747,8 @@ mod win_rm {
                 return Ok(());
             }
             let err_code = unsafe { GetLastError() };
-            if err_code == ERROR_DIRECTORY && unsafe { DeleteFileW(wide.as_ptr()) } != 0 {
-                return Ok(());
+            if err_code == ERROR_DIRECTORY {
+                return remove_file_wide(wide, is_ro);
             }
             if err_code == ERROR_FILE_NOT_FOUND || err_code == ERROR_PATH_NOT_FOUND {
                 return Ok(());
@@ -887,7 +898,8 @@ mod win_rm {
                             child_buf.push(0);
                             remove_reparse_wide(child_buf, is_dir, is_ro)?;
                         } else if is_dir {
-                            raw_subdirs.push((child_buf.clone(), is_ro));
+                            // Exact-fit allocation avoids cloning child_buf's 300-u16 capacity.
+                            raw_subdirs.push((child_buf.to_vec(), is_ro));
                         } else {
                             child_buf.push(0);
                             remove_file_wide(child_buf, is_ro)?;
@@ -1014,7 +1026,7 @@ mod win_rm {
             let num_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .clamp(2, 8)
+                .clamp(4, 12)
                 .min(stack.len().max(2));
             let state = Mutex::new(QueueState {
                 pending: stack.into_iter().collect(),
@@ -1039,7 +1051,10 @@ mod win_rm {
                 };
 
                 loop {
-                    if !local_stack.is_empty() && has_waiters.load(Ordering::Relaxed) && local_stack.len() > 1 {
+                    if !local_stack.is_empty()
+                        && has_waiters.load(Ordering::Relaxed)
+                        && local_stack.len() > 1
+                    {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.error.is_some() {
                             guard.active = guard.active.saturating_sub(1);
@@ -1244,7 +1259,7 @@ pub fn remove_dir_all_safe(path: &Path) -> Result<(), FsError> {
                     scope.spawn(move || {
                         for p in chunk {
                             if let Err(e) = remove_file_safe(p, None, true) {
-                                let mut guard = err_ref.lock().unwrap();
+                                let mut guard = err_ref.lock().unwrap_or_else(|e| e.into_inner());
                                 if guard.is_none() {
                                     *guard = Some(e);
                                 }
@@ -1255,7 +1270,7 @@ pub fn remove_dir_all_safe(path: &Path) -> Result<(), FsError> {
                 }
             });
 
-            if let Some(err) = first_error.into_inner().unwrap() {
+            if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 return Err(err);
             }
         }
@@ -1395,6 +1410,8 @@ fn create_junction_win32_wide(link: &Path, target_wide_null: &[u16]) -> Result<(
 
         fn GetFileAttributesW(lpFileName: *const u16) -> u32;
 
+        fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
+
         fn CreateFileW(
             lpFileName: *const u16,
             dwDesiredAccess: u32,
@@ -1431,6 +1448,8 @@ fn create_junction_win32_wide(link: &Path, target_wide_null: &[u16]) -> Result<(
     const FSCTL_SET_REPARSE_POINT: u32 = 0x000900A4;
     const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
     const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const ERROR_PATH_NOT_FOUND: u32 = 3;
     const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -1559,6 +1578,15 @@ fn create_junction_win32_wide(link: &Path, target_wide_null: &[u16]) -> Result<(
                     err = unsafe { GetLastError() };
                 }
             }
+            let mut dir_attempts = 0usize;
+            while created == 0 && dir_attempts < 5 && crate::atomic::is_transient_lock_code(err) {
+                dir_attempts += 1;
+                crate::atomic::retry_sleep_bounded(dir_attempts, 2, 40);
+                created = unsafe { CreateDirectoryW(link_wide.as_ptr(), std::ptr::null_mut()) };
+                if created == 0 {
+                    err = unsafe { GetLastError() };
+                }
+            }
             if created == 0 {
                 if err == ERROR_ALREADY_EXISTS {
                     let attrs = unsafe { GetFileAttributesW(link_wide.as_ptr()) };
@@ -1577,8 +1605,6 @@ fn create_junction_win32_wide(link: &Path, target_wide_null: &[u16]) -> Result<(
                             }
                         }
                     } else {
-                        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-                        const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
                         if attrs != INVALID_FILE_ATTRIBUTES
                             && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
                         {
@@ -1599,13 +1625,6 @@ fn create_junction_win32_wide(link: &Path, target_wide_null: &[u16]) -> Result<(
                         if attrs != INVALID_FILE_ATTRIBUTES
                             && (attrs & FILE_ATTRIBUTE_READONLY) != 0
                         {
-                            #[link(name = "kernel32")]
-                            extern "system" {
-                                fn SetFileAttributesW(
-                                    lpFileName: *const u16,
-                                    dwFileAttributes: u32,
-                                ) -> i32;
-                            }
                             unsafe {
                                 SetFileAttributesW(
                                     link_wide.as_ptr(),
@@ -1620,54 +1639,76 @@ fn create_junction_win32_wide(link: &Path, target_wide_null: &[u16]) -> Result<(
             }
         }
 
-        let handle = unsafe {
-            CreateFileW(
-                link_wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
+        let mut handle = INVALID_HANDLE_VALUE;
+        let mut last_open_err = 0u32;
+        for attempt in 1..=6 {
+            handle = unsafe {
+                CreateFileW(
+                    link_wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                break;
+            }
+            last_open_err = unsafe { GetLastError() };
+            if attempt >= 6 || !crate::atomic::is_transient_lock_code(last_open_err) {
+                break;
+            }
+            crate::atomic::retry_sleep_bounded(attempt, 2, 40);
+        }
 
         if handle == INVALID_HANDLE_VALUE {
-            let err = unsafe { GetLastError() };
             unsafe {
                 RemoveDirectoryW(link_wide.as_ptr());
             }
             return Err(FsError::JunctionError {
                 path: link.to_path_buf(),
-                detail: format!("CreateFileW failed with error code {err}"),
+                detail: format!("CreateFileW failed with error code {last_open_err}"),
             });
         }
 
         let mut bytes_returned = 0u32;
-        let success = unsafe {
-            DeviceIoControl(
-                handle,
-                FSCTL_SET_REPARSE_POINT,
-                buffer.as_ptr() as *const std::ffi::c_void,
-                total_buffer_len as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut bytes_returned,
-                std::ptr::null_mut(),
-            )
-        };
+        let mut success = 0;
+        let mut last_ioctl_err = 0u32;
+        for attempt in 1..=6 {
+            success = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_SET_REPARSE_POINT,
+                    buffer.as_ptr() as *const std::ffi::c_void,
+                    total_buffer_len as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes_returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if success != 0 {
+                break;
+            }
+            last_ioctl_err = unsafe { GetLastError() };
+            if attempt >= 6 || !crate::atomic::is_transient_lock_code(last_ioctl_err) {
+                break;
+            }
+            crate::atomic::retry_sleep_bounded(attempt, 2, 40);
+        }
 
         unsafe { CloseHandle(handle) };
 
         if success == 0 {
-            let err = unsafe { GetLastError() };
             unsafe {
                 RemoveDirectoryW(link_wide.as_ptr());
             }
             return Err(FsError::JunctionError {
                 path: link.to_path_buf(),
                 detail: format!(
-                    "DeviceIoControl(FSCTL_SET_REPARSE_POINT) failed with error code {err}"
+                    "DeviceIoControl(FSCTL_SET_REPARSE_POINT) failed with error code {last_ioctl_err}"
                 ),
             });
         }

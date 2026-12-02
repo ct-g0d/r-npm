@@ -42,7 +42,7 @@ pub fn extract_and_replace<R: Read>(
     // If extraction fails or a tar-bomb limit is violated, staging_temp is dropped and cleaned up.
     let mut summary = extract_tar_gz(reader, staging_path, limits).inspect_err(|_err| {
         // Explicitly clean up staging directory on error
-        let _ = fs::remove_dir_all(staging_path);
+        let _ = crate::junction::remove_dir_all_safe(staging_path);
     })?;
 
     // Staging succeeded: replace destination with staging directory
@@ -108,6 +108,17 @@ fn is_missing(path: &Path) -> std::io::Result<bool> {
         Ok(_) => Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn clear_readonly_if_set(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
     }
 }
 
@@ -238,6 +249,8 @@ fn recover_replacement(destination: &Path, backup: &Path) -> std::io::Result<()>
         return Ok(());
     }
     if is_missing(destination)? {
+        #[cfg(windows)]
+        clear_readonly_if_set(backup);
         fs::rename(backup, destination)
     } else {
         crate::junction::remove_dir_all_safe(backup).map_err(std::io::Error::other)
@@ -245,6 +258,9 @@ fn recover_replacement(destination: &Path, backup: &Path) -> std::io::Result<()>
 }
 
 fn try_replace_dir(staging: &Path, destination: &Path, backup: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    clear_readonly_if_set(staging);
+
     if let Err(err) = fs::symlink_metadata(destination) {
         if err.kind() == std::io::ErrorKind::NotFound {
             // Fast-path: Direct atomic rename when destination does not exist
@@ -269,13 +285,7 @@ fn try_replace_dir(staging: &Path, destination: &Path, backup: &Path) -> std::io
     fs::create_dir_all(backup_parent)?;
 
     #[cfg(windows)]
-    if let Ok(meta) = fs::symlink_metadata(destination) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(destination, perms);
-        }
-    }
+    clear_readonly_if_set(destination);
 
     match fs::rename(destination, backup) {
         Ok(()) => {
@@ -315,7 +325,7 @@ fn try_replace_dir(staging: &Path, destination: &Path, backup: &Path) -> std::io
                                 "Could not verify destination '{}' during rollback ({}); preserving backup '{}'",
                                 destination.display(),
                                 meta_err,
-                                    backup.display()
+                                backup.display()
                             );
                             break;
                         }
@@ -339,12 +349,13 @@ fn try_replace_dir(staging: &Path, destination: &Path, backup: &Path) -> std::io
 
 /// Recovers and cleans any leftover staging or trash directories from aborted or crashed operations.
 pub fn recover_atomic_writes(parent: &Path) {
-    if let Ok(backups) = fs::read_dir(parent.join(BACKUP_DIR)) {
+    let parent_v = crate::path::to_verbatim_path(parent);
+    if let Ok(backups) = fs::read_dir(parent_v.join(BACKUP_DIR)) {
         for backup in backups.flatten() {
-            let _ = recover_dir_replacement(&parent.join(backup.file_name()));
+            let _ = recover_dir_replacement(&parent_v.join(backup.file_name()));
         }
     }
-    if let Ok(entries) = fs::read_dir(parent) {
+    if let Ok(entries) = fs::read_dir(&parent_v) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let name_str = file_name.to_string_lossy();
@@ -390,6 +401,25 @@ fn direct_recovery_restores_backup_and_fresh_publish_leaves_no_sidecars() {
     assert!(!backup.exists());
 }
 
+/// Returns true if a Win32 error code represents a transient file lock / AV scan / sharing contention.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn is_transient_lock_code(code: u32) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33),
+    // ERROR_DIR_NOT_EMPTY (145), ERROR_BUSY (170), ERROR_DELETE_PENDING (303),
+    // ERROR_USER_MAPPED_FILE (1224)
+    matches!(code, 5 | 32 | 33 | 145 | 170 | 303 | 1224)
+}
+
+/// Sleeps for an exponentially increasing delay with bounded deterministic jitter.
+#[inline]
+pub(crate) fn retry_sleep_bounded(attempt: usize, base_ms: u64, max_ms: u64) {
+    let shift = (attempt.saturating_sub(1) as u32).min(10);
+    let backoff = base_ms.saturating_mul(1u64 << shift).min(max_ms);
+    let jitter_ms = ((attempt as u64).wrapping_mul(7).wrapping_add(3)) % (base_ms.max(2) + 3);
+    sleep(Duration::from_millis(backoff.saturating_add(jitter_ms)));
+}
+
 pub(crate) fn is_retryable_error(err: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     match err.kind() {
@@ -403,20 +433,12 @@ pub(crate) fn is_retryable_error(err: &std::io::Error) -> bool {
         _ => {
             if let Some(code) = err.raw_os_error() {
                 // Windows codes:
-                // ERROR_FILE_NOT_FOUND (2), ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33),
-                // ERROR_DIR_NOT_EMPTY (145), ERROR_FILE_CHECKED_OUT (149),
-                // ERROR_BUSY (170), ERROR_ALREADY_EXISTS (183), ERROR_USER_MAPPED_FILE (1224)
+                // ERROR_FILE_NOT_FOUND (2), ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
+                // ERROR_LOCK_VIOLATION (33), ERROR_DIR_NOT_EMPTY (145), ERROR_FILE_CHECKED_OUT (149),
+                // ERROR_BUSY (170), ERROR_ALREADY_EXISTS (183), ERROR_DELETE_PENDING (303),
+                // ERROR_USER_MAPPED_FILE (1224)
                 #[cfg(windows)]
-                if code == 2
-                    || code == 5
-                    || code == 32
-                    || code == 33
-                    || code == 145
-                    || code == 149
-                    || code == 170
-                    || code == 183
-                    || code == 1224
-                {
+                if matches!(code, 2 | 5 | 32 | 33 | 145 | 149 | 170 | 183 | 303 | 1224) {
                     return true;
                 }
 
@@ -424,15 +446,7 @@ pub(crate) fn is_retryable_error(err: &std::io::Error) -> bool {
                 // ENOENT (2), EAGAIN (11 Linux), EACCES (13), EBUSY (16), EEXIST (17),
                 // EAGAIN/EWOULDBLOCK (35 macOS), ENOTEMPTY (39 Linux, 66 macOS)
                 #[cfg(not(windows))]
-                if code == 2
-                    || code == 11
-                    || code == 13
-                    || code == 16
-                    || code == 17
-                    || code == 35
-                    || code == 39
-                    || code == 66
-                {
+                if matches!(code, 2 | 11 | 13 | 16 | 17 | 35 | 39 | 66) {
                     return true;
                 }
             }

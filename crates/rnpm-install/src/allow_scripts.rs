@@ -546,7 +546,7 @@ pub fn strict_preflight(
         if ident.in_bundle || policy.verdict(&ident).is_some() {
             continue;
         }
-        let manifest = Manifest::from_file(dir.join("package.json")).ok();
+        let manifest = Manifest::from_file_readonly(dir.join("package.json")).ok();
         let mut scripts = manifest
             .as_ref()
             .map(|m| install_scripts(m, &dir, ident.is_registry()))
