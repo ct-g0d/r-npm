@@ -1,6 +1,12 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const POSITIVE_PATH_TTL_SECS: u64 = 120;
+const NEGATIVE_TTL_SECS: u64 = 5;
+const MAX_CACHE_FILE_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProbeEntry {
@@ -174,17 +180,46 @@ fn serialize_entry(e: &ProbeEntry) -> String {
 }
 
 #[cfg(unix)]
-fn is_safe_cache_file(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return false;
-    };
-    !meta.file_type().is_symlink() && meta.is_file() && meta.uid() == unsafe { libc::geteuid() }
+fn read_safe_cache_file(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || (meta.mode() & 0o077) != 0
+        || meta.len() > MAX_CACHE_FILE_BYTES
+    {
+        return None;
+    }
+    let mut buf = String::new();
+    file.read_to_string(&mut buf).ok()?;
+    Some(buf)
 }
 
 #[cfg(not(unix))]
-fn is_safe_cache_file(path: &Path) -> bool {
-    path.is_file()
+fn read_safe_cache_file(path: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_CACHE_FILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn write_cache_file_atomic(key_path: &Path, payload: &str) {
+    let Some(parent) = key_path.parent() else {
+        return;
+    };
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) {
+        if tmp.write_all(payload.as_bytes()).is_ok() {
+            let _ = tmp.persist(key_path);
+        }
+    }
 }
 
 struct CacheState {
@@ -194,23 +229,24 @@ struct CacheState {
 }
 
 static STATE: OnceLock<Mutex<Option<CacheState>>> = OnceLock::new();
+static HAS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn mark_dirty(state: &mut CacheState) {
+    state.dirty = true;
+    HAS_DIRTY.store(true, Ordering::Release);
+}
 
 fn with_state<R>(f: impl FnOnce(&mut Option<CacheState>) -> R) -> R {
     let lock = STATE.get_or_init(|| {
         let loaded = current_env_key().map(|(path_var, pathext_var, key_path)| {
-            let entry = if is_safe_cache_file(&key_path) {
-                std::fs::read_to_string(&key_path)
-                    .ok()
-                    .and_then(|s| parse_entry(&s, &path_var, &pathext_var))
-            } else {
-                None
-            }
-            .unwrap_or_else(|| ProbeEntry {
-                path_var,
-                pathext_var,
-                ts_secs: now_unix_secs(),
-                ..Default::default()
-            });
+            let entry = read_safe_cache_file(&key_path)
+                .and_then(|s| parse_entry(&s, &path_var, &pathext_var))
+                .unwrap_or_else(|| ProbeEntry {
+                    path_var,
+                    pathext_var,
+                    ts_secs: now_unix_secs(),
+                    ..Default::default()
+                });
             CacheState {
                 key_path,
                 entry,
@@ -223,32 +259,31 @@ fn with_state<R>(f: impl FnOnce(&mut Option<CacheState>) -> R) -> R {
     f(&mut guard)
 }
 
-fn validate_node_in_entry(entry: &mut ProbeEntry) -> Option<Option<PathBuf>> {
-    let now = now_unix_secs();
+fn validate_node_in_entry_at(entry: &mut ProbeEntry, now: u64) -> Option<Option<PathBuf>> {
     match &entry.node_exe {
         Some(p) => {
-            if let Some((mtime_ns, len)) = file_stamp(p) {
-                if mtime_ns == entry.node_mtime_ns && len == entry.node_len {
-                    return Some(Some(p.clone()));
+            if now.saturating_sub(entry.ts_secs) <= POSITIVE_PATH_TTL_SECS {
+                if let Some((mtime_ns, len)) = file_stamp(p) {
+                    if mtime_ns == entry.node_mtime_ns && len == entry.node_len {
+                        return Some(Some(p.clone()));
+                    }
                 }
             }
-            // Node binary changed on disk -> invalidate node_version and bundled_npm_node_gyp.
+            // Expired TTL or binary changed/missing on disk -> invalidate node_version and bundled_npm_node_gyp.
             entry.node_exe = None;
+            entry.node_mtime_ns = 0;
+            entry.node_len = 0;
             entry.node_version = None;
             entry.bundled_npm_node_gyp_checked = false;
             entry.bundled_npm_node_gyp = None;
             None
         }
-        None => {
-            if entry.node_version.is_none() && entry.ts_secs > 0 && now.saturating_sub(entry.ts_secs) <= 2
-            {
-                // Negative cache is only valid briefly.
-                None
-            } else {
-                None
-            }
-        }
+        None => None,
     }
+}
+
+fn validate_node_in_entry(entry: &mut ProbeEntry) -> Option<Option<PathBuf>> {
+    validate_node_in_entry_at(entry, now_unix_secs())
 }
 
 pub(crate) fn get_cached_node_executable() -> Option<PathBuf> {
@@ -276,7 +311,7 @@ pub(crate) fn store_node_executable(node_exe: Option<&Path>) {
                     state.entry.bundled_npm_node_gyp_checked = false;
                     state.entry.bundled_npm_node_gyp = None;
                     state.entry.ts_secs = now_unix_secs();
-                    state.dirty = true;
+                    mark_dirty(state);
                 }
             }
         }
@@ -315,31 +350,35 @@ pub(crate) fn store_node_version(node_exe: &Path, version: &str) {
         {
             state.entry.node_version = Some(version.to_string());
             state.entry.ts_secs = now_unix_secs();
-            state.dirty = true;
+            mark_dirty(state);
         }
     });
+}
+
+fn check_standalone_node_gyp_entry(entry: &mut ProbeEntry, now: u64) -> Option<Option<PathBuf>> {
+    if !entry.standalone_node_gyp_checked {
+        return None;
+    }
+    if let Some(ref p) = entry.standalone_node_gyp {
+        if now.saturating_sub(entry.ts_secs) <= POSITIVE_PATH_TTL_SECS && p.is_file() {
+            return Some(Some(p.clone()));
+        }
+        entry.standalone_node_gyp_checked = false;
+        entry.standalone_node_gyp = None;
+        return None;
+    }
+    if now.saturating_sub(entry.ts_secs) <= NEGATIVE_TTL_SECS {
+        Some(None)
+    } else {
+        entry.standalone_node_gyp_checked = false;
+        None
+    }
 }
 
 pub(crate) fn get_cached_standalone_node_gyp() -> Option<Option<PathBuf>> {
     with_state(|opt| {
         let state = opt.as_mut()?;
-        if !state.entry.standalone_node_gyp_checked {
-            return None;
-        }
-        if let Some(ref p) = state.entry.standalone_node_gyp {
-            if p.is_file() {
-                return Some(Some(p.clone()));
-            }
-            state.entry.standalone_node_gyp_checked = false;
-            state.entry.standalone_node_gyp = None;
-            return None;
-        }
-        let now = now_unix_secs();
-        if now.saturating_sub(state.entry.ts_secs) <= 5 {
-            Some(None)
-        } else {
-            None
-        }
+        check_standalone_node_gyp_entry(&mut state.entry, now_unix_secs())
     })
 }
 
@@ -353,28 +392,36 @@ pub(crate) fn store_standalone_node_gyp(found: Option<&Path>) {
             state.entry.standalone_node_gyp_checked = true;
             state.entry.standalone_node_gyp = next;
             state.entry.ts_secs = now_unix_secs();
-            state.dirty = true;
+            mark_dirty(state);
         }
     });
+}
+
+fn check_bundled_npm_node_gyp_entry(entry: &mut ProbeEntry, now: u64) -> Option<Option<PathBuf>> {
+    // Tied to node_exe validity; validate node_exe first.
+    let _ = validate_node_in_entry_at(entry, now)?;
+    if !entry.bundled_npm_node_gyp_checked {
+        return None;
+    }
+    match &entry.bundled_npm_node_gyp {
+        Some(p) if p.is_file() => Some(Some(p.clone())),
+        Some(_) => {
+            entry.bundled_npm_node_gyp_checked = false;
+            entry.bundled_npm_node_gyp = None;
+            None
+        }
+        None if now.saturating_sub(entry.ts_secs) <= NEGATIVE_TTL_SECS => Some(None),
+        None => {
+            entry.bundled_npm_node_gyp_checked = false;
+            None
+        }
+    }
 }
 
 pub(crate) fn get_cached_bundled_npm_node_gyp() -> Option<Option<PathBuf>> {
     with_state(|opt| {
         let state = opt.as_mut()?;
-        // Tied to node_exe validity; validate node_exe first.
-        let _ = validate_node_in_entry(&mut state.entry)?;
-        if !state.entry.bundled_npm_node_gyp_checked {
-            return None;
-        }
-        match &state.entry.bundled_npm_node_gyp {
-            Some(p) if p.is_file() => Some(Some(p.clone())),
-            Some(_) => {
-                state.entry.bundled_npm_node_gyp_checked = false;
-                state.entry.bundled_npm_node_gyp = None;
-                None
-            }
-            None => Some(None),
-        }
+        check_bundled_npm_node_gyp_entry(&mut state.entry, now_unix_secs())
     })
 }
 
@@ -388,12 +435,15 @@ pub(crate) fn store_bundled_npm_node_gyp(found: Option<&Path>) {
             state.entry.bundled_npm_node_gyp_checked = true;
             state.entry.bundled_npm_node_gyp = next;
             state.entry.ts_secs = now_unix_secs();
-            state.dirty = true;
+            mark_dirty(state);
         }
     });
 }
 
 pub(crate) fn flush_if_dirty() {
+    if !HAS_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
     with_state(|opt| {
         let Some(state) = opt.as_mut() else {
             return;
@@ -403,24 +453,95 @@ pub(crate) fn flush_if_dirty() {
         }
         state.dirty = false;
         let payload = serialize_entry(&state.entry);
-        let Some(parent) = state.key_path.parent() else {
-            return;
-        };
-        let file_name = state
-            .key_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("rnpm-probe.dat");
-        let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-        if std::fs::write(&tmp, payload).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            if std::fs::rename(&tmp, &state.key_path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
+        write_cache_file_atomic(&state.key_path, &payload);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_probe_cache_positive_and_negative_ttls() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_node = dir.path().join("node.exe");
+        let fake_gyp = dir.path().join("node-gyp.cmd");
+        std::fs::write(&fake_node, b"stub-node").unwrap();
+        std::fs::write(&fake_gyp, b"@echo off\r\n").unwrap();
+        let (mtime_ns, len) = file_stamp(&fake_node).unwrap();
+
+        let mut entry = ProbeEntry {
+            ts_secs: 1_000,
+            node_exe: Some(fake_node.clone()),
+            node_mtime_ns: mtime_ns,
+            node_len: len,
+            standalone_node_gyp_checked: true,
+            standalone_node_gyp: Some(fake_gyp.clone()),
+            bundled_npm_node_gyp_checked: true,
+            bundled_npm_node_gyp: None,
+            ..Default::default()
+        };
+
+        // Within NEGATIVE_TTL_SECS and POSITIVE_PATH_TTL_SECS: both hit
+        assert_eq!(
+            check_bundled_npm_node_gyp_entry(&mut entry, 1_003),
+            Some(None)
+        );
+        assert_eq!(
+            check_standalone_node_gyp_entry(&mut entry, 1_003),
+            Some(Some(fake_gyp.clone()))
+        );
+        assert_eq!(
+            validate_node_in_entry_at(&mut entry, 1_003),
+            Some(Some(fake_node.clone()))
+        );
+
+        // Beyond NEGATIVE_TTL_SECS: bundled_npm_node_gyp: None expires & resets checked flag
+        assert_eq!(check_bundled_npm_node_gyp_entry(&mut entry, 1_010), None);
+        assert!(!entry.bundled_npm_node_gyp_checked);
+
+        // Positive PATH hits still valid inside POSITIVE_PATH_TTL_SECS
+        assert_eq!(
+            check_standalone_node_gyp_entry(&mut entry, 1_050),
+            Some(Some(fake_gyp))
+        );
+        assert_eq!(
+            validate_node_in_entry_at(&mut entry, 1_050),
+            Some(Some(fake_node))
+        );
+
+        // Beyond POSITIVE_PATH_TTL_SECS: positive PATH entries expire & invalidate
+        assert_eq!(
+            check_standalone_node_gyp_entry(&mut entry, 1_000 + POSITIVE_PATH_TTL_SECS + 1),
+            None
+        );
+        assert!(!entry.standalone_node_gyp_checked);
+        assert_eq!(
+            validate_node_in_entry_at(&mut entry, 1_000 + POSITIVE_PATH_TTL_SECS + 1),
+            None
+        );
+        assert!(entry.node_exe.is_none());
+    }
+
+    #[test]
+    fn test_probe_cache_atomic_write_and_safe_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_file = dir.path().join("rnpm-probe-v1-test.dat");
+        write_cache_file_atomic(&cache_file, "hello\nworld");
+        assert_eq!(read_safe_cache_file(&cache_file).as_deref(), Some("hello\nworld"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&cache_file).unwrap();
+            assert_eq!(meta.mode() & 0o077, 0);
+
+            std::fs::set_permissions(&cache_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(read_safe_cache_file(&cache_file), None);
+
+            let link = dir.path().join("symlink-probe.dat");
+            std::os::unix::fs::symlink(&cache_file, &link).unwrap();
+            assert_eq!(read_safe_cache_file(&link), None);
+        }
+    }
 }

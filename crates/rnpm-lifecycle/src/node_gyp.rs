@@ -129,6 +129,17 @@ pub fn find_node_gyp(
     config: &rnpm_config::Config,
     explicit_opt: Option<&Path>,
 ) -> Option<PathBuf> {
+    let found = find_node_gyp_inner(project_root, package_dir, config, explicit_opt);
+    crate::probe_cache::flush_if_dirty();
+    found
+}
+
+fn find_node_gyp_inner(
+    project_root: &Path,
+    package_dir: &Path,
+    config: &rnpm_config::Config,
+    explicit_opt: Option<&Path>,
+) -> Option<PathBuf> {
     // a. Explicit config override takes precedence over everything else
     if let Some(p) = explicit_opt {
         if !p.as_os_str().is_empty() {
@@ -401,11 +412,13 @@ pub fn ensure_node_gyp(
     package_name: &str,
 ) -> Result<PathBuf, LifecycleError> {
     if let Some(path) = find_node_gyp(project_root, package_dir, config, explicit_opt) {
+        crate::probe_cache::flush_if_dirty();
         return Ok(path);
     }
 
     let is_offline = offline || is_offline_mode(config);
     if is_offline {
+        crate::probe_cache::flush_if_dirty();
         return Err(LifecycleError::NodeGypOfflineAbsent {
             package: package_name.to_string(),
         });
@@ -416,11 +429,13 @@ pub fn ensure_node_gyp(
         package_name
     );
 
-    bootstrap_node_gyp(project_root, config).map_err(|e| {
+    let res = bootstrap_node_gyp(project_root, config).map_err(|e| {
         LifecycleError::ExecutionFailed(format!(
             "Failed to automatically bootstrap node-gyp from registry: {e}"
         ))
-    })
+    });
+    crate::probe_cache::flush_if_dirty();
+    res
 }
 
 /// Async version of [`ensure_node_gyp`] that avoids blocking Tokio runtime worker threads.

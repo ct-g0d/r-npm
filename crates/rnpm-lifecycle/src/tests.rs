@@ -5706,6 +5706,7 @@ fn test_is_in_process_echo_safety_and_parity() {
         "echo hi   ",
         "echo",
         "echo ",
+        "\necho hi",
     ] {
         assert!(!is_in_process_echo(cmd, None, None, None), "unexpected fast-path for {cmd:?}");
     }

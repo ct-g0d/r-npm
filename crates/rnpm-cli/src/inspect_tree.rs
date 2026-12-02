@@ -821,12 +821,27 @@ fn load_inspected_lockfile(path: &Path, package_lock_only: bool) -> Option<Inspe
     }
     let bytes = std::fs::read(path).ok()?;
     let clean = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    if let Ok(slim) = serde_json::from_slice::<SlimLockfile>(clean) {
+    if let Ok(mut slim) = serde_json::from_slice::<SlimLockfile>(clean) {
         if slim.lockfile_version.unwrap_or(0) >= 2 && !slim.packages.is_empty() {
+            if slim.packages.keys().any(|k| k.contains('\\')) {
+                let normalized = slim
+                    .packages
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let nk = if k.contains('\\') {
+                            k.replace('\\', "/")
+                        } else {
+                            k
+                        };
+                        (nk, v)
+                    })
+                    .collect();
+                slim.packages = normalized;
+            }
             return Some(InspectedLockfile::Slim(slim));
         }
     }
-    LockfileV3::from_json_str(&String::from_utf8_lossy(clean))
+    LockfileV3::from_json_str_readonly(&String::from_utf8_lossy(clean))
         .ok()
         .map(InspectedLockfile::Full)
 }
@@ -1554,5 +1569,59 @@ fn create_node_from_lock(
         dependencies: BTreeMap::new(),
         raw_manifest: None,
         raw_manifest_text: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_load_inspected_lockfile_normalizes_backslashes_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("package-lock.json");
+
+        // Slim path: lockfileVersion >= 2 with Windows backslashes in package key
+        let v3_json = r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "version": "1.0.0" },
+                "node_modules\\foo": {
+                    "version": "1.2.3",
+                    "resolved": "https://registry.npmjs.org/foo/-/foo-1.2.3.tgz",
+                    "integrity": "sha512-abc",
+                    "dev": true
+                }
+            }
+        }"#;
+        std::fs::write(&lock_path, v3_json).unwrap();
+        let loaded = load_inspected_lockfile(&lock_path, false).expect("must load v3 slim");
+        let meta = loaded
+            .meta_for("node_modules/foo")
+            .expect("backslash key must normalize to forward slash");
+        assert_eq!(
+            meta.resolved,
+            Some("https://registry.npmjs.org/foo/-/foo-1.2.3.tgz")
+        );
+        assert_eq!(meta.integrity, Some("sha512-abc"));
+        assert!(meta.dev);
+
+        // Fallback path: lockfileVersion 1 uses LockfileV3::from_json_str_readonly
+        let v1_json = r#"{
+            "name": "app",
+            "version": "1.0.0",
+            "lockfileVersion": 1,
+            "dependencies": {
+                "bar": {
+                    "version": "2.0.0",
+                    "resolved": "https://registry.npmjs.org/bar/-/bar-2.0.0.tgz"
+                }
+            }
+        }"#;
+        std::fs::write(&lock_path, v1_json).unwrap();
+        let loaded_v1 = load_inspected_lockfile(&lock_path, false).expect("must fall back to Full");
+        assert!(matches!(loaded_v1, InspectedLockfile::Full(_)));
     }
 }

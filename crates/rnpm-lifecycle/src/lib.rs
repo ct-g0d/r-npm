@@ -3659,7 +3659,7 @@ pub fn is_in_process_echo(
     {
         return false;
     }
-    let trimmed = script_cmd.trim_start();
+    let trimmed = script_cmd.trim_start_matches([' ', '\t']);
     let starts_with_echo = if cfg!(windows) {
         trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("echo ")
     } else {
@@ -3697,7 +3697,7 @@ fn try_execute_simple_echo(ctx: &LifecycleContext) -> Option<Result<ExitStatus>>
     {
         return None;
     }
-    let arg = &ctx.script_cmd.trim_start()[5..];
+    let arg = &ctx.script_cmd.trim_start_matches([' ', '\t'])[5..];
 
     let line = if cfg!(windows) {
         format!("{arg}\r\n")
