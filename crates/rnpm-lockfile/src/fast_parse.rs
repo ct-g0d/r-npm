@@ -52,6 +52,64 @@ impl<'a> FastLockfileScanner<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn read_escaped_str_slow(&mut self, quote_start: usize, escape_rel: usize) -> Option<String> {
+        let start = quote_start + 1;
+        let rest = &self.bytes[start..];
+        let mut i = escape_rel;
+        while i < rest.len() {
+            let b = rest[i];
+            if b == b'\\' {
+                i += 2;
+            } else if b == b'"' {
+                let end = start + i + 1;
+                let s: String = serde_json::from_slice(&self.bytes[quote_start..end]).ok()?;
+                self.pos = end;
+                return Some(s);
+            } else if b < 0x20 {
+                return None;
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn read_str_cow(&mut self) -> Option<std::borrow::Cow<'a, str>> {
+        self.skip_ws();
+        if *self.bytes.get(self.pos)? != b'"' {
+            return None;
+        }
+        let quote_start = self.pos;
+        let start = quote_start + 1;
+        let rest = &self.bytes[start..];
+        let idx = if rest.len() >= 8 {
+            crate::model::find_first_json_escape(rest)?
+        } else {
+            let mut found = None;
+            for (i, &b) in rest.iter().enumerate() {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    found = Some(i);
+                    break;
+                }
+            }
+            found?
+        };
+        if rest[idx] == b'"' {
+            self.pos = start + idx + 1;
+            // SAFETY: `self.bytes` originates from a valid `&str`, and both boundaries are ASCII `"`.
+            let s = unsafe { std::str::from_utf8_unchecked(&self.bytes[start..start + idx]) };
+            return Some(std::borrow::Cow::Borrowed(s));
+        }
+        if rest[idx] != b'\\' {
+            return None;
+        }
+        self.read_escaped_str_slow(quote_start, idx)
+            .map(std::borrow::Cow::Owned)
+    }
+
     #[inline]
     fn read_plain_str(&mut self) -> Option<&'a str> {
         self.skip_ws();
@@ -202,8 +260,8 @@ impl<'a> FastLockfileScanner<'a> {
         let b = self.peek()?;
         match b {
             b'"' => self
-                .read_plain_str()
-                .map(|s| serde_json::Value::String(s.to_owned())),
+                .read_str_cow()
+                .map(|s| serde_json::Value::String(s.into_owned())),
             b't' | b'f' => self.read_bool().map(serde_json::Value::Bool),
             b'n' => {
                 self.read_null()?;
@@ -236,10 +294,10 @@ impl<'a> FastLockfileScanner<'a> {
                     return Some(serde_json::Value::Object(map));
                 }
                 loop {
-                    let k = self.read_plain_str()?;
+                    let k = self.read_str_cow()?.into_owned();
                     self.expect_byte(b':')?;
                     let v = self.read_serde_value(depth + 1)?;
-                    map.insert(k.to_owned(), v);
+                    map.insert(k, v);
                     match self.peek()? {
                         b',' => self.pos += 1,
                         b'}' => {
@@ -260,12 +318,17 @@ impl<'a> FastLockfileScanner<'a> {
                     return None;
                 }
                 if first == b'0' {
-                    if b == b'-' {
-                        return None;
-                    }
                     self.pos += 1;
                     if self.bytes.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
                         return None;
+                    }
+                    if b == b'-'
+                        && !self
+                            .bytes
+                            .get(self.pos)
+                            .is_some_and(|&c| matches!(c, b'.' | b'e' | b'E'))
+                    {
+                        return serde_json::from_slice(&self.bytes[start..self.pos]).ok();
                     }
                 } else {
                     while self.bytes.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
@@ -277,7 +340,12 @@ impl<'a> FastLockfileScanner<'a> {
                     .get(self.pos)
                     .is_some_and(|&c| matches!(c, b'.' | b'e' | b'E'))
                 {
-                    return None;
+                    while self.bytes.get(self.pos).is_some_and(|&c| {
+                        c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-')
+                    }) {
+                        self.pos += 1;
+                    }
+                    return serde_json::from_slice(&self.bytes[start..self.pos]).ok();
                 }
                 let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
                 if b == b'-' {
@@ -292,15 +360,44 @@ impl<'a> FastLockfileScanner<'a> {
         }
     }
 
+    #[inline]
+    fn skip_json_string(&mut self) -> Option<()> {
+        self.skip_ws();
+        if *self.bytes.get(self.pos)? != b'"' {
+            return None;
+        }
+        let quote_start = self.pos;
+        let start = quote_start + 1;
+        let rest = &self.bytes[start..];
+        let idx = if rest.len() >= 8 {
+            crate::model::find_first_json_escape(rest)?
+        } else {
+            let mut found = None;
+            for (i, &b) in rest.iter().enumerate() {
+                if b == b'"' || b == b'\\' || b < 0x20 {
+                    found = Some(i);
+                    break;
+                }
+            }
+            found?
+        };
+        if rest[idx] == b'"' {
+            self.pos = start + idx + 1;
+            return Some(());
+        }
+        if rest[idx] != b'\\' {
+            return None;
+        }
+        let _ = self.read_escaped_str_slow(quote_start, idx)?;
+        Some(())
+    }
+
     fn skip_plain_value(&mut self, depth: u8) -> Option<()> {
         if depth > 24 {
             return None;
         }
         match self.peek()? {
-            b'"' => {
-                self.read_plain_str()?;
-                Some(())
-            }
+            b'"' => self.skip_json_string(),
             b't' | b'f' => {
                 self.read_bool()?;
                 Some(())
@@ -331,7 +428,7 @@ impl<'a> FastLockfileScanner<'a> {
                     return Some(());
                 }
                 loop {
-                    self.read_plain_str()?;
+                    self.skip_json_string()?;
                     self.expect_byte(b':')?;
                     self.skip_plain_value(depth + 1)?;
                     match self.peek()? {
@@ -345,6 +442,7 @@ impl<'a> FastLockfileScanner<'a> {
                 }
             }
             b'-' | b'0'..=b'9' => {
+                let start = self.pos;
                 let b = self.bytes[self.pos];
                 if b == b'-' {
                     self.pos += 1;
@@ -354,12 +452,19 @@ impl<'a> FastLockfileScanner<'a> {
                     return None;
                 }
                 if first == b'0' {
-                    if b == b'-' {
-                        return None;
-                    }
                     self.pos += 1;
                     if self.bytes.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
                         return None;
+                    }
+                    if b == b'-'
+                        && !self
+                            .bytes
+                            .get(self.pos)
+                            .is_some_and(|&c| matches!(c, b'.' | b'e' | b'E'))
+                    {
+                        serde_json::from_slice::<serde_json::Value>(&self.bytes[start..self.pos])
+                            .ok()?;
+                        return Some(());
                     }
                 } else {
                     while self.bytes.get(self.pos).is_some_and(|c| c.is_ascii_digit()) {
@@ -371,7 +476,13 @@ impl<'a> FastLockfileScanner<'a> {
                     .get(self.pos)
                     .is_some_and(|&c| matches!(c, b'.' | b'e' | b'E'))
                 {
-                    return None;
+                    while self.bytes.get(self.pos).is_some_and(|&c| {
+                        c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-')
+                    }) {
+                        self.pos += 1;
+                    }
+                    serde_json::from_slice::<serde_json::Value>(&self.bytes[start..self.pos])
+                        .ok()?;
                 }
                 Some(())
             }
@@ -383,11 +494,12 @@ impl<'a> FastLockfileScanner<'a> {
         self.expect_byte(b'{')?;
         let mut pkg = LockfilePackage::default();
         let mut raw_map = if CAPTURE_RAW {
-            Some(serde_json::Map::with_capacity(12))
+            Some(serde_json::Map::with_capacity(8))
         } else {
             None
         };
         let mut seen: u32 = 0;
+        let mut needs_normalize = false;
 
         if self.peek()? == b'}' {
             self.pos += 1;
@@ -438,6 +550,9 @@ impl<'a> FastLockfileScanner<'a> {
                         }
                         _ => Some(self.read_bool()?),
                     };
+                    if v == Some(false) {
+                        needs_normalize = true;
+                    }
                     if let Some(ref mut rm) = raw_map {
                         let rv = match v {
                             Some(b) => serde_json::Value::Bool(b),
@@ -497,6 +612,9 @@ impl<'a> FastLockfileScanner<'a> {
                         }
                         b'[' => {
                             let list = self.read_string_vec()?;
+                            if list.is_empty() {
+                                needs_normalize = true;
+                            }
                             if let Some(ref mut rm) = raw_map {
                                 let arr = list
                                     .iter()
@@ -519,7 +637,12 @@ impl<'a> FastLockfileScanner<'a> {
                 "link" => fast_bool_opt!(link, 4),
                 "dev" => fast_bool_opt!(dev, 5),
                 "optional" => fast_bool_opt!(optional, 6),
-                "devOptional" => fast_bool_opt!(dev_optional, 7),
+                "devOptional" => {
+                    fast_bool_opt!(dev_optional, 7);
+                    if pkg.dev_optional == Some(true) {
+                        needs_normalize = true;
+                    }
+                }
                 "peer" => fast_bool_opt!(peer, 8),
                 "peerOptional" => fast_bool_opt!(peer_optional, 9),
                 "inBundle" | "bundled" => fast_bool_opt!(in_bundle, 10),
@@ -546,7 +669,14 @@ impl<'a> FastLockfileScanner<'a> {
                             }
                             pkg.license = if s.is_empty() { None } else { Some(s) };
                         }
-                        _ => return None,
+                        _ => {
+                            let val = self.read_serde_value(0)?;
+                            let parsed = crate::model::license_from_value(&val);
+                            if let Some(ref mut rm) = raw_map {
+                                rm.insert(ks.to_owned(), val);
+                            }
+                            pkg.license = parsed;
+                        }
                     }
                 }
                 "os" => fast_platform!(os, 15),
@@ -599,6 +729,9 @@ impl<'a> FastLockfileScanner<'a> {
                         }
                         b'"' => {
                             let s = self.read_plain_str()?.to_owned();
+                            if s.is_empty() {
+                                needs_normalize = true;
+                            }
                             if let Some(ref mut rm) = raw_map {
                                 rm.insert(ks.to_owned(), serde_json::Value::String(s.clone()));
                             }
@@ -606,6 +739,9 @@ impl<'a> FastLockfileScanner<'a> {
                         }
                         b'{' => {
                             let (m, rv) = self.read_string_btree_with_raw::<CAPTURE_RAW>()?;
+                            if m.is_empty() {
+                                needs_normalize = true;
+                            }
                             if let Some(ref mut rm) = raw_map {
                                 rm.insert(ks.to_owned(), rv?);
                             }
@@ -731,7 +867,9 @@ impl<'a> FastLockfileScanner<'a> {
                 b',' => self.pos += 1,
                 b'}' => {
                     self.pos += 1;
-                    pkg.normalize_flags_keeping_raw();
+                    if needs_normalize {
+                        pkg.normalize_flags_keeping_raw();
+                    }
                     if let Some(rm) = raw_map {
                         pkg.raw_value = Some(serde_json::Value::Object(rm));
                     }
@@ -892,8 +1030,164 @@ fn insert_normalized_pkg(
     }
 }
 
+fn parse_packages_chunk<const CAPTURE_RAW: bool>(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<Vec<(String, LockfilePackage)>> {
+    let mut sub = FastLockfileScanner {
+        bytes: &bytes[..end],
+        pos: start,
+    };
+    let mut out = Vec::with_capacity(((end - start) / 220).max(16));
+    loop {
+        let pkg_key = sub.read_plain_str()?;
+        sub.expect_byte(b':')?;
+        let pkg = sub.read_package::<CAPTURE_RAW>()?;
+        let norm_key = if pkg_key.as_bytes().contains(&b'\\') {
+            rnpm_core::to_posix_path(pkg_key)
+        } else {
+            pkg_key.to_owned()
+        };
+        out.push((norm_key, pkg));
+        match sub.peek() {
+            Some(b',') => sub.pos += 1,
+            None => return Some(out),
+            _ => return None,
+        }
+    }
+}
+
+fn try_parse_packages_parallel(
+    r: &mut FastLockfileScanner<'_>,
+    capture_raw: bool,
+) -> Option<BTreeMap<String, LockfilePackage>> {
+    let entries_start = r.pos;
+    let bytes = r.bytes;
+    let len = bytes.len();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(4);
+    let target_chunk = ((len - entries_start) / workers).max(24 * 1024);
+
+    let mut p = entries_start;
+    let mut depth = 0usize;
+    let mut last_cut = entries_start;
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(workers + 1);
+    let mut found_close = false;
+
+    while p < len {
+        match bytes[p] {
+            b'"' => {
+                p += 1;
+                loop {
+                    let rest = &bytes[p..];
+                    let idx = if rest.len() >= 8 {
+                        crate::model::find_first_json_escape(rest)?
+                    } else {
+                        rest.iter()
+                            .position(|&c| c == b'"' || c == b'\\' || c < 0x20)?
+                    };
+                    if rest[idx] == b'"' {
+                        p += idx + 1;
+                        break;
+                    }
+                    if rest[idx] == b'\\' {
+                        p += idx + 2;
+                        if p > len {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            b'{' => {
+                depth += 1;
+                p += 1;
+            }
+            b'}' => {
+                if depth == 0 {
+                    ranges.push((last_cut, p));
+                    r.pos = p;
+                    found_close = true;
+                    break;
+                }
+                depth -= 1;
+                p += 1;
+            }
+            b',' if depth == 0 => {
+                if p - last_cut >= target_chunk && ranges.len() + 1 < workers {
+                    ranges.push((last_cut, p));
+                    last_cut = p + 1;
+                }
+                p += 1;
+            }
+            _ => p += 1,
+        }
+    }
+
+    if !found_close {
+        return None;
+    }
+
+    let chunk_vecs: Vec<Option<Vec<(String, LockfilePackage)>>> = std::thread::scope(|s| {
+        if ranges.len() <= 1 {
+            return ranges
+                .iter()
+                .map(|&(start, end)| {
+                    if capture_raw {
+                        parse_packages_chunk::<true>(bytes, start, end)
+                    } else {
+                        parse_packages_chunk::<false>(bytes, start, end)
+                    }
+                })
+                .collect();
+        }
+        let handles: Vec<_> = ranges[1..]
+            .iter()
+            .map(|&(start, end)| {
+                s.spawn(move || {
+                    if capture_raw {
+                        parse_packages_chunk::<true>(bytes, start, end)
+                    } else {
+                        parse_packages_chunk::<false>(bytes, start, end)
+                    }
+                })
+            })
+            .collect();
+        let first = {
+            let (start, end) = ranges[0];
+            if capture_raw {
+                parse_packages_chunk::<true>(bytes, start, end)
+            } else {
+                parse_packages_chunk::<false>(bytes, start, end)
+            }
+        };
+        let mut results = Vec::with_capacity(ranges.len());
+        results.push(first);
+        for h in handles {
+            results.push(h.join().ok().flatten());
+        }
+        results
+    });
+
+    let mut pkgs = BTreeMap::new();
+    for opt_vec in chunk_vecs {
+        let vec = opt_vec?;
+        for (k, v) in vec {
+            pkgs.insert(k, v);
+        }
+    }
+    Some(pkgs)
+}
+
 pub(crate) fn try_parse_lockfile_v3_fast(content: &str, capture_raw: bool) -> Option<LockfileV3> {
     try_parse_lockfile_fast_impl(content, capture_raw, false)
+}
+
+pub(crate) fn try_parse_and_migrate_fast(content: &str) -> Option<LockfileV3> {
+    try_parse_lockfile_fast_impl(content, true, true)
 }
 
 pub(crate) fn try_parse_and_migrate_readonly_fast(content: &str) -> Option<LockfileV3> {
@@ -982,8 +1276,12 @@ fn try_parse_lockfile_fast_impl(
                     return None;
                 }
                 r.expect_byte(b'{')?;
-                let mut pkgs = BTreeMap::new();
-                if r.peek()? != b'}' {
+                let pkgs = if r.peek()? == b'}' {
+                    BTreeMap::new()
+                } else if capture_raw && r.bytes.len().saturating_sub(r.pos) >= 256 * 1024 {
+                    try_parse_packages_parallel(&mut r, capture_raw)?
+                } else {
+                    let mut pkgs = BTreeMap::new();
                     if capture_raw {
                         loop {
                             let pkg_key = r.read_plain_str()?;
@@ -1009,7 +1307,8 @@ fn try_parse_lockfile_fast_impl(
                             }
                         }
                     }
-                }
+                    pkgs
+                };
                 r.pos += 1;
                 packages = Some(pkgs);
             }
@@ -1081,7 +1380,11 @@ fn try_parse_lockfile_fast_impl(
                                 deps_scanner.enrich_v2_deps_map(&mut path_buf, &mut pkgs)?;
                             }
                         }
-                        if let Some(root) = pkgs.get_mut("") {
+                        if capture_raw {
+                            for v in pkgs.values_mut() {
+                                v.normalize_flags();
+                            }
+                        } else if let Some(root) = pkgs.get_mut("") {
                             root.normalize_flags();
                         }
                         return Some(LockfileV3 {

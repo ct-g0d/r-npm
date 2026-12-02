@@ -1014,7 +1014,7 @@ mod win_rm {
             let num_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
-                .clamp(2, 16)
+                .clamp(2, 8)
                 .min(stack.len().max(2));
             let state = Mutex::new(QueueState {
                 pending: stack.into_iter().collect(),

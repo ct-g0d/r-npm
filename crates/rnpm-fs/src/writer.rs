@@ -2,8 +2,8 @@ use crate::error::FsError;
 use crate::fast_hash::{fx_map, fx_set, FxHashMap, FxHashSet};
 use crate::tarball::{
     fast_validate_and_strip_ascii, join_clean_rel, strip_package_prefix, unlink_target_path,
-    validate_entry_path, validate_link_target, CountingReader, ExtractionSummary,
-    PathCollisionTracker, TarLimits, TrackReject, TrackedKind,
+    validate_entry_path, validate_link_target, ExtractionSummary, PathCollisionTracker,
+    TarLimits, TrackReject, TrackedKind,
 };
 use data_encoding::HEXLOWER;
 use flate2::read::GzDecoder;
@@ -325,11 +325,30 @@ fn create_dir_wide_or_fallback(wide: &[u16]) -> std::io::Result<()> {
 #[inline]
 fn create_dir_bytes_wide_buf(dir_bytes: &[u8], wide_buf: &mut Vec<u16>) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    wide_buf.clear();
     debug_assert!(!dir_bytes.is_empty());
     let needs_prefix = !(dir_bytes.starts_with(br"\\?\") || dir_bytes.starts_with(br"\??\"));
+    let prefix_len = if needs_prefix { 4 } else { 0 };
     if dir_bytes.is_ascii() {
-        wide_buf.reserve(dir_bytes.len() + if needs_prefix { 5 } else { 1 });
+        let total_len = prefix_len + dir_bytes.len() + 1;
+        if total_len <= 320 {
+            let mut stack_buf = [0u16; 320];
+            let mut pos = 0usize;
+            if needs_prefix {
+                stack_buf[0] = b'\\' as u16;
+                stack_buf[1] = b'\\' as u16;
+                stack_buf[2] = b'?' as u16;
+                stack_buf[3] = b'\\' as u16;
+                pos = 4;
+            }
+            for &b in dir_bytes {
+                stack_buf[pos] = b as u16;
+                pos += 1;
+            }
+            stack_buf[pos] = 0;
+            return create_dir_wide_or_fallback(&stack_buf[..total_len]);
+        }
+        wide_buf.clear();
+        wide_buf.reserve(total_len);
         if needs_prefix {
             wide_buf.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
         }
@@ -337,6 +356,7 @@ fn create_dir_bytes_wide_buf(dir_bytes: &[u8], wide_buf: &mut Vec<u16>) -> std::
             wide_buf.push(b as u16);
         }
     } else {
+        wide_buf.clear();
         if needs_prefix {
             wide_buf.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
         }
@@ -603,13 +623,13 @@ where
                 }
                 return Ok(());
             }
-            let num_threads = 6.min(level.len());
+            let num_threads = 3.min(level.len());
             let cursor = AtomicUsize::new(0);
-            let chunk = (level.len() / (num_threads * 2)).clamp(2, 16);
+            let chunk = (level.len() / (num_threads * 2)).clamp(4, 32);
             let has_err = AtomicBool::new(false);
             let first_err: Mutex<Option<std::io::Error>> = Mutex::new(None);
             crate::pool::run_parallel(num_threads, &|| {
-                let mut wide_buf = Vec::with_capacity(260);
+                let mut wide_buf = Vec::new();
                 loop {
                     if has_err.load(Ordering::Relaxed) {
                         break;
@@ -699,13 +719,18 @@ where
         }
 
         if !buckets.is_empty() {
-            let num_threads = 16.min(buckets.len());
+            // Independent subtree buckets have no shared parent `$I30` lock contention,
+            // so scale up to logical core count (12 max) without oversubscribing.
+            let max_workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(4, 12))
+                .unwrap_or(8);
+            let num_threads = max_workers.min(buckets.len());
             let cursor = AtomicUsize::new(0);
             let chunk = (buckets.len() / (num_threads * 4)).clamp(1, 8);
             let has_err = AtomicBool::new(false);
             let first_err: Mutex<Option<std::io::Error>> = Mutex::new(None);
             crate::pool::run_parallel(num_threads, &|| {
-                let mut wide_buf = Vec::with_capacity(260);
+                let mut wide_buf = Vec::new();
                 loop {
                     if has_err.load(Ordering::Relaxed) {
                         break;
@@ -1670,22 +1695,21 @@ fn materialize_items_slice<T: MatItem>(
             }
             #[cfg(windows)]
             {
-                // On Windows NVMe, small-file batches are dominated by per-file
-                // CreateFileW + Defender syscall latency; scale with file count
-                // rather than throttling small-byte batches down to 4 threads.
+                // Cap Windows NVMe writers to <=10 threads: scaling above core count
+                // increases NTFS/Defender lock contention and thread-pool wakeup cost.
                 let win_cap = std::thread::available_parallelism()
-                    .map(|n| (n.get() * 2).clamp(8, 24))
-                    .unwrap_or(16);
+                    .map(|n| n.get().clamp(6, 10))
+                    .unwrap_or(8);
                 let target_cap = num_threads.min(win_cap);
                 let file_scaled = total_files
-                    .div_ceil(2)
-                    .max(8)
+                    .div_ceil(4)
+                    .clamp(4, 10)
                     .min(target_cap)
                     .min(total_files);
                 if approx_bytes < 512 * 1024 {
                     num_threads = num_threads.min(file_scaled);
-                } else if approx_bytes < 4 * 1024 * 1024 {
-                    num_threads = num_threads.min(file_scaled.max(12.min(num_threads)));
+                } else {
+                    num_threads = num_threads.min(target_cap);
                 }
             }
             #[cfg(not(windows))]
@@ -1735,7 +1759,7 @@ fn materialize_items_slice<T: MatItem>(
             }
         }
 
-        let chunk_size = (total_files / (num_threads * 2)).clamp(2, 16);
+        let chunk_size = (total_files / (num_threads * 4)).clamp(1, 8);
         let next_file = AtomicUsize::new(0);
         let has_err = AtomicBool::new(false);
         let first_err: Mutex<Option<FsError>> = Mutex::new(None);
@@ -1918,9 +1942,49 @@ pub struct DecodedTarball {
     pub inflate_duration: std::time::Duration,
 }
 
+struct LocalCountingReader<R> {
+    inner: R,
+    count: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl<R> LocalCountingReader<R> {
+    #[inline]
+    fn new(inner: R, count: std::rc::Rc<std::cell::Cell<u64>>) -> Self {
+        Self { inner, count }
+    }
+}
+
+impl<R: Read> Read for LocalCountingReader<R> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count.set(self.count.get() + n as u64);
+        Ok(n)
+    }
+}
+
+struct ArenaFile {
+    path: PathBuf,
+    offset: usize,
+    len: usize,
+    mode: u32,
+    package_id: Option<String>,
+}
+
+struct DecodedTarballArena {
+    directories: Vec<PathBuf>,
+    arena: Vec<u8>,
+    files: Vec<ArenaFile>,
+    symlinks: Vec<(PathBuf, PathBuf)>,
+    hardlinks: Vec<(PathBuf, PathBuf)>,
+    entry_count: usize,
+    total_uncompressed_bytes: u64,
+    inflate_duration: std::time::Duration,
+}
+
 enum TarPayloadReader<R: Read> {
-    Plain(std::io::BufReader<CountingReader<R>>),
-    Gzip(Box<std::io::BufReader<GzDecoder<std::io::BufReader<CountingReader<R>>>>>),
+    Plain(std::io::BufReader<LocalCountingReader<R>>),
+    Gzip(Box<std::io::BufReader<GzDecoder<std::io::BufReader<LocalCountingReader<R>>>>>),
 }
 
 impl<R: Read> Read for TarPayloadReader<R> {
@@ -1942,23 +2006,79 @@ pub fn decode_tar_entries<R: Read>(
     limits: Option<TarLimits>,
     package_id: Option<String>,
 ) -> Result<DecodedTarball, FsError> {
+    let decoded = decode_tar_entries_inner(reader, destination, limits, package_id, false)?;
+    let files = decoded
+        .files
+        .into_iter()
+        .map(|f| {
+            let slice = if f.len == 0 {
+                Vec::new()
+            } else {
+                decoded.arena[f.offset..f.offset + f.len].to_vec()
+            };
+            MaterializeFile {
+                path: f.path,
+                data: Arc::new(slice),
+                mode: f.mode,
+                package_id: f.package_id,
+            }
+        })
+        .collect();
+    Ok(DecodedTarball {
+        directories: decoded.directories,
+        files,
+        symlinks: decoded.symlinks,
+        hardlinks: decoded.hardlinks,
+        entry_count: decoded.entry_count,
+        total_uncompressed_bytes: decoded.total_uncompressed_bytes,
+        inflate_duration: decoded.inflate_duration,
+    })
+}
+
+fn decode_tar_entries_inner<R: Read>(
+    reader: R,
+    destination: &Path,
+    limits: Option<TarLimits>,
+    package_id: Option<String>,
+    create_fresh_dir: bool,
+) -> Result<DecodedTarballArena, FsError> {
     let limits = limits.unwrap_or_default();
     let verbatim_dest = crate::path::to_verbatim_path(destination);
-    let clean_dest = clean(&verbatim_dest);
-    let is_fresh_dest = match std::fs::read_dir(&verbatim_dest) {
-        Ok(mut it) => it.next().is_none(),
-        Err(_) => true,
+    let clean_dest = if crate::path::is_clean_already_verbatim(
+        verbatim_dest.as_os_str().as_encoded_bytes(),
+    ) {
+        verbatim_dest.clone()
+    } else {
+        clean(&verbatim_dest)
+    };
+    let is_fresh_dest = if create_fresh_dir {
+        match std::fs::create_dir(&verbatim_dest) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match std::fs::read_dir(&verbatim_dest) {
+                    Ok(mut it) => it.next().is_none(),
+                    Err(_) => true,
+                }
+            }
+            Err(_) => true,
+        }
+    } else {
+        match std::fs::read_dir(&verbatim_dest) {
+            Ok(mut it) => it.next().is_none(),
+            Err(_) => true,
+        }
     };
 
-    let counting_reader = CountingReader::new(reader);
-    let compressed_counter = counting_reader.counter();
-    let mut buffered = std::io::BufReader::with_capacity(16 * 1024, counting_reader);
+    let compressed_counter = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let counting_reader =
+        LocalCountingReader::new(reader, std::rc::Rc::clone(&compressed_counter));
+    let mut buffered = std::io::BufReader::with_capacity(64 * 1024, counting_reader);
     let gzipped = std::io::BufRead::fill_buf(&mut buffered)
         .map_err(FsError::Io)?
         .starts_with(&[0x1f, 0x8b]);
     let payload = if gzipped {
         TarPayloadReader::Gzip(Box::new(std::io::BufReader::with_capacity(
-            16 * 1024,
+            64 * 1024,
             GzDecoder::new(buffered),
         )))
     } else {
@@ -1978,7 +2098,8 @@ pub fn decode_tar_entries<R: Read>(
     let empty_symlinks = HashSet::new();
 
     let mut directories = Vec::new();
-    let mut files: Vec<Option<MaterializeFile>> = Vec::with_capacity(32);
+    let mut arena: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut files: Vec<Option<ArenaFile>> = Vec::with_capacity(32);
     let mut symlinks = Vec::new();
     let mut hardlinks = Vec::new();
     let mut saw_npmignores: FxHashSet<String> = fx_set(4);
@@ -2361,25 +2482,25 @@ pub fn decode_tar_entries<R: Read>(
                 .header()
                 .mode()
                 .unwrap_or(crate::tarball::NPM_DEFAULT_FILE_MODE);
+            let offset = arena.len();
             let t_read = std::time::Instant::now();
-            let file_buf = match entry_size {
-                0 => Vec::new(),
-                sz if sz <= 4 * 1024 * 1024 => {
-                    let cap = sz as usize;
-                    let mut buf = vec![0u8; cap];
-                    entry.read_exact(&mut buf).map_err(FsError::Io)?;
-                    buf
-                }
-                _ => {
+            if entry_size > 0 {
+                if entry_size <= 4 * 1024 * 1024 {
+                    let cap = entry_size as usize;
+                    arena.resize(offset + cap, 0);
+                    entry
+                        .read_exact(&mut arena[offset..offset + cap])
+                        .map_err(FsError::Io)?;
+                } else {
                     let initial_cap = entry_size.min(4 * 1024 * 1024) as usize;
-                    let mut buf = Vec::with_capacity(initial_cap);
-                    entry.read_to_end(&mut buf).map_err(FsError::Io)?;
-                    buf
+                    arena.reserve(initial_cap);
+                    entry.read_to_end(&mut arena).map_err(FsError::Io)?;
                 }
-            };
+            }
             inflate_nanos += t_read.elapsed().as_nanos() as u64;
+            let file_len = arena.len() - offset;
 
-            total_uncompressed += file_buf.len() as u64;
+            total_uncompressed += file_len as u64;
             if total_uncompressed > limits.max_uncompressed_size {
                 return Err(FsError::TarBombLimitExceeded {
                     limit_type: "uncompressed size".to_string(),
@@ -2391,7 +2512,7 @@ pub fn decode_tar_entries<R: Read>(
             }
 
             if total_uncompressed > 50_000 {
-                let compressed_so_far = compressed_counter.load(Ordering::Relaxed);
+                let compressed_so_far = compressed_counter.get();
                 let ratio = if compressed_so_far == 0 {
                     f64::INFINITY
                 } else {
@@ -2417,9 +2538,10 @@ pub fn decode_tar_entries<R: Read>(
                 }
             }
 
-            let mat_file = MaterializeFile {
+            let mat_file = ArenaFile {
                 path: target_path,
-                data: Arc::new(file_buf),
+                offset,
+                len: file_len,
                 mode: file_mode,
                 package_id: package_id.clone(),
             };
@@ -2435,7 +2557,7 @@ pub fn decode_tar_entries<R: Read>(
         }
     }
 
-    let compressed_bytes = compressed_counter.load(Ordering::Relaxed);
+    let compressed_bytes = compressed_counter.get();
     if total_uncompressed > 50_000 {
         let ratio = if compressed_bytes == 0 {
             f64::INFINITY
@@ -2453,10 +2575,11 @@ pub fn decode_tar_entries<R: Read>(
         }
     }
 
-    let files: Vec<MaterializeFile> = files.into_iter().flatten().collect();
+    let files: Vec<ArenaFile> = files.into_iter().flatten().collect();
 
-    Ok(DecodedTarball {
+    Ok(DecodedTarballArena {
         directories,
+        arena,
         files,
         symlinks,
         hardlinks,
@@ -2556,7 +2679,7 @@ pub fn extract_tarball_direct<R: Read>(
     } else {
         None
     };
-    let decoded = decode_tar_entries(reader, destination, limits, pkg_id)?;
+    let mut decoded = decode_tar_entries_inner(reader, destination, limits, pkg_id, true)?;
     let inflate_dur = decoded.inflate_duration;
 
     let t_mat = std::time::Instant::now();
@@ -2567,16 +2690,38 @@ pub fn extract_tarball_direct<R: Read>(
     for d in &decoded.directories {
         unique_dirs.insert(d.as_path());
     }
+    let mut last_parent: Option<&Path> = None;
     for f in &decoded.files {
         if let Some(p) = f.path.parent() {
-            unique_dirs.insert(p);
+            if last_parent != Some(p) {
+                unique_dirs.insert(p);
+                last_parent = Some(p);
+            }
         }
     }
     let dir_refs: Vec<&Path> = unique_dirs.into_iter().collect();
     precreate_directories(dir_refs).map_err(FsError::Io)?;
 
-    // 2. Parallel file materialization
-    materialize_files_parallel(decoded.files, cfg)?;
+    // 2. Parallel file materialization directly from contiguous arena slices
+    let arena = &decoded.arena;
+    let file_refs: Vec<MaterializeFileRef<'_>> = decoded
+        .files
+        .iter_mut()
+        .map(|f| MaterializeFileRef {
+            path: std::mem::take(&mut f.path),
+            data: if f.len == 0 {
+                &[]
+            } else {
+                &arena[f.offset..f.offset + f.len]
+            },
+            mode: f.mode,
+            package_id: f.package_id.as_deref(),
+            source_path: None,
+            expected_sha256: None,
+            source_verified: false,
+        })
+        .collect();
+    materialize_files_parallel_refs(file_refs, cfg)?;
 
     // 3. Symlinks and hardlinks
     apply_decoded_links(destination, &decoded.symlinks, &decoded.hardlinks);
@@ -2623,7 +2768,7 @@ pub fn extract_packages_direct_parallel<R: Read + Send>(
 
     let item_dests: Vec<PathBuf> = items.iter().map(|i| i.destination.clone()).collect();
 
-    let mut decoded_results: Vec<Result<DecodedTarball, FsError>> = if num_items == 1 {
+    let mut decoded_results: Vec<Result<DecodedTarballArena, FsError>> = if num_items == 1 {
         items
             .into_iter()
             .map(|item| {
@@ -2632,7 +2777,7 @@ pub fn extract_packages_direct_parallel<R: Read + Send>(
                 } else {
                     None
                 };
-                decode_tar_entries(item.reader, &item.destination, item.limits, pkg_id)
+                decode_tar_entries_inner(item.reader, &item.destination, item.limits, pkg_id, true)
             })
             .collect()
     } else {
@@ -2649,7 +2794,7 @@ pub fn extract_packages_direct_parallel<R: Read + Send>(
             .into_iter()
             .map(|item| DisjointSlot(std::cell::UnsafeCell::new(Some(item))))
             .collect();
-        let results: Vec<DisjointSlot<Result<DecodedTarball, FsError>>> = (0..num_items)
+        let results: Vec<DisjointSlot<Result<DecodedTarballArena, FsError>>> = (0..num_items)
             .map(|_| DisjointSlot(std::cell::UnsafeCell::new(None)))
             .collect();
         let next_idx = AtomicUsize::new(0);
@@ -2669,8 +2814,13 @@ pub fn extract_packages_direct_parallel<R: Read + Send>(
                 } else {
                     None
                 };
-                let decoded =
-                    decode_tar_entries(item.reader, &item.destination, item.limits, pkg_id);
+                let decoded = decode_tar_entries_inner(
+                    item.reader,
+                    &item.destination,
+                    item.limits,
+                    pkg_id,
+                    true,
+                );
                 // SAFETY: Each `idx < num_items` is claimed by at most one worker via `next_idx.fetch_add(1)`,
                 // and `run_parallel` synchronizes all helpers before `results` is consumed.
                 unsafe {
@@ -2698,25 +2848,24 @@ pub fn extract_packages_direct_parallel<R: Read + Send>(
         total_dirs_count += decoded.directories.len() + decoded.files.len() / 2;
     }
 
-    // Collect all unique directories and move decoded files without cloning payloads/paths
-    let mut all_files = Vec::with_capacity(total_files_count);
-    for decoded in decoded_results.iter_mut().flatten() {
-        all_files.append(&mut decoded.files);
-    }
-
     let mut unique_dirs: FxHashSet<&Path> = fx_set(total_dirs_count);
     unique_dirs.insert(root_destination);
+    let mut last_parent: Option<&Path> = None;
+
     for (idx, res) in decoded_results.iter().enumerate() {
         if let Ok(decoded) = res {
             unique_dirs.insert(item_dests[idx].as_path());
             for d in &decoded.directories {
                 unique_dirs.insert(d.as_path());
             }
-        }
-    }
-    for f in &all_files {
-        if let Some(p) = f.path.parent() {
-            unique_dirs.insert(p);
+            for f in &decoded.files {
+                if let Some(p) = f.path.parent() {
+                    if last_parent != Some(p) {
+                        unique_dirs.insert(p);
+                        last_parent = Some(p);
+                    }
+                }
+            }
         }
     }
 
@@ -2728,9 +2877,29 @@ pub fn extract_packages_direct_parallel<R: Read + Send>(
             .collect();
     }
 
+    let mut all_file_refs: Vec<MaterializeFileRef<'_>> = Vec::with_capacity(total_files_count);
+    for decoded in decoded_results.iter_mut().flatten() {
+        let arena = &decoded.arena;
+        for f in &mut decoded.files {
+            all_file_refs.push(MaterializeFileRef {
+                path: std::mem::take(&mut f.path),
+                data: if f.len == 0 {
+                    &[]
+                } else {
+                    &arena[f.offset..f.offset + f.len]
+                },
+                mode: f.mode,
+                package_id: f.package_id.as_deref(),
+                source_path: None,
+                expected_sha256: None,
+                source_verified: false,
+            });
+        }
+    }
+
     // Materialize all files concurrently across the dedicated I/O pool
     let t_mat = std::time::Instant::now();
-    if let Err(e) = materialize_files_parallel(all_files, cfg) {
+    if let Err(e) = materialize_files_parallel_refs(all_file_refs, cfg) {
         let err_str = e.to_string();
         return (0..num_items)
             .map(|_| Err(FsError::Io(std::io::Error::other(err_str.clone()))))

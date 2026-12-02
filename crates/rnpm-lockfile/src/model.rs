@@ -3907,7 +3907,7 @@ impl LockfileV3 {
     /// Load the hidden lockfile from `<project_dir>/node_modules/.package-lock.json`.
     pub fn load_hidden(project_dir: &Path) -> Result<Self, LockfileError> {
         let hidden_path = project_dir.join(Self::HIDDEN_LOCKFILE_PATH);
-        Self::load_from_file(&hidden_path)
+        Self::from_file_readonly(&hidden_path)
     }
 
     /// Save this lockfile as the hidden lockfile at `<project_dir>/node_modules/.package-lock.json`.
@@ -4015,12 +4015,324 @@ impl LockfileV3 {
             &mut content,
         )?;
 
+        #[cfg(windows)]
+        {
+            if Self::write_hidden_lockfile_atomic_win32(&hidden_path, content.as_bytes())? {
+                return Ok(());
+            }
+        }
+
         if let Some(parent) = hidden_path.parent() {
             fs::create_dir_all(parent)?;
         }
         rnpm_core::atomic_write_file(&hidden_path, content.as_bytes())?;
         Self::sync_hidden_lockfile_mtime(&hidden_path);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn write_hidden_lockfile_atomic_win32(
+        hidden_path: &Path,
+        content: &[u8],
+    ) -> std::io::Result<bool> {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        #[repr(C)]
+        struct FileTime {
+            dw_low_date_time: u32,
+            dw_high_date_time: u32,
+        }
+
+        #[repr(C)]
+        struct FileRenameInfo {
+            flags: u32,
+            root_directory: *mut c_void,
+            file_name_length: u32,
+            file_name: [u16; 1],
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *mut c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: *mut c_void,
+            ) -> isize;
+            fn WriteFile(
+                h_file: isize,
+                lp_buffer: *const u8,
+                n_number_of_bytes_to_write: u32,
+                lp_number_of_bytes_written: *mut u32,
+                lp_overlapped: *mut c_void,
+            ) -> i32;
+            fn SetFileInformationByHandle(
+                h_file: isize,
+                file_information_class: i32,
+                lp_file_information: *const c_void,
+                dw_buffer_size: u32,
+            ) -> i32;
+            fn GetSystemTimePreciseAsFileTime(lp_system_time_as_file_time: *mut FileTime);
+            fn SetFileTime(
+                h_file: isize,
+                lp_creation_time: *const FileTime,
+                lp_last_access_time: *const FileTime,
+                lp_last_write_time: *const FileTime,
+            ) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+            fn DeleteFileW(lp_file_name: *const u16) -> i32;
+        }
+
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+        const CREATE_NEW: u32 = 1;
+        const FILE_RENAME_INFO_EX: i32 = 22;
+        const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
+        const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+        const ERROR_PATH_NOT_FOUND: i32 = 3;
+        const ERROR_FILE_EXISTS: i32 = 80;
+
+        let abs = std::path::absolute(hidden_path)?;
+        let raw_units: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        let slash_fixed: Vec<u16> = raw_units
+            .iter()
+            .map(|&u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+            .collect();
+        let (prefix_skip, has_verbatim) = if slash_fixed.len() >= 4
+            && slash_fixed[0] == b'\\' as u16
+            && slash_fixed[1] == b'\\' as u16
+            && slash_fixed[2] == b'?' as u16
+            && slash_fixed[3] == b'\\' as u16
+        {
+            (4usize, true)
+        } else if slash_fixed.len() >= 2
+            && slash_fixed[0] == b'\\' as u16
+            && slash_fixed[1] == b'\\' as u16
+        {
+            return Ok(false);
+        } else {
+            (0usize, false)
+        };
+        let tail = &slash_fixed[prefix_skip..];
+        if tail.len() < 3
+            || tail[0] > 0x7F
+            || !(tail[0] as u8).is_ascii_alphabetic()
+            || tail[1] != b':' as u16
+        {
+            return Ok(false);
+        }
+        let drive = u16::from((tail[0] as u8).to_ascii_uppercase());
+        let mut parts: Vec<&[u16]> = Vec::with_capacity(16);
+        for part in tail[2..].split(|&u| u == b'\\' as u16) {
+            if part.is_empty() || part == [b'.' as u16] {
+                continue;
+            }
+            if part == [b'.' as u16, b'.' as u16] {
+                parts.pop();
+            } else {
+                parts.push(part);
+            }
+        }
+        let mut hidden_wide: Vec<u16> =
+            Vec::with_capacity(slash_fixed.len() + if has_verbatim { 2 } else { 6 });
+        hidden_wide.extend_from_slice(&[
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            drive,
+            b':' as u16,
+        ]);
+        for part in &parts {
+            hidden_wide.push(b'\\' as u16);
+            hidden_wide.extend_from_slice(part);
+        }
+        if parts.is_empty() {
+            hidden_wide.push(b'\\' as u16);
+        }
+        hidden_wide.push(0);
+
+        // SAFETY: `hidden_wide` is NUL-terminated UTF-16 passed read-only to `GetFileAttributesW`.
+        let attrs = unsafe { GetFileAttributesW(hidden_wide.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES
+            && (attrs
+                & (FILE_ATTRIBUTE_REPARSE_POINT
+                    | FILE_ATTRIBUTE_DIRECTORY
+                    | FILE_ATTRIBUTE_READONLY))
+                != 0
+        {
+            return Ok(false);
+        }
+
+        let Some(last_slash) = hidden_wide[..hidden_wide.len() - 1]
+            .iter()
+            .rposition(|&u| u == b'\\' as u16)
+        else {
+            return Ok(false);
+        };
+
+        let pid = std::process::id();
+        let mut temp_wide = Vec::with_capacity(last_slash + 48);
+        let mut created_parent = false;
+        let mut attempts = 0usize;
+        let handle = loop {
+            attempts += 1;
+            temp_wide.clear();
+            temp_wide.extend_from_slice(&hidden_wide[..=last_slash]);
+            let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let suffix = format!(".package-lock.{pid}.{seq}.tmp");
+            temp_wide.extend(suffix.encode_utf16());
+            temp_wide.push(0);
+
+            // SAFETY: `temp_wide` is NUL-terminated UTF-16 passed to `CreateFileW`.
+            let h = unsafe {
+                CreateFileW(
+                    temp_wide.as_ptr(),
+                    FILE_GENERIC_WRITE | DELETE,
+                    FILE_SHARE_ALL,
+                    std::ptr::null_mut(),
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                    std::ptr::null_mut(),
+                )
+            };
+            if h != INVALID_HANDLE_VALUE {
+                break h;
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(ERROR_PATH_NOT_FOUND) if !created_parent => {
+                    created_parent = true;
+                    if let Some(parent) = hidden_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Some(ERROR_FILE_EXISTS) if attempts < 8 => {}
+                _ => return Err(err),
+            }
+        };
+
+        struct TempGuard {
+            handle: isize,
+            temp_wide: Vec<u16>,
+            disarmed: bool,
+        }
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.handle` was returned valid by `CreateFileW`.
+                unsafe {
+                    CloseHandle(self.handle);
+                    if !self.disarmed {
+                        DeleteFileW(self.temp_wide.as_ptr());
+                    }
+                }
+            }
+        }
+
+        let mut guard = TempGuard {
+            handle,
+            temp_wide,
+            disarmed: false,
+        };
+
+        let mut offset = 0usize;
+        while offset < content.len() {
+            let chunk_len = (content.len() - offset).min(u32::MAX as usize) as u32;
+            let mut written = 0u32;
+            // SAFETY: `guard.handle` is writable and the slice is valid for `chunk_len` bytes.
+            let ok = unsafe {
+                WriteFile(
+                    guard.handle,
+                    content.as_ptr().add(offset),
+                    chunk_len,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write hidden lockfile bytes",
+                ));
+            }
+            offset += written as usize;
+        }
+
+        let header_offset = std::mem::offset_of!(FileRenameInfo, file_name);
+        let name_bytes_no_nul = hidden_wide.len().saturating_sub(1) * std::mem::size_of::<u16>();
+        let total_bytes = header_offset + std::mem::size_of_val(hidden_wide.as_slice());
+        let name_len = u32::try_from(name_bytes_no_nul).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Destination path is too long")
+        })?;
+        let buffer_size = u32::try_from(total_bytes).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Destination path is too long")
+        })?;
+        let mut aligned_buf = vec![0u64; total_bytes.div_ceil(std::mem::size_of::<u64>())];
+        // SAFETY: `aligned_buf` is 8-byte aligned and sized for `FileRenameInfo` + destination UTF-16 path.
+        unsafe {
+            let info = &mut *(aligned_buf.as_mut_ptr() as *mut FileRenameInfo);
+            info.flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            info.root_directory = std::ptr::null_mut();
+            info.file_name_length = name_len;
+            std::ptr::copy_nonoverlapping(
+                hidden_wide.as_ptr(),
+                (aligned_buf.as_mut_ptr() as *mut u8).add(header_offset) as *mut u16,
+                hidden_wide.len(),
+            );
+        }
+
+        // SAFETY: `guard.handle` was opened with `DELETE` and `aligned_buf` is properly sized.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                guard.handle,
+                FILE_RENAME_INFO_EX,
+                aligned_buf.as_ptr().cast(),
+                buffer_size,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(1 | 5 | 32 | 33 | 50 | 87 | 120)) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+
+        guard.disarmed = true;
+
+        // Stamp LastWriteTime on the still-open handle after rename so `hidden_mtime >= nm_mtime`.
+        let mut ft = FileTime {
+            dw_low_date_time: 0,
+            dw_high_date_time: 0,
+        };
+        // SAFETY: `guard.handle` remains open with write access and `ft` is initialized.
+        unsafe {
+            GetSystemTimePreciseAsFileTime(&mut ft);
+            let _ = SetFileTime(guard.handle, std::ptr::null(), std::ptr::null(), &ft);
+        }
+
+        Ok(true)
     }
 
     /// Atomic temp-file creation + rename inside `node_modules/` advances the directory's
