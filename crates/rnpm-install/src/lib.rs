@@ -775,6 +775,29 @@ impl Drop for ExtractionCleanupState {
     }
 }
 
+impl ExtractionCleanupState {
+    /// Exempts a directory (and its enclosing `node_modules` root if newly created) from
+    /// outer rollback deletion, preserving recovery directories when an inner rollback could
+    /// not finish moving preserved dependencies back.
+    fn exempt_target(&self, target_dir: &Path) {
+        let mut targets = self
+            .created_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        targets.retain(|p| p != target_dir && !p.starts_with(target_dir));
+        let mut nm_guard = self
+            .created_nm_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if nm_guard
+            .as_ref()
+            .is_some_and(|nm| target_dir.starts_with(nm))
+        {
+            *nm_guard = None;
+        }
+    }
+}
+
 /// Tracks newly created package target directories and newly precreated ancestor
 /// directories during extraction and removes them on error/cancellation without
 /// touching pre-existing untouched packages.
@@ -8364,8 +8387,16 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                                 stage_parent.display()
                                             )
                                         })?;
+                                        let stage_pkg_name = stream_dest
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("pkg");
+                                        let stage_prefix = format!(
+                                            ".rnpm-stage-{stage_pkg_name}.p{}-",
+                                            std::process::id()
+                                        );
                                         let stage_dir = tempfile::Builder::new()
-                                            .prefix(".rnpm-stage-")
+                                            .prefix(&stage_prefix)
                                             .tempdir_in(stage_parent)
                                             .map_err(|e| {
                                                 anyhow!(
@@ -8400,6 +8431,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                             &stream_bin_dir,
                                             is_replace,
                                             nm_clean_slate,
+                                            &_hold_cleanup,
                                         )?;
                                         stream_collector
                                             .record_phase(Phase::Materialize, t_mat.elapsed());
@@ -15907,26 +15939,32 @@ fn detach_stage_relative_junctions(stage_root: &Path) -> Result<Vec<(PathBuf, Pa
     let mut found = Vec::new();
     let mut stack = vec![stage_root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            anyhow!("Failed to read staged directory '{}' for junction scan: {e}", dir.display())
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                anyhow!("Failed to enumerate staged directory '{}': {e}", dir.display())
+            })?;
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if rnpm_fs::is_junction(&path).unwrap_or(false) {
-                if let Ok(target) = rnpm_fs::junction::read_junction_target(&path) {
-                    let clean_target = path_clean::clean(strip_win_prefix(&target));
-                    if let (Ok(rel_link), Ok(rel_target)) = (
-                        path.strip_prefix(stage_root),
-                        clean_target.strip_prefix(&clean_root),
-                    ) {
-                        found.push((rel_link.to_path_buf(), rel_target.to_path_buf()));
-                        rnpm_fs::remove_junction(&path).map_err(|e| {
-                            anyhow!("Failed to detach staged junction '{}': {e}", path.display())
-                        })?;
-                    }
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                anyhow!("Failed to inspect staged path '{}': {e}", path.display())
+            })?;
+            if rnpm_fs::is_junction(&path).map_err(|e| {
+                anyhow!("Failed to check junction status for '{}': {e}", path.display())
+            })? {
+                let target = rnpm_fs::junction::read_junction_target(&path).map_err(|e| {
+                    anyhow!("Failed to read junction target for '{}': {e}", path.display())
+                })?;
+                let clean_target = path_clean::clean(strip_win_prefix(&target));
+                if let (Ok(rel_link), Ok(rel_target)) = (
+                    path.strip_prefix(stage_root),
+                    clean_target.strip_prefix(&clean_root),
+                ) {
+                    found.push((rel_link.to_path_buf(), rel_target.to_path_buf()));
+                    rnpm_fs::remove_junction(&path).map_err(|e| {
+                        anyhow!("Failed to detach staged junction '{}': {e}", path.display())
+                    })?;
                 }
             } else if meta.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&meta) {
                 stack.push(path);
@@ -15959,6 +15997,7 @@ fn publish_staged_package_dir(
     bin_dir: &Path,
     is_replace: bool,
     nm_clean_slate: bool,
+    cleanup_state: &ExtractionCleanupState,
 ) -> Result<()> {
     static PUBLISH_BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -16006,6 +16045,10 @@ fn publish_staged_package_dir(
         let meta = std::fs::symlink_metadata(&orig_path)?;
         let is_junc = rnpm_fs::is_reparse_or_symlink_meta(&meta)
             || rnpm_fs::is_junction(&orig_path).unwrap_or(false);
+        let orig_name = orig_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pkg");
         if is_junc {
             if !(nm_clean_slate && loc.starts_with("node_modules/"))
                 || is_replace
@@ -16018,7 +16061,12 @@ fn publish_staged_package_dir(
             }
         } else if meta.is_dir() {
             let seq = PUBLISH_BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let backup_path = parent.join(format!(".rnpm-backup-{}-{seq}", std::process::id()));
+            // Destination-keyed backup name so startup crash recovery can restore the exact
+            // original package and recover any preserved children already moved into staging.
+            let backup_path = parent.join(format!(
+                ".rnpm-restore-{orig_name}.p{}-{seq}",
+                std::process::id()
+            ));
             rnpm_fs::replace_dir_with_retries(&orig_path, &backup_path, 10).map_err(|e| {
                 anyhow!(
                     "Failed to back up existing package '{}' before publishing {loc}: {e}",
@@ -16028,7 +16076,10 @@ fn publish_staged_package_dir(
             backup_entry = Some((backup_path, orig_path));
         } else {
             let seq = PUBLISH_BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let backup_path = parent.join(format!(".rnpm-backup-{}-{seq}", std::process::id()));
+            let backup_path = parent.join(format!(
+                ".rnpm-restore-{orig_name}.p{}-{seq}",
+                std::process::id()
+            ));
             std::fs::rename(&orig_path, &backup_path)?;
             backup_entry = Some((backup_path, orig_path));
         }
@@ -16056,8 +16107,11 @@ fn publish_staged_package_dir(
             }
         }
         if !all_children_restored {
-            // Keep both staging/published dir and backup intact on disk so no unchanged
-            // dependency is ever deleted when a reverse rename fails.
+            // Exempt recovery paths from outer extraction cleanup and keep both staging/published
+            // and backup directories intact so no unchanged dependency is ever deleted.
+            if published_dest {
+                cleanup_state.exempt_target(dest_dir);
+            }
             let _ = stage_dir.keep();
             warn!(
                 "Incomplete rollback while publishing {loc}; leaving staging/backup directories intact for recovery"
@@ -16065,11 +16119,13 @@ fn publish_staged_package_dir(
             return;
         }
         if published_dest && rnpm_fs::remove_dir_all_safe(dest_dir).is_err() {
+            cleanup_state.exempt_target(dest_dir);
             let _ = stage_dir.keep();
             return;
         }
         if let Some((ref bak, ref orig)) = backup {
             if rnpm_fs::replace_dir_with_retries(bak, orig, 10).is_err() {
+                cleanup_state.exempt_target(orig);
                 warn!(
                     "Failed to restore backup '{}' -> '{}' during rollback; keeping backup intact",
                     bak.display(),
@@ -16085,8 +16141,25 @@ fn publish_staged_package_dir(
     // clobbering bundled dependencies extracted from the archive.
     if let Some((ref backup_path, _)) = backup_entry {
         let backup_nm = backup_path.join("node_modules");
-        let backup_nm_real = std::fs::symlink_metadata(&backup_nm)
-            .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m));
+        let backup_nm_meta = match std::fs::symlink_metadata(&backup_nm) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                rollback(
+                    stage_dir,
+                    &moved_preserved,
+                    &backup_entry,
+                    &removed_junction_target,
+                    false,
+                );
+                return Err(anyhow!(
+                    "Failed to inspect backed-up node_modules '{}' while publishing {loc}: {e}",
+                    backup_nm.display()
+                ));
+            }
+        };
+        let backup_nm_real = backup_nm_meta
+            .is_some_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m));
         if backup_nm_real {
             let move_child = |src_child: PathBuf,
                               rel_under_pkg: PathBuf,
@@ -16121,60 +16194,69 @@ fn publish_staged_package_dir(
                         let name = entry.file_name();
                         let name_str = name.to_string_lossy();
                         let sub_path = entry.path();
-                        if name_str.starts_with('@')
-                            && std::fs::symlink_metadata(&sub_path).is_ok_and(|m| {
-                                m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m)
-                            })
-                        {
-                            match std::fs::read_dir(&sub_path) {
-                                Ok(scoped) => {
-                                    for s_entry_res in scoped {
-                                        let s_entry = match s_entry_res {
-                                            Ok(e) => e,
-                                            Err(e) => {
-                                                collect_err = Some(anyhow!(
-                                                    "Failed to enumerate '{}': {e}",
-                                                    sub_path.display()
-                                                ));
-                                                break 'outer;
-                                            }
-                                        };
-                                        let s_name = s_entry.file_name();
-                                        let s_name_str = s_name.to_string_lossy();
-                                        let child_loc = format!(
-                                            "{loc}/node_modules/{name_str}/{s_name_str}"
-                                        );
-                                        if should_preserve(&child_loc) {
-                                            let rel = PathBuf::from("node_modules")
-                                                .join(&name)
-                                                .join(&s_name);
-                                            if let Err(e) = move_child(
-                                                s_entry.path(),
-                                                rel,
-                                                &mut moved_preserved,
-                                            ) {
-                                                collect_err = Some(e);
-                                                break 'outer;
-                                            }
-                                        }
-                                    }
-                                }
+                        if name_str.starts_with('@') {
+                            let is_scope_dir = match std::fs::symlink_metadata(&sub_path) {
+                                Ok(m) => m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                                 Err(e) => {
                                     collect_err = Some(anyhow!(
-                                        "Failed to read scope directory '{}': {e}",
+                                        "Failed to inspect scope directory '{}': {e}",
                                         sub_path.display()
                                     ));
                                     break 'outer;
                                 }
-                            }
-                        } else {
-                            let child_loc = format!("{loc}/node_modules/{name_str}");
-                            if should_preserve(&child_loc) {
-                                let rel = PathBuf::from("node_modules").join(&name);
-                                if let Err(e) = move_child(sub_path, rel, &mut moved_preserved) {
-                                    collect_err = Some(e);
-                                    break 'outer;
+                            };
+                            if is_scope_dir {
+                                match std::fs::read_dir(&sub_path) {
+                                    Ok(scoped) => {
+                                        for s_entry_res in scoped {
+                                            let s_entry = match s_entry_res {
+                                                Ok(e) => e,
+                                                Err(e) => {
+                                                    collect_err = Some(anyhow!(
+                                                        "Failed to enumerate '{}': {e}",
+                                                        sub_path.display()
+                                                    ));
+                                                    break 'outer;
+                                                }
+                                            };
+                                            let s_name = s_entry.file_name();
+                                            let s_name_str = s_name.to_string_lossy();
+                                            let child_loc = format!(
+                                                "{loc}/node_modules/{name_str}/{s_name_str}"
+                                            );
+                                            if should_preserve(&child_loc) {
+                                                let rel = PathBuf::from("node_modules")
+                                                    .join(&name)
+                                                    .join(&s_name);
+                                                if let Err(e) = move_child(
+                                                    s_entry.path(),
+                                                    rel,
+                                                    &mut moved_preserved,
+                                                ) {
+                                                    collect_err = Some(e);
+                                                    break 'outer;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        collect_err = Some(anyhow!(
+                                            "Failed to read scope directory '{}': {e}",
+                                            sub_path.display()
+                                        ));
+                                        break 'outer;
+                                    }
                                 }
+                                continue;
+                            }
+                        }
+                        let child_loc = format!("{loc}/node_modules/{name_str}");
+                        if should_preserve(&child_loc) {
+                            let rel = PathBuf::from("node_modules").join(&name);
+                            if let Err(e) = move_child(sub_path, rel, &mut moved_preserved) {
+                                collect_err = Some(e);
+                                break 'outer;
                             }
                         }
                     }

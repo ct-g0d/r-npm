@@ -167,13 +167,177 @@ pub fn cleanup_leftover_trash_root_only(project_dir: &Path) {
 }
 
 /// Scans `project_dir` and `project_dir/node_modules` for any leftover `.rnpm-trash-*` directories
-/// from previous runs and removes them.
+/// from previous runs, recovers any interrupted `.rnpm-restore-*` package backups, and removes stale trash.
 pub fn cleanup_leftover_trash(project_dir: &Path) {
     clean_trash_in_dir(project_dir);
     let nm = project_dir.join("node_modules");
     if nm.is_dir() {
+        recover_interrupted_package_backups(&nm);
         clean_trash_in_dir(&nm);
     }
+}
+
+fn parse_restore_or_stage_entry<'a>(name: &'a str, prefix: &str) -> Option<(&'a str, u32)> {
+    let rest = name.strip_prefix(prefix)?;
+    let (pkg_name, after_p) = rest.rsplit_once(".p")?;
+    if pkg_name.is_empty() || pkg_name.contains('/') || pkg_name.contains('\\') || pkg_name == "." || pkg_name == ".." {
+        return None;
+    }
+    let pid_digits = after_p.split('-').next()?;
+    let pid = pid_digits.parse::<u32>().ok()?;
+    Some((pkg_name, pid))
+}
+
+fn restore_preserved_children_from_stage(stage_path: &Path, backup_path: &Path) -> bool {
+    let stage_nm = stage_path.join("node_modules");
+    if !std::fs::symlink_metadata(&stage_nm)
+        .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
+    {
+        return true;
+    }
+    let backup_nm = backup_path.join("node_modules");
+    let Ok(entries) = std::fs::read_dir(&stage_nm) else {
+        return false;
+    };
+    let mut all_ok = true;
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            all_ok = false;
+            continue;
+        };
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let src = entry.path();
+        if name_str.starts_with('@')
+            && std::fs::symlink_metadata(&src)
+                .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
+        {
+            if let Ok(scoped) = std::fs::read_dir(&src) {
+                for s_entry_res in scoped {
+                    let Ok(s_entry) = s_entry_res else {
+                        all_ok = false;
+                        continue;
+                    };
+                    let dst = backup_nm.join(&name).join(s_entry.file_name());
+                    if std::fs::symlink_metadata(&dst).is_err() {
+                        if let Some(p) = dst.parent() {
+                            if std::fs::create_dir_all(p).is_err() {
+                                all_ok = false;
+                                continue;
+                            }
+                        }
+                        if rnpm_fs::replace_dir_with_retries(&s_entry.path(), &dst, 10)
+                            .or_else(|_| std::fs::rename(s_entry.path(), &dst).map_err(rnpm_fs::FsError::Io))
+                            .is_err()
+                        {
+                            all_ok = false;
+                        }
+                    }
+                }
+            } else {
+                all_ok = false;
+            }
+        } else {
+            let dst = backup_nm.join(&name);
+            if std::fs::symlink_metadata(&dst).is_err() {
+                if let Some(p) = dst.parent() {
+                    if std::fs::create_dir_all(p).is_err() {
+                        all_ok = false;
+                        continue;
+                    }
+                }
+                if rnpm_fs::replace_dir_with_retries(&src, &dst, 10)
+                    .or_else(|_| std::fs::rename(&src, &dst).map_err(rnpm_fs::FsError::Io))
+                    .is_err()
+                {
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    all_ok
+}
+
+fn recover_interrupted_backups_in_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut backups: Vec<(String, u32, std::path::PathBuf)> = Vec::new();
+    let mut stages: Vec<(String, u32, std::path::PathBuf)> = Vec::new();
+    let mut sub_dirs: Vec<std::path::PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        if let Some((pkg, pid)) = parse_restore_or_stage_entry(&name_str, ".rnpm-restore-") {
+            if !is_process_alive(pid) {
+                backups.push((pkg.to_string(), pid, path));
+            }
+        } else if let Some((pkg, pid)) = parse_restore_or_stage_entry(&name_str, ".rnpm-stage-") {
+            if !is_process_alive(pid) {
+                stages.push((pkg.to_string(), pid, path));
+            }
+        } else if !name_str.starts_with('.')
+            && std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
+        {
+            if name_str.starts_with('@') {
+                sub_dirs.push(path);
+            } else {
+                let nested_nm = path.join("node_modules");
+                if std::fs::symlink_metadata(&nested_nm)
+                    .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
+                {
+                    sub_dirs.push(nested_nm);
+                }
+            }
+        }
+    }
+
+    let mut kept_stages: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    for (pkg, pid, backup_path) in backups {
+        // Recover any preserved nested children already moved into a dead sibling staging dir.
+        let mut children_ok = true;
+        for (s_pkg, s_pid, stage_path) in &stages {
+            if s_pkg == &pkg
+                && *s_pid == pid
+                && !restore_preserved_children_from_stage(stage_path, &backup_path)
+            {
+                children_ok = false;
+                kept_stages.insert(stage_path.clone());
+            }
+        }
+        let target_path = dir.join(&pkg);
+        if std::fs::symlink_metadata(&target_path).is_err() {
+            if children_ok {
+                let _ = rnpm_fs::replace_dir_with_retries(&backup_path, &target_path, 10).or_else(
+                    |_| std::fs::rename(&backup_path, &target_path).map_err(rnpm_fs::FsError::Io),
+                );
+            }
+        } else if target_path.join("package.json").is_file() {
+            let _ = rnpm_fs::remove_dir_all_safe(&backup_path);
+            let _ = std::fs::remove_file(&backup_path);
+        }
+    }
+
+    for (_, _, stage_path) in stages {
+        if !kept_stages.contains(&stage_path) {
+            let _ = rnpm_fs::remove_dir_all_safe(&stage_path);
+        }
+    }
+
+    for sub in sub_dirs {
+        recover_interrupted_backups_in_dir(&sub);
+    }
+}
+
+/// Recovers any destination-keyed `.rnpm-restore-<pkg>.p<pid>-<seq>` package backups left by
+/// an interrupted oversized-package publication, moving any preserved children back from dead
+/// `.rnpm-stage-<pkg>.p<pid>-*` sibling directories before restoring the live package.
+pub fn recover_interrupted_package_backups(node_modules_dir: &Path) {
+    recover_interrupted_backups_in_dir(node_modules_dir);
 }
 
 fn remove_stale_trash_entry(path: &Path) {
