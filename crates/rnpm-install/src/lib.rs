@@ -15942,13 +15942,11 @@ fn detach_stage_relative_junctions(stage_root: &Path) -> Result<Vec<(PathBuf, Pa
             let entry = entry_res.map_err(|e| {
                 anyhow!("Failed to enumerate staged directory '{}': {e}", dir.display())
             })?;
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
-                anyhow!("Failed to inspect staged path '{}': {e}", path.display())
+            let file_type = entry.file_type().map_err(|e| {
+                anyhow!("Failed to inspect staged path '{}': {e}", entry.path().display())
             })?;
-            if rnpm_fs::is_junction(&path).map_err(|e| {
-                anyhow!("Failed to check junction status for '{}': {e}", path.display())
-            })? {
+            if rnpm_fs::junction::is_dir_entry_reparse_or_symlink(&entry, &file_type) {
+                let path = entry.path();
                 let target = rnpm_fs::junction::read_junction_target(&path).map_err(|e| {
                     anyhow!("Failed to read junction target for '{}': {e}", path.display())
                 })?;
@@ -15962,8 +15960,8 @@ fn detach_stage_relative_junctions(stage_root: &Path) -> Result<Vec<(PathBuf, Pa
                         anyhow!("Failed to detach staged junction '{}': {e}", path.display())
                     })?;
                 }
-            } else if meta.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&meta) {
-                stack.push(path);
+            } else if file_type.is_dir() {
+                stack.push(entry.path());
             }
         }
     }

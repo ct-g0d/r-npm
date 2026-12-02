@@ -15,6 +15,32 @@ use rnpm_core::manifest::{Manifest, PackageBin};
 use rnpm_fs::junction::{create_junction, is_junction};
 use rnpm_lockfile::{LockfilePackage, LockfileV3};
 
+#[cfg(windows)]
+#[test]
+fn staged_junction_scan_detaches_only_links_into_staging() {
+    let temp = tempdir().unwrap();
+    let stage = temp.path().join("stage");
+    let nested = stage.join("nested");
+    let local_target = stage.join("payload");
+    let external_target = temp.path().join("external");
+    for dir in [&nested, &local_target, &external_target] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let local = nested.join("local-link");
+    let external = stage.join("external-link");
+    create_junction(&local, &local_target).unwrap();
+    create_junction(&external, &external_target).unwrap();
+    fs::write(nested.join("ordinary.txt"), b"keep").unwrap();
+
+    let links = crate::detach_stage_relative_junctions(&stage).unwrap();
+
+    assert_eq!(links, vec![("nested/local-link".into(), "payload".into())]);
+    assert!(fs::symlink_metadata(local).is_err());
+    assert!(rnpm_fs::junction_points_to(&external, &external_target));
+    assert!(local_target.is_dir());
+    assert_eq!(fs::read(nested.join("ordinary.txt")).unwrap(), b"keep");
+}
+
 #[test]
 fn packument_freshness_honors_http_policy_and_age() {
     let mut entry = rnpm_cache::IndexEntry::new("test".into(), "".into(), "".into(), 0, None);
