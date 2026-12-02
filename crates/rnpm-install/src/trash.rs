@@ -185,7 +185,10 @@ pub fn cleanup_leftover_trash(project_dir: &Path) {
 pub(crate) struct PublishTransactionJournal {
     pub pid: u32,
     pub backup_name: Option<String>,
-    pub orig_name: Option<String>,
+    /// Project-`node_modules`-relative path of the original live entry (e.g. `@Scope/pkg`,
+    /// `lodash`, or `parent/node_modules/child`) so case-only `@Scope` -> `@scope` replacements
+    /// restore strictly to the original path on case-sensitive volumes.
+    pub orig_rel_path: Option<String>,
     pub dest_name: String,
     pub stage_name: String,
     pub preserved_moves: Vec<String>,
@@ -214,6 +217,14 @@ fn is_safe_single_component(name: &str) -> bool {
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
+}
+
+fn is_safe_nm_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.ends_with('/')
+        && !rel.contains('\\')
+        && rel.split('/').all(is_safe_single_component)
 }
 
 fn is_safe_preserved_rel(rel: &str) -> bool {
@@ -245,11 +256,78 @@ fn parse_orphan_stage_pid(name: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
-fn recover_journal_transaction(dir: &Path, journal_path: &Path) -> Option<String> {
-    let bytes = std::fs::read(journal_path).ok()?;
-    let journal: PublishTransactionJournal = serde_json::from_slice(&bytes).ok()?;
+fn acquire_cross_process_recovery_lock(nm_root: &Path) -> std::io::Result<std::fs::File> {
+    use sha2::{Digest, Sha256};
+    let canon = std::fs::canonicalize(nm_root).unwrap_or_else(|_| nm_root.to_path_buf());
+    let digest = Sha256::digest(canon.to_string_lossy().as_bytes());
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    let lock_path = std::env::temp_dir().join(format!("rnpm-recovery-{hex}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn has_recovery_artifacts_in_dir(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if (name_str.starts_with(".rnpm-tx-") && name_str.ends_with(".json"))
+            || parse_orphan_stage_pid(&name_str).is_some()
+        {
+            return true;
+        }
+        let path = entry.path();
+        if !name_str.starts_with('.')
+            && std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
+        {
+            if name_str.starts_with('@') {
+                if has_recovery_artifacts_in_dir(&path) {
+                    return true;
+                }
+            } else {
+                let nested_nm = path.join("node_modules");
+                if std::fs::symlink_metadata(&nested_nm)
+                    .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
+                    && has_recovery_artifacts_in_dir(&nested_nm)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `Ok(Some(stage_name))` when the journal was parsed (even if recovery had to defer),
+/// `Ok(None)` if the journal disappeared before our lock acquired it, or `Err(())` if the
+/// journal could not be read/decoded (so orphan stage cleanup in this directory must be skipped).
+fn recover_journal_transaction(
+    nm_root: &Path,
+    dir: &Path,
+    journal_path: &Path,
+) -> Result<Option<String>, ()> {
+    match path_exists_strict(journal_path) {
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(_) => return Err(()),
+    }
+    let bytes = std::fs::read(journal_path).map_err(|_| ())?;
+    let journal: PublishTransactionJournal = serde_json::from_slice(&bytes).map_err(|_| ())?;
     if is_process_alive(journal.pid) {
-        return Some(journal.stage_name);
+        return Ok(Some(journal.stage_name));
     }
     if !is_safe_single_component(&journal.dest_name)
         || !is_safe_single_component(&journal.stage_name)
@@ -258,48 +336,51 @@ fn recover_journal_transaction(dir: &Path, journal_path: &Path) -> Option<String
             .as_deref()
             .is_some_and(|n| !is_safe_single_component(n))
         || journal
-            .orig_name
+            .orig_rel_path
             .as_deref()
-            .is_some_and(|n| !is_safe_single_component(n))
+            .is_some_and(|rel| !is_safe_nm_rel_path(rel))
         || journal
             .preserved_moves
             .iter()
             .any(|rel| !is_safe_preserved_rel(rel))
     {
-        return Some(journal.stage_name);
+        return Err(());
     }
 
     let stage_path = dir.join(&journal.stage_name);
     let dest_path = dir.join(&journal.dest_name);
     let backup_path = journal.backup_name.as_deref().map(|n| dir.join(n));
-    let orig_path = journal.orig_name.as_deref().map(|n| dir.join(n));
+    let orig_path = journal
+        .orig_rel_path
+        .as_deref()
+        .map(|rel| nm_root.join(rel));
 
     if journal.committed {
-        // Publication and junction recreation already completed: clean up stale backup/stage.
         if let Some(ref bak) = backup_path {
             match path_exists_strict(bak) {
                 Ok(true) => {
-                    if rnpm_fs::remove_dir_all_safe(bak).is_err()
-                        && std::fs::remove_file(bak).is_err()
-                    {
-                        return Some(journal.stage_name);
+                    let removed = rnpm_fs::remove_dir_all_safe(bak).is_ok()
+                        || rnpm_fs::remove_junction(bak).is_ok()
+                        || std::fs::remove_file(bak).is_ok();
+                    if !removed {
+                        return Ok(Some(journal.stage_name));
                     }
                 }
                 Ok(false) => {}
-                Err(_) => return Some(journal.stage_name),
+                Err(_) => return Ok(Some(journal.stage_name)),
             }
         }
         match path_exists_strict(&stage_path) {
             Ok(true) => {
                 if rnpm_fs::remove_dir_all_safe(&stage_path).is_err() {
-                    return Some(journal.stage_name);
+                    return Ok(Some(journal.stage_name));
                 }
             }
             Ok(false) => {}
-            Err(_) => return Some(journal.stage_name),
+            Err(_) => return Ok(Some(journal.stage_name)),
         }
         let _ = std::fs::remove_file(journal_path);
-        return Some(journal.stage_name);
+        return Ok(Some(journal.stage_name));
     }
 
     // Uncommitted transaction: reverse ONLY the recorded `preserved_moves` back into backup,
@@ -307,7 +388,7 @@ fn recover_journal_transaction(dir: &Path, journal_path: &Path) -> Option<String
     if let Some(ref bak) = backup_path {
         let bak_exists = match path_exists_strict(bak) {
             Ok(b) => b,
-            Err(_) => return Some(journal.stage_name),
+            Err(_) => return Ok(Some(journal.stage_name)),
         };
         if bak_exists {
             for rel in journal.preserved_moves.iter().rev() {
@@ -315,7 +396,7 @@ fn recover_journal_transaction(dir: &Path, journal_path: &Path) -> Option<String
                 match path_exists_strict(&dst_in_bak) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(_) => return Some(journal.stage_name),
+                    Err(_) => return Ok(Some(journal.stage_name)),
                 }
                 let src_in_stage = stage_path.join(rel);
                 let src_in_dest = dest_path.join(rel);
@@ -324,24 +405,22 @@ fn recover_journal_transaction(dir: &Path, journal_path: &Path) -> Option<String
                     Ok(false) => match path_exists_strict(&src_in_dest) {
                         Ok(true) => Some(src_in_dest),
                         Ok(false) => None,
-                        Err(_) => return Some(journal.stage_name),
+                        Err(_) => return Ok(Some(journal.stage_name)),
                     },
-                    Err(_) => return Some(journal.stage_name),
+                    Err(_) => return Ok(Some(journal.stage_name)),
                 };
                 let Some(src_path) = src_to_move else {
-                    // Recorded preserved child is missing from both backup and stage/dest:
-                    // keep directories intact instead of discarding the backup.
-                    return Some(journal.stage_name);
+                    return Ok(Some(journal.stage_name));
                 };
                 if let Some(p) = dst_in_bak.parent() {
                     if std::fs::create_dir_all(p).is_err() {
-                        return Some(journal.stage_name);
+                        return Ok(Some(journal.stage_name));
                     }
                 }
                 let moved = rnpm_fs::replace_dir_with_retries(&src_path, &dst_in_bak, 10).is_ok()
                     || std::fs::rename(&src_path, &dst_in_bak).is_ok();
                 if !moved {
-                    return Some(journal.stage_name);
+                    return Ok(Some(journal.stage_name));
                 }
             }
 
@@ -349,21 +428,27 @@ fn recover_journal_transaction(dir: &Path, journal_path: &Path) -> Option<String
             // `dest_path` before restoring `bak` -> `orig_path`.
             match path_exists_strict(&dest_path) {
                 Ok(true) => {
-                    if rnpm_fs::remove_dir_all_safe(&dest_path).is_err()
-                        && std::fs::remove_file(&dest_path).is_err()
-                    {
-                        return Some(journal.stage_name);
+                    let removed = rnpm_fs::remove_dir_all_safe(&dest_path).is_ok()
+                        || rnpm_fs::remove_junction(&dest_path).is_ok()
+                        || std::fs::remove_file(&dest_path).is_ok();
+                    if !removed {
+                        return Ok(Some(journal.stage_name));
                     }
                 }
                 Ok(false) => {}
-                Err(_) => return Some(journal.stage_name),
+                Err(_) => return Ok(Some(journal.stage_name)),
             }
 
             if let Some(ref orig) = orig_path {
-                let restored = rnpm_fs::replace_dir_with_retries(bak, orig, 10).is_ok()
-                    || std::fs::rename(bak, orig).is_ok();
+                if let Some(orig_parent) = orig.parent() {
+                    if std::fs::create_dir_all(orig_parent).is_err() {
+                        return Ok(Some(journal.stage_name));
+                    }
+                }
+                let restored = std::fs::rename(bak, orig).is_ok()
+                    || rnpm_fs::replace_dir_with_retries(bak, orig, 10).is_ok();
                 if !restored {
-                    return Some(journal.stage_name);
+                    return Ok(Some(journal.stage_name));
                 }
             }
         }
@@ -372,25 +457,30 @@ fn recover_journal_transaction(dir: &Path, journal_path: &Path) -> Option<String
     match path_exists_strict(&stage_path) {
         Ok(true) => {
             if rnpm_fs::remove_dir_all_safe(&stage_path).is_err() {
-                return Some(journal.stage_name);
+                return Ok(Some(journal.stage_name));
             }
         }
         Ok(false) => {}
-        Err(_) => return Some(journal.stage_name),
+        Err(_) => return Ok(Some(journal.stage_name)),
     }
     let _ = std::fs::remove_file(journal_path);
-    Some(journal.stage_name)
+    Ok(Some(journal.stage_name))
 }
 
-fn recover_interrupted_backups_in_dir(dir: &Path) {
+fn recover_interrupted_backups_in_dir(nm_root: &Path, dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut journals: Vec<std::path::PathBuf> = Vec::new();
     let mut orphan_stages: Vec<(String, u32, std::path::PathBuf)> = Vec::new();
     let mut sub_dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut safe_to_sweep_orphans = true;
 
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            safe_to_sweep_orphans = false;
+            continue;
+        };
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         let path = entry.path();
@@ -417,27 +507,44 @@ fn recover_interrupted_backups_in_dir(dir: &Path) {
 
     let mut journaled_stages: std::collections::HashSet<String> = std::collections::HashSet::new();
     for jp in journals {
-        if let Some(stage_name) = recover_journal_transaction(dir, &jp) {
-            journaled_stages.insert(stage_name);
+        match recover_journal_transaction(nm_root, dir, &jp) {
+            Ok(Some(stage_name)) => {
+                journaled_stages.insert(stage_name);
+            }
+            Ok(None) => {}
+            Err(()) => {
+                // An unreadable or malformed journal may protect a stage holding preserved
+                // children; skip all orphan-stage deletions in this directory.
+                safe_to_sweep_orphans = false;
+            }
         }
     }
 
-    for (stage_name, pid, stage_path) in orphan_stages {
-        if !journaled_stages.contains(&stage_name) && !is_process_alive(pid) {
-            let _ = rnpm_fs::remove_dir_all_safe(&stage_path);
+    if safe_to_sweep_orphans {
+        for (stage_name, pid, stage_path) in orphan_stages {
+            if !journaled_stages.contains(&stage_name) && !is_process_alive(pid) {
+                let _ = rnpm_fs::remove_dir_all_safe(&stage_path);
+            }
         }
     }
 
     for sub in sub_dirs {
-        recover_interrupted_backups_in_dir(&sub);
+        recover_interrupted_backups_in_dir(nm_root, &sub);
     }
 }
 
 /// Recovers any interrupted oversized-package publication transactions recorded in
-/// `.rnpm-tx-*.json`, reversing only the recorded preserved child moves on uncommitted
-/// transactions and cleaning up stale backups only on committed transactions.
+/// `.rnpm-tx-*.json` under a cross-process exclusive recovery lock, reversing only the
+/// recorded preserved child moves on uncommitted transactions and cleaning up stale backups
+/// only on committed transactions.
 pub fn recover_interrupted_package_backups(node_modules_dir: &Path) {
-    recover_interrupted_backups_in_dir(node_modules_dir);
+    if !has_recovery_artifacts_in_dir(node_modules_dir) {
+        return;
+    }
+    let Ok(_lock) = acquire_cross_process_recovery_lock(node_modules_dir) else {
+        return;
+    };
+    recover_interrupted_backups_in_dir(node_modules_dir, node_modules_dir);
 }
 
 fn remove_stale_trash_entry(path: &Path) {
