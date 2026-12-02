@@ -2712,44 +2712,33 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             if target_loc.contains("/node_modules/") {
                 let v_sym = self.strings.intern(&chosen_version.version);
                 version_sym = v_sym;
-                if let Some(anc_loc_sym) = self.ancestor_arena.find_exact_version_ancestor(
-                    task.ancestor_head,
-                    install_name_sym,
-                    pkg_sym,
-                    v_sym,
-                ) {
-                    let anc_loc = self.strings.get(anc_loc_sym);
+                if self
+                    .ancestor_arena
+                    .find_exact_version_ancestor(
+                        task.ancestor_head,
+                        install_name_sym,
+                        pkg_sym,
+                        v_sym,
+                    )
+                    .is_some()
+                {
+                    let parent_loc = self.strings.get(task.parent_location);
+                    let install_name = self.strings.get(install_name_sym);
                     let pkg_name = self.strings.get(pkg_sym);
-                    if self.graph.nodes.get(anc_loc).is_some_and(|n| {
-                        n.name == pkg_name && n.version == chosen_version.version
-                    }) {
+                    if let Some(visible) =
+                        crate::hoisting::find_visible_node(&self.graph, parent_loc, install_name)
+                            .filter(|n| n.name == pkg_name && n.version == chosen_version.version)
+                    {
                         debug!(
-                            "Breaking conflicting-version dependency cycle for '{}@{}': reusing ancestor at '{}'",
-                            pkg_name, chosen_version.version, anc_loc
+                            "Breaking dependency cycle for '{}@{}': reusing visible node at '{}'",
+                            pkg_name, chosen_version.version, visible.location
                         );
-                        cycle_reuse_loc = Some(anc_loc.to_string());
+                        cycle_reuse_loc = Some(visible.location.clone());
                     } else {
-                        let install_name = self.strings.get(install_name_sym);
-                        let fallback = self
-                            .graph
-                            .nodes_for_install(install_name)
-                            .and_then(|locs| {
-                                locs.iter()
-                                    .filter(|loc| {
-                                        self.graph.nodes.get(loc.as_str()).is_some_and(|n| {
-                                            n.name == pkg_name && n.version == chosen_version.version
-                                        })
-                                    })
-                                    .min()
-                                    .cloned()
-                            });
-                        if let Some(existing_loc) = fallback {
-                            debug!(
-                                "Breaking conflicting-version dependency cycle for '{}@{}': reusing existing node at '{}'",
-                                pkg_name, chosen_version.version, existing_loc
-                            );
-                            cycle_reuse_loc = Some(existing_loc);
-                        }
+                        return Err(SolverError::CycleDetected(format!(
+                            "Unsatisfiable conflicting-version dependency cycle for '{}@{}' requested by '{}' (matching ancestor is shadowed in Node resolution)",
+                            pkg_name, chosen_version.version, parent_loc
+                        )));
                     }
                 }
                 if cycle_reuse_loc.is_none() {

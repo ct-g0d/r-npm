@@ -3085,6 +3085,12 @@ impl<'de, 'v> Visitor<'de> for PackageMetadataVisitor<'v> {
                     modified = access.next_value::<Option<String>>()?;
                 }
                 "versions" => {
+                    if saw_versions {
+                        if let Some(vs) = self.validation.as_deref_mut() {
+                            vs.first_err = None;
+                            vs.verified_origin_prefix = None;
+                        }
+                    }
                     saw_versions = true;
                     if name.is_none() {
                         root_name_missing_during_versions = true;

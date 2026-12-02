@@ -483,7 +483,7 @@ fn parse_env_no_proxy_segments(config_no_proxy: Option<&str>) -> Vec<Vec<String>
                 .split('.')
                 .filter(|s| !s.is_empty())
                 .rev()
-                .map(str::to_ascii_lowercase)
+                .map(str::to_owned)
                 .collect::<Vec<_>>()
         })
         .filter(|segments| !segments.is_empty())
@@ -491,20 +491,13 @@ fn parse_env_no_proxy_segments(config_no_proxy: Option<&str>) -> Vec<Vec<String>
 }
 
 #[inline]
-fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
-    let sb = s.as_bytes();
-    let fb = suffix.as_bytes();
-    sb.len() >= fb.len() && sb[sb.len() - fb.len()..].eq_ignore_ascii_case(fb)
-}
-
-#[inline]
 fn is_env_proxy_bypassed(host_str: &str, no_proxy: &[Vec<String>]) -> bool {
     // Never proxy RFC 2606 / RFC 6761 special-use reserved test domains (.invalid, .test, .example, .localhost)
-    if ends_with_ascii_ci(host_str, ".invalid")
-        || ends_with_ascii_ci(host_str, ".test")
-        || ends_with_ascii_ci(host_str, ".example")
-        || ends_with_ascii_ci(host_str, ".localhost")
-        || host_str.eq_ignore_ascii_case("localhost")
+    if host_str.ends_with(".invalid")
+        || host_str.ends_with(".test")
+        || host_str.ends_with(".example")
+        || host_str.ends_with(".localhost")
+        || host_str == "localhost"
     {
         return true;
     }
@@ -513,7 +506,7 @@ fn is_env_proxy_bypassed(host_str: &str, no_proxy: &[Vec<String>]) -> bool {
         entry
             .iter()
             .enumerate()
-            .all(|(i, s)| host.get(i).is_some_and(|h| h.eq_ignore_ascii_case(s)))
+            .all(|(i, s)| host.get(i).is_some_and(|h| h == s))
     })
 }
 
@@ -8882,13 +8875,14 @@ nB99xJBcpcklOhB/x8L3Vb9kw8ZPzUvYKI7lj0+yjYJannulkI7H7LB4hxKnVKp5\n\
     }
 
     #[test]
-    fn test_env_proxy_bypass_case_insensitive() {
-        let segments = parse_env_no_proxy_segments(Some("Internal.Corp, .LOCAL.NPM"));
-        assert!(is_env_proxy_bypassed("pkg.internal.corp", &segments));
-        assert!(is_env_proxy_bypassed("REGISTRY.LOCAL.NPM", &segments));
-        assert!(is_env_proxy_bypassed("registry.TEST", &segments));
-        assert!(is_env_proxy_bypassed("sub.EXAMPLE", &segments));
-        assert!(is_env_proxy_bypassed("LOCALHOST", &segments));
+    fn test_env_proxy_bypass_npm_case_sensitive_parity() {
+        let segments = parse_env_no_proxy_segments(Some("INTERNAL.CORP, .local.npm"));
+        // Match npm/@npmcli/agent case-sensitive NO_PROXY suffix matching.
+        assert!(!is_env_proxy_bypassed("registry.internal.corp", &segments));
+        assert!(is_env_proxy_bypassed("registry.local.npm", &segments));
+        assert!(is_env_proxy_bypassed("registry.test", &segments));
+        assert!(is_env_proxy_bypassed("sub.example", &segments));
+        assert!(is_env_proxy_bypassed("localhost", &segments));
         assert!(!is_env_proxy_bypassed("registry.npmjs.org", &segments));
     }
 }

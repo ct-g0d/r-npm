@@ -41,57 +41,58 @@ fn conflicting_version_cycle_terminates_cleanly_without_oom() {
         ..Default::default()
     };
 
-    let graph = resolve_dependency_graph(&manifest, &provider, &options)
-        .expect("conflicting-version cycle must terminate cleanly without OOM or panic");
-
-    // Must contain root + A@1, B@1, A@2, B@2 (bounded finite graph, no infinite nesting).
+    let err = resolve_dependency_graph(&manifest, &provider, &options)
+        .expect_err("unsatisfiable shadowed conflicting-version cycle must return CycleDetected");
     assert!(
-        graph.nodes.len() <= 8,
-        "expected bounded graph, got {} nodes: {:?}",
-        graph.nodes.len(),
-        graph.nodes.keys().collect::<Vec<_>>()
-    );
-    assert_eq!(graph.nodes["node_modules/pkg-a"].version, "1.0.0");
-    assert_eq!(graph.nodes["node_modules/pkg-b"].version, "1.0.0");
-    assert_eq!(
-        graph.nodes["node_modules/pkg-b/node_modules/pkg-a"].version,
-        "2.0.0"
-    );
-    assert_eq!(
-        graph.nodes["node_modules/pkg-b/node_modules/pkg-b"].version,
-        "2.0.0"
+        matches!(err, rnpm_solver::SolverError::CycleDetected(_)),
+        "expected CycleDetected under Hoisted strategy, got: {err:?}"
     );
 
-    // Under Nested placement strategy, A@1 -> B@1 -> A@2 -> B@2 -> A@1 would nest infinitely
-    // without the exact-version ancestor cycle guard. Verify it terminates cleanly with 5 nodes.
+    // Under Nested placement strategy, A@1 -> B@1 -> A@2 -> B@2 -> A@1 is also shadowed
+    // (pkg-b@2 resolves nearer pkg-a@2 before ancestor pkg-a@1) and must return CycleDetected.
     let nested_options = ResolverOptions {
         platform: Platform::new("linux", "x64"),
         install_strategy: rnpm_solver::hoisting::PlacementStrategy::Nested,
         ..Default::default()
     };
-    let nested_graph = resolve_dependency_graph(&manifest, &provider, &nested_options)
-        .expect("conflicting-version cycle under Nested strategy must terminate cleanly");
-    assert_eq!(
-        nested_graph.nodes.len(),
-        5,
-        "expected 5 nodes (root + A@1 + B@1 + A@2 + B@2), got {:?}",
-        nested_graph.nodes.keys().collect::<Vec<_>>()
+    let nested_err = resolve_dependency_graph(&manifest, &provider, &nested_options)
+        .expect_err("unsatisfiable shadowed cycle under Nested strategy must return CycleDetected");
+    assert!(
+        matches!(nested_err, rnpm_solver::SolverError::CycleDetected(_)),
+        "expected CycleDetected under Nested strategy, got: {nested_err:?}"
     );
-    assert_eq!(nested_graph.nodes["node_modules/pkg-a"].version, "1.0.0");
-    assert_eq!(
-        nested_graph.nodes["node_modules/pkg-a/node_modules/pkg-b"].version,
-        "1.0.0"
-    );
-    assert_eq!(
-        nested_graph.nodes["node_modules/pkg-a/node_modules/pkg-b/node_modules/pkg-a"].version,
-        "2.0.0"
-    );
-    assert_eq!(
-        nested_graph.nodes
-            ["node_modules/pkg-a/node_modules/pkg-b/node_modules/pkg-a/node_modules/pkg-b"]
-            .version,
-        "2.0.0"
-    );
+
+    // By contrast, a non-shadowed cycle (A@1 -> B@1 -> A@1) has a Node-visible matching ancestor
+    // and resolves cleanly in both Hoisted and Nested strategies.
+    let mut visible_provider = InMemoryPackageProvider::new();
+    visible_provider.add_version("pkg-a", "1.0.0", |v| {
+        v.dependencies.insert("pkg-b".into(), "1.0.0".into());
+    });
+    visible_provider.add_version("pkg-b", "1.0.0", |v| {
+        v.dependencies.insert("pkg-a".into(), "1.0.0".into());
+    });
+    for strat in [
+        rnpm_solver::hoisting::PlacementStrategy::Hoisted,
+        rnpm_solver::hoisting::PlacementStrategy::Nested,
+    ] {
+        let opts = ResolverOptions {
+            platform: Platform::new("linux", "x64"),
+            install_strategy: strat,
+            ..Default::default()
+        };
+        let g = resolve_dependency_graph(&manifest, &visible_provider, &opts)
+            .expect("visible cycle A@1 -> B@1 -> A@1 must resolve cleanly");
+        let b_loc = g
+            .nodes
+            .values()
+            .find(|n| n.name == "pkg-b")
+            .expect("pkg-b placed")
+            .location
+            .clone();
+        let resolved_a = rnpm_solver::hoisting::find_visible_node(&g, &b_loc, "pkg-a")
+            .expect("pkg-a must be visible from pkg-b in Node lookup");
+        assert_eq!(resolved_a.version, "1.0.0");
+    }
 }
 
 #[test]

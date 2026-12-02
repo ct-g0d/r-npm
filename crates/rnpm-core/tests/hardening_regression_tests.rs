@@ -121,7 +121,7 @@ fn workspace_pathological_glob_no_exponential_backtracking() {
 }
 
 #[test]
-fn workspace_deep_directory_traversal_bounded() {
+fn workspace_deep_directory_traversal_iterative_no_stack_overflow() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cur = tmp.path().to_path_buf();
     for i in 0..72 {
@@ -130,9 +130,9 @@ fn workspace_deep_directory_traversal_bounded() {
     std::fs::create_dir_all(&cur).unwrap();
     std::fs::write(cur.join("package.json"), r#"{"name":"deep-pkg"}"#).unwrap();
 
-    // Must complete cleanly without stack overflow; depth > 64 is bounded.
+    // Must complete cleanly without stack overflow and still discover valid deep packages.
     let res = match_glob_patterns(tmp.path(), &["**".to_string()]).unwrap();
-    assert!(res.is_empty());
+    assert_eq!(res, vec![cur]);
 }
 
 #[test]

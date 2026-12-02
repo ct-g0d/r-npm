@@ -10,8 +10,6 @@ use crate::fast_hash::FxHashSet;
 use crate::manifest::Manifest;
 use crate::to_posix_path;
 
-const MAX_WORKSPACE_TRAVERSAL_DEPTH: usize = 64;
-
 /// Discovered workspace package member in a monorepo.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceMember {
@@ -153,7 +151,7 @@ pub fn match_glob_patterns(
 
             let mut pattern_results = FxHashSet::default();
             let mut visited = FxHashSet::default();
-            traverse_segments(root_dir, segments, 0, &mut pattern_results, &mut visited)?;
+            traverse_segments(root_dir, segments, &mut pattern_results, &mut visited)?;
 
             let mut sorted_matches: Vec<PathBuf> = pattern_results.into_iter().collect();
             sorted_matches.sort();
@@ -224,85 +222,84 @@ pub fn match_glob_patterns(
 }
 
 fn traverse_segments(
-    current: &Path,
+    start: &Path,
     segments: &[&str],
-    depth: usize,
     results: &mut FxHashSet<PathBuf>,
     visited: &mut FxHashSet<(PathBuf, usize)>,
 ) -> std::io::Result<()> {
-    if depth > MAX_WORKSPACE_TRAVERSAL_DEPTH {
-        return Ok(());
-    }
-    if !visited.insert((current.to_path_buf(), segments.len())) {
-        return Ok(());
-    }
-
-    if segments.is_empty() {
-        if current.join("package.json").is_file() {
-            results.insert(current.to_path_buf());
+    let mut stack: Vec<(PathBuf, usize)> = vec![(start.to_path_buf(), 0)];
+    while let Some((current, seg_idx)) = stack.pop() {
+        let remaining_len = segments.len() - seg_idx;
+        if !visited.insert((current.clone(), remaining_len)) {
+            continue;
         }
-        return Ok(());
-    }
 
-    let segment = segments[0];
-    let remaining = &segments[1..];
-
-    if segment == "**" {
-        // Option 1: ** matches 0 directory levels
-        traverse_segments(current, remaining, depth + 1, results, visited)?;
-
-        // Option 2: ** matches 1 or more directory levels
-        if current.is_dir() {
-            for entry in fs::read_dir(current)? {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
-                if file_type.is_dir() {
-                    let file_name = entry.file_name();
-                    let name_str = file_name.to_string_lossy();
-                    if should_skip_dir(&name_str) {
-                        continue;
-                    }
-                    let child_path = entry.path();
-                    traverse_segments(&child_path, segments, depth + 1, results, visited)?;
-                }
+        if seg_idx >= segments.len() {
+            if current.join("package.json").is_file() {
+                results.insert(current);
             }
+            continue;
         }
-    } else if segment == "*" {
-        if current.is_dir() {
-            for entry in fs::read_dir(current)? {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
-                if file_type.is_dir() {
-                    let file_name = entry.file_name();
-                    let name_str = file_name.to_string_lossy();
-                    if should_skip_dir(&name_str) {
-                        continue;
-                    }
-                    traverse_segments(&entry.path(), remaining, depth + 1, results, visited)?;
-                }
-            }
-        }
-    } else if segment.contains('*') || segment.contains('?') {
-        if current.is_dir() {
-            for entry in fs::read_dir(current)? {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
-                if file_type.is_dir() {
-                    let file_name = entry.file_name();
-                    let name_str = file_name.to_string_lossy();
-                    if should_skip_dir(&name_str) {
-                        continue;
-                    }
-                    if wildcard_match(segment, &name_str) {
-                        traverse_segments(&entry.path(), remaining, depth + 1, results, visited)?;
+
+        let segment = segments[seg_idx];
+        let next_idx = seg_idx + 1;
+
+        if segment == "**" {
+            // Option 2 (pushed first so Option 1 runs first, matching prior DFS order):
+            // ** matches 1 or more directory levels.
+            if current.is_dir() {
+                for entry in fs::read_dir(&current)? {
+                    let entry = entry?;
+                    let file_type = entry.file_type()?;
+                    if file_type.is_dir() {
+                        let file_name = entry.file_name();
+                        let name_str = file_name.to_string_lossy();
+                        if should_skip_dir(&name_str) {
+                            continue;
+                        }
+                        stack.push((entry.path(), seg_idx));
                     }
                 }
             }
-        }
-    } else {
-        let child = current.join(segment);
-        if child.is_dir() {
-            traverse_segments(&child, remaining, depth + 1, results, visited)?;
+            // Option 1: ** matches 0 directory levels.
+            stack.push((current, next_idx));
+        } else if segment == "*" {
+            if current.is_dir() {
+                for entry in fs::read_dir(&current)? {
+                    let entry = entry?;
+                    let file_type = entry.file_type()?;
+                    if file_type.is_dir() {
+                        let file_name = entry.file_name();
+                        let name_str = file_name.to_string_lossy();
+                        if should_skip_dir(&name_str) {
+                            continue;
+                        }
+                        stack.push((entry.path(), next_idx));
+                    }
+                }
+            }
+        } else if segment.contains('*') || segment.contains('?') {
+            if current.is_dir() {
+                for entry in fs::read_dir(&current)? {
+                    let entry = entry?;
+                    let file_type = entry.file_type()?;
+                    if file_type.is_dir() {
+                        let file_name = entry.file_name();
+                        let name_str = file_name.to_string_lossy();
+                        if should_skip_dir(&name_str) {
+                            continue;
+                        }
+                        if wildcard_match(segment, &name_str) {
+                            stack.push((entry.path(), next_idx));
+                        }
+                    }
+                }
+            }
+        } else {
+            let child = current.join(segment);
+            if child.is_dir() {
+                stack.push((child, next_idx));
+            }
         }
     }
 
