@@ -91,7 +91,19 @@ pub mod process_guard {
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
     const TH32CS_SNAPTHREAD: DWORD = 0x0000_0004;
     const THREAD_SUSPEND_RESUME: DWORD = 0x0002;
+    const PROCESS_QUERY_INFORMATION: DWORD = 0x0400;
+    const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+    const STILL_ACTIVE: DWORD = 259;
     const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+
+    type NtGetNextThreadFn = unsafe extern "system" fn(
+        process_handle: HANDLE,
+        thread_handle: HANDLE,
+        desired_access: DWORD,
+        handle_attributes: u32,
+        flags: u32,
+        new_thread_handle: *mut HANDLE,
+    ) -> i32;
 
     extern "system" {
         fn CreateJobObjectW(lpJobAttributes: *const std::ffi::c_void, lpName: *const u16)
@@ -110,6 +122,17 @@ pub mod process_guard {
         fn Thread32Next(hSnapshot: HANDLE, lpte: *mut THREADENTRY32) -> BOOL;
         fn OpenThread(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwThreadId: DWORD) -> HANDLE;
         fn ResumeThread(hThread: HANDLE) -> DWORD;
+        fn OpenProcess(
+            dwDesiredAccess: DWORD,
+            bInheritHandle: BOOL,
+            dwProcessId: DWORD,
+        ) -> HANDLE;
+        fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
+        fn GetModuleHandleW(lpModuleName: *const u16) -> HANDLE;
+        fn GetProcAddress(
+            hModule: HANDLE,
+            lpProcName: *const std::ffi::c_char,
+        ) -> *const std::ffi::c_void;
         fn GetConsoleWindow() -> HANDLE;
     }
 
@@ -205,19 +228,108 @@ pub mod process_guard {
         }
     }
 
-    /// Resumes all threads belonging to a process spawned with `CREATE_SUSPENDED`.
-    pub fn resume_process_threads(pid: u32) -> std::io::Result<()> {
-        struct HandleGuard(HANDLE);
-        impl Drop for HandleGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                    unsafe {
-                        CloseHandle(self.0);
-                    }
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
                 }
             }
         }
+    }
 
+    fn nt_get_next_thread_fn() -> Option<NtGetNextThreadFn> {
+        static FN: std::sync::OnceLock<Option<NtGetNextThreadFn>> = std::sync::OnceLock::new();
+        *FN.get_or_init(|| {
+            const NTDLL_UTF16: [u16; 10] = [
+                b'n' as u16,
+                b't' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            unsafe {
+                let ntdll = GetModuleHandleW(NTDLL_UTF16.as_ptr());
+                if ntdll.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(ntdll, c"NtGetNextThread".as_ptr());
+                if proc.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*const std::ffi::c_void, NtGetNextThreadFn>(proc))
+                }
+            }
+        })
+    }
+
+    /// Resumes all threads of a process directly via `NtGetNextThread(process_handle, ...)`,
+    /// avoiding a system-wide `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)`.
+    /// Returns `Ok(true)` if threads were resumed, `Ok(false)` if the fast path is
+    /// unavailable/inapplicable and the caller should fall back to toolhelp enumeration.
+    fn resume_threads_via_nt(process_handle: HANDLE) -> std::io::Result<bool> {
+        if process_handle.is_null() || process_handle == INVALID_HANDLE_VALUE {
+            return Ok(false);
+        }
+        let Some(nt_get_next_thread) = nt_get_next_thread_fn() else {
+            return Ok(false);
+        };
+
+        const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
+        let mut current = HandleGuard(std::ptr::null_mut());
+        let mut resumed_any = false;
+        let mut first_err: Option<std::io::Error> = None;
+
+        loop {
+            let mut next: HANDLE = std::ptr::null_mut();
+            let status = unsafe {
+                nt_get_next_thread(
+                    process_handle,
+                    current.0,
+                    THREAD_SUSPEND_RESUME,
+                    0,
+                    0,
+                    &mut next,
+                )
+            };
+            if status == STATUS_NO_MORE_ENTRIES {
+                break;
+            }
+            if status < 0 || next.is_null() {
+                if !resumed_any {
+                    return Ok(false);
+                }
+                if first_err.is_none() {
+                    first_err = Some(std::io::Error::from_raw_os_error(status));
+                }
+                break;
+            }
+            let next_guard = HandleGuard(next);
+            let prev_suspend_count = unsafe { ResumeThread(next_guard.0) };
+            if prev_suspend_count == u32::MAX {
+                if first_err.is_none() {
+                    first_err = Some(std::io::Error::last_os_error());
+                }
+            } else {
+                resumed_any = true;
+            }
+            current = next_guard;
+        }
+
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(resumed_any)
+        }
+    }
+
+    fn resume_process_threads_snapshot(pid: u32) -> std::io::Result<()> {
         const ERROR_NO_MORE_FILES: i32 = 18;
         const ERROR_BAD_LENGTH: i32 = 24;
 
@@ -295,20 +407,32 @@ pub mod process_guard {
         }
     }
 
+    /// Resumes all threads belonging to a process spawned with `CREATE_SUSPENDED`,
+    /// using the already-open child process handle to avoid a system-wide thread snapshot.
+    pub fn resume_process_threads_by_handle(
+        process_handle: RawHandle,
+        pid: u32,
+    ) -> std::io::Result<()> {
+        if resume_threads_via_nt(process_handle as HANDLE)? {
+            return Ok(());
+        }
+        resume_process_threads_snapshot(pid)
+    }
+
+    /// Resumes all threads belonging to a process spawned with `CREATE_SUSPENDED`.
+    pub fn resume_process_threads(pid: u32) -> std::io::Result<()> {
+        let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
+        if !proc_handle.is_null() {
+            let _guard = HandleGuard(proc_handle);
+            if resume_threads_via_nt(proc_handle)? {
+                return Ok(());
+            }
+        }
+        resume_process_threads_snapshot(pid)
+    }
+
     pub fn is_process_running(pid: u32) -> bool {
         unsafe {
-            extern "system" {
-                fn OpenProcess(
-                    dwDesiredAccess: u32,
-                    bInheritHandle: i32,
-                    dwProcessId: u32,
-                ) -> *mut std::ffi::c_void;
-                fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32)
-                    -> i32;
-                fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
-            }
-            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-            const STILL_ACTIVE: u32 = 259;
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
                 return false;
@@ -1286,16 +1410,28 @@ pub fn node_executable() -> Option<PathBuf> {
     static NODE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     NODE.get_or_init(|| {
         let exts: Vec<String> = if cfg!(windows) {
-            std::env::var("PATHEXT")
+            let filtered: Vec<String> = std::env::var("PATHEXT")
                 .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
                 .split(';')
-                .filter(|e| !e.is_empty())
+                .map(str::trim)
+                .filter(|e| {
+                    e.eq_ignore_ascii_case(".exe")
+                        || e.eq_ignore_ascii_case(".cmd")
+                        || e.eq_ignore_ascii_case(".bat")
+                        || e.eq_ignore_ascii_case(".com")
+                })
                 .map(str::to_string)
-                .collect()
+                .collect();
+            if filtered.is_empty() {
+                vec![".EXE".into(), ".CMD".into(), ".BAT".into(), ".COM".into()]
+            } else {
+                filtered
+            }
         } else {
             vec![String::new()]
         };
         std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| exts.iter().map(move |e| dir.join(format!("node{e}"))))
             .find(|p| p.is_file())
             .map(|p| {
@@ -2295,12 +2431,6 @@ impl ScriptBaseEnv {
             }
         }
 
-        if let Some(ua) = env.get_mut("npm_config_user_agent") {
-            *ua = scrub_text(ua);
-        } else {
-            env.insert("npm_config_user_agent".to_string(), npm_user_agent());
-        }
-
         // Single pass over config layers instead of walking config twice.
         if !config.layers.is_empty() {
             let mut winning = std::collections::BTreeMap::new();
@@ -2353,6 +2483,12 @@ impl ScriptBaseEnv {
             }
         }
 
+        if let Some(ua) = env.get_mut("npm_config_user_agent") {
+            *ua = scrub_text(ua);
+        } else {
+            env.insert("npm_config_user_agent".to_string(), npm_user_agent());
+        }
+
         let global_prefix = config
             .get("prefix")
             .map(PathBuf::from)
@@ -2361,9 +2497,13 @@ impl ScriptBaseEnv {
             .or_insert_with(|| global_prefix.to_string_lossy().into_owned());
         env.entry("npm_config_local_prefix".into())
             .or_insert_with(|| project_root.to_string_lossy().into_owned());
-        if let Some(gyp) = find_node_gyp(project_root, project_root, config, None) {
-            env.entry("npm_config_node_gyp".into())
-                .or_insert_with(|| gyp.to_string_lossy().into_owned());
+        if !env.contains_key("npm_config_node_gyp") {
+            if let Some(gyp) = find_node_gyp(project_root, project_root, config, None) {
+                env.insert(
+                    "npm_config_node_gyp".into(),
+                    gyp.to_string_lossy().into_owned(),
+                );
+            }
         }
         env.entry("npm_config_npm_version".into())
             .or_insert_with(|| NPM_VERSION.into());
@@ -3000,14 +3140,28 @@ fn resolve_executable_in_env(
                     return Some(node_path.clone());
                 }
             }
-            // Avoid probing unrelated PATH directories when searching specifically for node.exe
-            // before reaching the directory where node.exe lives unless .exe/.cmd/.bat could exist.
+            // Avoid probing non-executable PATHEXT extensions (.VBS/.JS/.MSC/etc.) across
+            // every PATH directory when resolving `node` or `node.exe`.
             if prog.eq_ignore_ascii_case("node.exe") {
-                if search_dir.join("node.exe").is_file() {
-                    return Some(search_dir.join("node.exe"));
+                let p = search_dir.join("node.exe");
+                if p.is_file() {
+                    return Some(p);
                 }
                 continue;
             }
+            for ext in &exts {
+                if ext.eq_ignore_ascii_case(".exe")
+                    || ext.eq_ignore_ascii_case(".cmd")
+                    || ext.eq_ignore_ascii_case(".bat")
+                    || ext.eq_ignore_ascii_case(".com")
+                {
+                    let candidate = search_dir.join(format!("{prog}{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+            continue;
         }
         if let Some(found) = probe_dir(&search_dir, prog) {
             return Some(found);
@@ -3251,7 +3405,7 @@ pub(crate) fn spawn_contained_command_with_guard(
         );
     }
 
-    if let Err(err) = process_guard::resume_process_threads(child.id()) {
+    if let Err(err) = process_guard::resume_process_threads_by_handle(child.as_raw_handle(), child.id()) {
         let pid = child.id();
         let _ = guard.terminate(1);
         let _ = child.kill();

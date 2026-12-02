@@ -2495,19 +2495,33 @@ pub(crate) fn execute_run_with_config(
         }
     };
     let current_dir = target_dir;
-    let manifest_path = current_dir.join("package.json");
-    if !manifest_path.exists() {
-        return Err(anyhow::anyhow!(
-            "package.json not found in {}",
-            current_dir.display()
-        ));
-    }
-
-    let manifest = Manifest::from_file(&manifest_path)?;
-
+    let has_filter = !workspace.is_empty() || !filter.is_empty() || !scope.is_empty();
     let script = match script {
+        Some(s) if !workspaces && !has_filter => {
+            return execute_run_sync_with_config(
+                current_dir,
+                s,
+                args,
+                if_present,
+                ignore_scripts,
+                foreground_scripts,
+                strict_sandbox,
+                config,
+            );
+        }
         Some(s) => s,
         None => {
+            let manifest_path = current_dir.join("package.json");
+            let raw_bytes = match std::fs::read(&manifest_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    return Err(anyhow::anyhow!(
+                        "package.json not found in {}",
+                        current_dir.display()
+                    ));
+                }
+            };
+            let manifest = Manifest::from_slice(&raw_bytes)?;
             if manifest.scripts.is_empty() {
                 return Ok(());
             }
@@ -2554,7 +2568,18 @@ pub(crate) fn execute_run_with_config(
         }
     };
 
-    let has_filter = !workspace.is_empty() || !filter.is_empty() || !scope.is_empty();
+    let manifest_path = current_dir.join("package.json");
+    let raw_bytes = match std::fs::read(&manifest_path) {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(anyhow::anyhow!(
+                "package.json not found in {}",
+                current_dir.display()
+            ));
+        }
+    };
+    let _manifest = Manifest::from_slice(&raw_bytes)?;
+
     if workspaces || has_filter {
         // Fail before any member runs, not as one member's script failure.
         enforce_run_dev_engines_once_with_config(&current_dir, config)?;
@@ -8677,14 +8702,17 @@ fn execute_run_sync_with_config(
 
         let mut hook_env = base_env
             .get_or_insert_with(|| {
-                let cfg_env = lifecycle_config_env_from_config(&current_dir, config);
+                let mut init_cwd_only = std::collections::HashMap::with_capacity(1);
+                if let Ok(cwd) = std::env::current_dir() {
+                    init_cwd_only.insert("INIT_CWD".into(), cwd.to_string_lossy().into_owned());
+                }
                 rnpm_lifecycle::precompute_lifecycle_env_with_manifest(
                     &current_dir,
                     &current_dir,
                     manifest.name.as_deref().unwrap_or(""),
                     manifest.version.as_deref(),
                     config,
-                    Some(&cfg_env),
+                    Some(&init_cwd_only),
                     Some(&manifest),
                 )
             })
@@ -10528,6 +10556,96 @@ fn try_parse_fast_command_with_overrides(
             }
             Some((Cli { command }, overrides))
         }
+        "run" | "run-script" | "rum" | "urn" => {
+            let mut script: Option<String> = None;
+            let mut script_args = Vec::new();
+            let mut workspaces = false;
+            let mut workspace = Vec::new();
+            let mut filter = Vec::new();
+            let mut scope = Vec::new();
+            let mut if_present = false;
+            let mut ignore_scripts = false;
+            let mut foreground_scripts = false;
+            let mut strict_sandbox = false;
+            let mut workspace_root = false;
+            let mut in_dashdash = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let tok = rest[i].as_str();
+                if in_dashdash {
+                    script_args.push(rest[i].clone());
+                } else if tok == "--" {
+                    script.as_ref()?;
+                    in_dashdash = true;
+                } else if tok == "--workspaces" {
+                    workspaces = true;
+                } else if let Some(val) = tok.strip_prefix("--workspace=") {
+                    workspace.push(val.to_string());
+                } else if tok == "-w" || tok == "--workspace" {
+                    i += 1;
+                    let val = rest.get(i)?;
+                    if val.starts_with('-') {
+                        return None;
+                    }
+                    workspace.push(val.clone());
+                } else if let Some(val) = tok.strip_prefix("--filter=") {
+                    filter.push(val.to_string());
+                } else if tok == "--filter" {
+                    i += 1;
+                    let val = rest.get(i)?;
+                    if val.starts_with('-') {
+                        return None;
+                    }
+                    filter.push(val.clone());
+                } else if let Some(val) = tok.strip_prefix("--scope=") {
+                    scope.push(val.to_string());
+                } else if tok == "--scope" {
+                    i += 1;
+                    let val = rest.get(i)?;
+                    if val.starts_with('-') {
+                        return None;
+                    }
+                    scope.push(val.clone());
+                } else if tok == "--if-present" {
+                    if_present = true;
+                } else if tok == "--ignore-scripts" {
+                    ignore_scripts = true;
+                } else if tok == "--foreground-scripts" {
+                    foreground_scripts = true;
+                } else if tok == "--strict-sandbox" {
+                    strict_sandbox = true;
+                } else if tok == "--workspace-root" || tok == "--include-workspace-root" {
+                    workspace_root = true;
+                } else if tok == "-s" || tok == "--silent" {
+                    overrides.insert("loglevel".to_string(), "silent".to_string());
+                } else if tok.starts_with('-') {
+                    return None;
+                } else if script.is_none() {
+                    script = Some(rest[i].clone());
+                } else {
+                    script_args.push(rest[i].clone());
+                }
+                i += 1;
+            }
+            Some((
+                Cli {
+                    command: Commands::Run {
+                        script,
+                        args: script_args,
+                        workspaces,
+                        workspace,
+                        filter,
+                        scope,
+                        if_present,
+                        ignore_scripts,
+                        foreground_scripts,
+                        strict_sandbox,
+                        workspace_root,
+                    },
+                },
+                overrides,
+            ))
+        }
         "test" | "tst" | "t" | "start" | "stop" | "restart" => {
             let mut script_args = Vec::new();
             let mut workspaces = false;
@@ -10902,8 +11020,9 @@ fn main() {
         ambient_config = Some(cfg);
     }
 
-    // Ultra-fast path for standard `rnpm run <script>` without clap AST building
-    if filtered_args.get(1).map(|s| s.as_str()) == Some("run")
+    // Ultra-fast fallback for `rnpm run <script>` with unrecognized forwarded flags (without `--`)
+    if fast_cli_opt.is_none()
+        && filtered_args.get(1).map(|s| s.as_str()) == Some("run")
         && !filtered_args
             .iter()
             .take_while(|a| a.as_str() != "--")
@@ -11612,6 +11731,75 @@ mod list_depth_tests {
         assert_eq!(parse_list_depth("0"), Ok(0));
         assert_eq!(parse_list_depth("3"), Ok(3));
         assert!(parse_list_depth("not-a-number").is_err());
+    }
+}
+
+#[cfg(test)]
+mod run_fast_parse_tests {
+    use super::{try_parse_fast_command_with_overrides, Commands};
+
+    fn parse(args: &[&str]) -> Option<(Commands, std::collections::BTreeMap<String, String>)> {
+        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        try_parse_fast_command_with_overrides(&owned).map(|(cli, ov)| (cli.command, ov))
+    }
+
+    #[test]
+    fn fast_parses_run_list_and_aliases() {
+        for alias in ["run", "run-script", "rum", "urn"] {
+            let (cmd, ov) = parse(&["rnpm", alias]).expect("bare run list must fast-parse");
+            assert!(ov.is_empty());
+            match cmd {
+                Commands::Run {
+                    script,
+                    args,
+                    workspaces,
+                    workspace,
+                    ..
+                } => {
+                    assert_eq!(script, None);
+                    assert!(args.is_empty());
+                    assert!(!workspaces);
+                    assert!(workspace.is_empty());
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fast_parses_run_script_flags_and_forwarded_args() {
+        let (cmd, ov) = parse(&[
+            "rnpm",
+            "run",
+            "--if-present",
+            "-s",
+            "build",
+            "--",
+            "--watch",
+            "src",
+        ])
+        .expect("run with flags and -- must fast-parse");
+        assert_eq!(ov.get("loglevel").map(String::as_str), Some("silent"));
+        match cmd {
+            Commands::Run {
+                script,
+                args,
+                if_present,
+                ..
+            } => {
+                assert_eq!(script.as_deref(), Some("build"));
+                assert!(if_present);
+                assert_eq!(args, vec!["--watch".to_string(), "src".to_string()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fast_parser_delegates_dashdash_without_script_and_help() {
+        assert!(parse(&["rnpm", "run", "--", "build"]).is_none());
+        assert!(parse(&["rnpm", "run", "--help"]).is_none());
+        assert!(parse(&["rnpm", "run", "build", "--prefix", "/tmp"]).is_none());
     }
 }
 
