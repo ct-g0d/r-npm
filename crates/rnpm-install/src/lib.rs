@@ -6049,7 +6049,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 if loc.is_empty() || node.flags.skipped || node.flags.bundled {
                     continue;
                 }
-                let is_early_local = node.flags.link
+                let is_nm_cycle_link = node.flags.link
+                    && node
+                        .resolved
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("node_modules/"));
+                let is_early_local = (node.flags.link && !is_nm_cycle_link)
                     || node
                         .resolved
                         .as_deref()
@@ -6108,6 +6113,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             && !nm_existed_before;
         let mut lifecycle_nodes: Vec<LifecyclePackageNode> = Vec::new();
         let mut packages_to_download = Vec::new();
+        let mut deferred_nm_links: Vec<(PathBuf, PathBuf)> = Vec::new();
 
         for (loc, node) in &graph.nodes {
             if reify_locations
@@ -6163,6 +6169,14 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
             if node.flags.link {
                 let link_target = loc_base_dir.join(loc);
+                if let Some(res) = node
+                    .resolved
+                    .as_deref()
+                    .filter(|r| r.starts_with("node_modules/"))
+                {
+                    deferred_nm_links.push((link_target, loc_base_dir.join(res)));
+                    continue;
+                }
                 if let Some(parent) = link_target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -7796,6 +7810,25 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             rnpm_fs::materialize_package_links(&all_pending_symlinks)
                 .context("Failed to materialize package links")?;
         }
+        for (link_target, source_path) in &deferred_nm_links {
+            if let Some(parent) = link_target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if link_target.exists() || rnpm_fs::is_junction(link_target).unwrap_or(false) {
+                let _ = rnpm_fs::remove_junction(link_target);
+                if link_target.exists() && !rnpm_fs::is_junction(link_target).unwrap_or(false) {
+                    let _ = rnpm_fs::remove_dir_all_safe(link_target);
+                }
+            }
+            rnpm_fs::create_junction(link_target, source_path).map_err(|e| {
+                anyhow!(
+                    "Failed to link package at '{}' -> '{}': {e}",
+                    link_target.display(),
+                    source_path.display()
+                )
+            })?;
+            packages_installed += 1;
+        }
         extraction_guard.disarm();
 
         // Link all package bins across the tree in shallowest-first order with first-writer-wins
@@ -8927,6 +8960,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let mut packages_to_process: Vec<CiPackage> = Vec::new();
         let stage_non_pack_mutations = !from_scratch && !deferred_incremental_removals.is_empty();
         let mut pending_links: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+        let mut deferred_nm_links: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut pending_packed_dirs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         type PendingGitMaterialization = (PathBuf, PathBuf, String, bool, Option<Vec<String>>);
         let mut pending_git_materializations: Vec<PendingGitMaterialization> = Vec::new();
@@ -8993,6 +9027,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
 
                 if incremental_skip_packages.contains(pkg_key) {
                     packages_installed += 1;
+                } else if target_rel.starts_with("node_modules/") {
+                    deferred_nm_links.push((link_path, target_dir.clone()));
                 } else if stage_non_pack_mutations {
                     pending_links.push((link_path, target_dir.clone(), pkg_key.clone()));
                 } else {
@@ -11625,6 +11661,25 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     }
                 }
             }
+        }
+        for (link_path, target_dir) in &deferred_nm_links {
+            if let Some(parent) = link_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if link_path.exists() || rnpm_fs::is_junction(link_path).unwrap_or(false) {
+                let _ = rnpm_fs::remove_junction(link_path);
+                if link_path.exists() && !rnpm_fs::is_junction(link_path).unwrap_or(false) {
+                    let _ = rnpm_fs::remove_dir_all_safe(link_path);
+                }
+            }
+            rnpm_fs::junction::create_directory_link(link_path, target_dir).map_err(|e| {
+                anyhow!(
+                    "Failed to link package at '{}' -> '{}': {e}",
+                    link_path.display(),
+                    target_dir.display()
+                )
+            })?;
+            packages_installed += 1;
         }
         extraction_guard.disarm();
 
@@ -14570,6 +14625,36 @@ fn is_trusted_link_target(
                                 return true;
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. In-tree cycle-closing link from a nested `node_modules/` slot to an existing non-link
+    //    `node_modules/` package entry for the same package inside `project_dir`.
+    if pkg_key.contains("/node_modules/")
+        && target_rel.starts_with("node_modules/")
+        && !target_rel.contains("..")
+        && cleaned_target.starts_with(&clean_proj)
+        && has_no_symlink_components(&clean_proj, &cleaned_target, true)
+    {
+        let link_install_name = pkg_key.rsplit_once("node_modules/").map(|(_, n)| n);
+        let target_install_name = target_rel.rsplit_once("node_modules/").map(|(_, n)| n);
+        if let (Some(link_name), Some(target_pkg)) =
+            (link_install_name, lockfile.packages.get(target_rel))
+        {
+            let target_matches_name = target_pkg.name.as_deref() == Some(link_name)
+                || target_install_name == Some(link_name);
+            if target_pkg.link != Some(true) && target_matches_name {
+                if let Ok(canon_proj) = clean_proj.canonicalize() {
+                    let canon_ok = match target_dir.canonicalize() {
+                        Ok(ct) => ct.starts_with(&canon_proj),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                        Err(_) => false,
+                    };
+                    if canon_ok {
+                        return true;
                     }
                 }
             }
