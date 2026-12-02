@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use data_encoding::BASE64;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use rnpm_install::fast_path::{resolve_fast_noop_stamp_path, try_pre_installer_hot_noop_sync};
 use rnpm_install::trash::{
     cleanup_leftover_store_staging, fast_trash_delete, fast_trash_wipe_dir,
     wait_all_trash_deletions,
@@ -585,4 +586,280 @@ async fn test_partial_warm_pack_store_and_corrupt_pack_fallback_install() {
     assert!(hidden.packages.contains_key("node_modules/corrupt-pack"));
 
     server_handle.abort();
+}
+
+type PackumentVersionSpec<'a> = (&'a str, &'a str, Option<(&'a str, &'a str)>);
+
+fn packument_with_deps(
+    name: &str,
+    base_url: &str,
+    versions: &[PackumentVersionSpec<'_>],
+) -> Vec<u8> {
+    let mut ver_map = serde_json::Map::new();
+    let mut latest = "";
+    for &(ver, integrity, dep_opt) in versions {
+        latest = ver;
+        let mut obj = serde_json::json!({
+            "name": name,
+            "version": ver,
+            "dist": {
+                "tarball": format!("{base_url}/{name}/-/{name}-{ver}.tgz"),
+                "integrity": integrity
+            }
+        });
+        if let Some((dep_name, dep_range)) = dep_opt {
+            obj.as_object_mut().unwrap().insert(
+                "dependencies".to_string(),
+                serde_json::json!({ dep_name: dep_range }),
+            );
+        }
+        ver_map.insert(ver.to_string(), obj);
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "name": name,
+        "dist-tags": { "latest": latest },
+        "versions": ver_map
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_deferred_replace_parent_preserves_nested_child_across_warm_and_missing() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    let store_dir = tmp.path().join("store-v1");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let routes = Arc::new(Mutex::new(HashMap::new()));
+    let (base_url, server_handle) = start_mock_registry(Arc::clone(&routes)).await;
+
+    let (parent_v1_tgz, parent_v1_sri) = build_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"parent-pkg","version":"1.0.0","dependencies":{"child-pkg":"1.0.0"}}"#,
+            0o644,
+        ),
+        ("old-parent.txt", b"stale-parent-v1", 0o644),
+    ]);
+    let (parent_v2_tgz, parent_v2_sri) = build_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"parent-pkg","version":"2.0.0","dependencies":{"child-pkg":"1.1.0"}}"#,
+            0o644,
+        ),
+        ("new-parent.txt", b"fresh-parent-v2", 0o644),
+    ]);
+    let (parent_v3_tgz, parent_v3_sri) = build_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"parent-pkg","version":"3.0.0","dependencies":{"child-pkg":"1.2.0"}}"#,
+            0o644,
+        ),
+        ("v3-parent.txt", b"fresh-parent-v3", 0o644),
+    ]);
+
+    let (child_v1_tgz, child_v1_sri) = build_tarball(&[(
+        "package.json",
+        br#"{"name":"child-pkg","version":"1.0.0"}"#,
+        0o644,
+    )]);
+    let (child_v11_tgz, child_v11_sri) = build_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"child-pkg","version":"1.1.0"}"#,
+            0o644,
+        ),
+        ("child-11.txt", b"ok", 0o644),
+    ]);
+    let (child_v12_tgz, child_v12_sri) = build_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"child-pkg","version":"1.2.0"}"#,
+            0o644,
+        ),
+        ("child-12.txt", b"ok", 0o644),
+    ]);
+    let (child_root_tgz, child_root_sri) = build_tarball(&[(
+        "package.json",
+        br#"{"name":"child-pkg","version":"2.0.0"}"#,
+        0o644,
+    )]);
+
+    {
+        let mut map = routes.lock().unwrap();
+        map.insert(
+            "/parent-pkg".to_string(),
+            MockRoute::Json(packument_with_deps(
+                "parent-pkg",
+                &base_url,
+                &[
+                    ("1.0.0", &parent_v1_sri, Some(("child-pkg", "1.0.0"))),
+                    ("2.0.0", &parent_v2_sri, Some(("child-pkg", "1.1.0"))),
+                    ("3.0.0", &parent_v3_sri, Some(("child-pkg", "1.2.0"))),
+                ],
+            )),
+        );
+        map.insert(
+            "/parent-pkg/-/parent-pkg-1.0.0.tgz".to_string(),
+            MockRoute::Tarball(parent_v1_tgz),
+        );
+        map.insert(
+            "/parent-pkg/-/parent-pkg-2.0.0.tgz".to_string(),
+            MockRoute::Tarball(parent_v2_tgz),
+        );
+        map.insert(
+            "/parent-pkg/-/parent-pkg-3.0.0.tgz".to_string(),
+            MockRoute::Tarball(parent_v3_tgz),
+        );
+        map.insert(
+            "/child-pkg".to_string(),
+            MockRoute::Json(packument_with_deps(
+                "child-pkg",
+                &base_url,
+                &[
+                    ("1.0.0", &child_v1_sri, None),
+                    ("1.1.0", &child_v11_sri, None),
+                    ("1.2.0", &child_v12_sri, None),
+                    ("2.0.0", &child_root_sri, None),
+                ],
+            )),
+        );
+        map.insert(
+            "/child-pkg/-/child-pkg-1.0.0.tgz".to_string(),
+            MockRoute::Tarball(child_v1_tgz),
+        );
+        map.insert(
+            "/child-pkg/-/child-pkg-1.1.0.tgz".to_string(),
+            MockRoute::Tarball(child_v11_tgz),
+        );
+        map.insert(
+            "/child-pkg/-/child-pkg-1.2.0.tgz".to_string(),
+            MockRoute::Tarball(child_v12_tgz),
+        );
+        map.insert(
+            "/child-pkg/-/child-pkg-2.0.0.tgz".to_string(),
+            MockRoute::Tarball(child_root_tgz),
+        );
+    }
+
+    // 1. Pre-populate PackStore for parent-pkg@2.0.0 only by installing it briefly, then
+    // wipe node_modules & lockfile and install parent@1.0.0 + root child@2.0.0 (forcing child@1.x nested).
+    let mut opts = base_options(&project_dir, &cache_dir, &base_url);
+    opts.store_dir = Some(store_dir.clone());
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"nest-test","version":"1.0.0","dependencies":{"parent-pkg":"2.0.0","child-pkg":"2.0.0"}}"#,
+    )
+    .unwrap();
+    let mut seed_inst = Installer::new(opts.clone()).unwrap();
+    seed_inst.install().await.unwrap();
+    // Purge child@1.1.0 from PackStore so it stays a missing_download while parent@2.0.0 is a warm_hit!
+    seed_inst.pack_store().purge(&child_v11_sri).unwrap();
+    fs::remove_dir_all(project_dir.join("node_modules")).unwrap();
+    let _ = fs::remove_file(project_dir.join("package-lock.json"));
+
+    // 2. Install parent@1.0.0 + child@2.0.0 on disk.
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"nest-test","version":"1.0.0","dependencies":{"parent-pkg":"1.0.0","child-pkg":"2.0.0"}}"#,
+    )
+    .unwrap();
+    Installer::new(opts.clone()).unwrap().install().await.unwrap();
+    assert!(project_dir.join("node_modules/parent-pkg/old-parent.txt").is_file());
+    assert!(project_dir
+        .join("node_modules/parent-pkg/node_modules/child-pkg/package.json")
+        .is_file());
+
+    // 3. Upgrade parent@1.0.0 -> 2.0.0 (warm_hit) and nested child 1.0.0 -> 1.1.0 (missing_download).
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"nest-test","version":"1.0.0","dependencies":{"parent-pkg":"2.0.0","child-pkg":"2.0.0"}}"#,
+    )
+    .unwrap();
+    Installer::new(opts.clone()).unwrap().install().await.unwrap();
+    assert!(
+        !project_dir.join("node_modules/parent-pkg/old-parent.txt").exists(),
+        "replaced parent stale file must be removed"
+    );
+    assert!(project_dir.join("node_modules/parent-pkg/new-parent.txt").is_file());
+    assert!(
+        project_dir
+            .join("node_modules/parent-pkg/node_modules/child-pkg/child-11.txt")
+            .is_file(),
+        "nested child written via missing_downloads must survive warm parent clean_stale_package_dir"
+    );
+
+    // 4. Upgrade parent@2.0.0 -> 3.0.0 (missing_download) and nested child 1.1.0 -> 1.2.0 (missing_download).
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"nest-test","version":"1.0.0","dependencies":{"parent-pkg":"3.0.0","child-pkg":"2.0.0"}}"#,
+    )
+    .unwrap();
+    Installer::new(opts).unwrap().install().await.unwrap();
+    assert!(!project_dir.join("node_modules/parent-pkg/new-parent.txt").exists());
+    assert!(project_dir.join("node_modules/parent-pkg/v3-parent.txt").is_file());
+    assert!(
+        !project_dir
+            .join("node_modules/parent-pkg/node_modules/child-pkg/child-11.txt")
+            .exists(),
+        "nested child stale file must be cleaned on wave replacement"
+    );
+    assert!(
+        project_dir
+            .join("node_modules/parent-pkg/node_modules/child-pkg/child-12.txt")
+            .is_file(),
+        "nested child extracted in deeper wave must survive parent wave cleanup"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_fast_path_stamp_heals_corrupt_stamp_during_sync_noop() {
+    let tmp = tempdir().unwrap();
+    let project_dir = tmp.path().join("project");
+    let cache_dir = tmp.path().join("cache");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let (tgz, _) = build_tarball(&[(
+        "package.json",
+        br#"{"name":"heal-dep","version":"1.0.0"}"#,
+        0o644,
+    )]);
+    let tgz_path = tmp.path().join("heal-dep-1.0.0.tgz");
+    fs::write(&tgz_path, tgz).unwrap();
+
+    fs::write(
+        project_dir.join("package.json"),
+        r#"{"name":"heal-app","version":"1.0.0","dependencies":{"heal-dep":"file:../heal-dep-1.0.0.tgz"}}"#,
+    )
+    .unwrap();
+
+    let mut opts = base_options(&project_dir, &cache_dir, "https://registry.npmjs.org/");
+    opts.offline = true;
+    Installer::new(opts.clone()).unwrap().install().await.unwrap();
+    wait_all_trash_deletions();
+
+    // Pre-installer fast path hits cleanly right after install.
+    assert!(
+        try_pre_installer_hot_noop_sync(&opts).unwrap().is_some(),
+        "initial pre-installer hot noop must hit"
+    );
+
+    // Corrupt sidecar stamp bytes without touching package.json or .package-lock.json.
+    let stamp_path = resolve_fast_noop_stamp_path(&project_dir, Some(&cache_dir));
+    fs::write(&stamp_path, b"RNFNP003-corrupt-bytes").unwrap();
+    assert!(
+        try_pre_installer_hot_noop_sync(&opts).unwrap().is_none(),
+        "corrupt stamp must cause pre-installer miss"
+    );
+
+    // `try_hot_noop_sync` must detect the invalid/corrupt stamp and heal it.
+    let mut inst = Installer::new(opts.clone()).unwrap();
+    assert!(inst.try_hot_noop_sync().unwrap().is_some());
+    assert!(
+        try_pre_installer_hot_noop_sync(&opts).unwrap().is_some(),
+        "sidecar stamp must be healed after try_hot_noop_sync"
+    );
 }

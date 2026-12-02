@@ -368,6 +368,26 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
     options: Option<&InstallOptions>,
     preloaded_root: Option<(&[u8], &Manifest)>,
 ) -> Option<(LockfileV3, Option<Manifest>)> {
+    validate_hidden_lockfile_loaded_inner(project_dir, options, preloaded_root, true)
+}
+
+/// Validates that `node_modules/.package-lock.json` still matches the files and
+/// junctions on disk without invalidating it just because `package.json` or
+/// `package-lock.json` was edited since the last install. Used as the actual
+/// tree baseline for `diff_trees` and `reify_report`.
+pub(crate) fn validate_hidden_lockfile_actual_tree(
+    project_dir: &Path,
+    options: Option<&InstallOptions>,
+) -> Option<LockfileV3> {
+    validate_hidden_lockfile_loaded_inner(project_dir, options, None, false).map(|(l, _)| l)
+}
+
+fn validate_hidden_lockfile_loaded_inner(
+    project_dir: &Path,
+    options: Option<&InstallOptions>,
+    preloaded_root: Option<(&[u8], &Manifest)>,
+    check_root_inputs: bool,
+) -> Option<(LockfileV3, Option<Manifest>)> {
     let node_modules = project_dir.join("node_modules");
     if !node_modules.is_dir() {
         debug!("Hidden lockfile invalid: node_modules directory does not exist");
@@ -406,27 +426,29 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
     }
 
     // Check modification time of root package-lock.json or npm-shrinkwrap.json if present
-    let lockfile_path = project_dir.join("package-lock.json");
-    if let Ok(meta) = std::fs::symlink_metadata(&lockfile_path) {
-        if let Ok(mtime) = meta.modified() {
-            if mtime > hidden_mtime {
-                debug!(
-                    "Hidden lockfile invalid: package-lock.json mtime ({:?}) is newer than hidden lockfile ({:?})",
-                    mtime, hidden_mtime
-                );
-                return None;
+    if check_root_inputs {
+        let lockfile_path = project_dir.join("package-lock.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&lockfile_path) {
+            if let Ok(mtime) = meta.modified() {
+                if mtime > hidden_mtime {
+                    debug!(
+                        "Hidden lockfile invalid: package-lock.json mtime ({:?}) is newer than hidden lockfile ({:?})",
+                        mtime, hidden_mtime
+                    );
+                    return None;
+                }
             }
         }
-    }
-    let shrinkwrap_path = project_dir.join("npm-shrinkwrap.json");
-    if let Ok(meta) = std::fs::symlink_metadata(&shrinkwrap_path) {
-        if let Ok(mtime) = meta.modified() {
-            if mtime > hidden_mtime {
-                debug!(
-                    "Hidden lockfile invalid: npm-shrinkwrap.json mtime ({:?}) is newer than hidden lockfile ({:?})",
-                    mtime, hidden_mtime
-                );
-                return None;
+        let shrinkwrap_path = project_dir.join("npm-shrinkwrap.json");
+        if let Ok(meta) = std::fs::symlink_metadata(&shrinkwrap_path) {
+            if let Ok(mtime) = meta.modified() {
+                if mtime > hidden_mtime {
+                    debug!(
+                        "Hidden lockfile invalid: npm-shrinkwrap.json mtime ({:?}) is newer than hidden lockfile ({:?})",
+                        mtime, hidden_mtime
+                    );
+                    return None;
+                }
             }
         }
     }
@@ -452,40 +474,44 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
     // Platform-skipped lockfile packages (incompatible optional packages and their descendants)
     let platform_skipped = crate::lockfile_platform_skipped_packages(&lockfile, &platform);
 
-    // Verify root package.json if present on disk
-    let pkg_json_path = project_dir.join("package.json");
-    let (root_manifest, root_may_have_overrides) = if let Some((bytes, pre_manifest)) = preloaded_root {
-        if let Ok(meta) = std::fs::symlink_metadata(&pkg_json_path) {
-            if let Ok(mtime) = meta.modified() {
-                if mtime > hidden_mtime {
-                    debug!(
-                        "Hidden lockfile invalid: package.json mtime ({:?}) is newer than hidden lockfile ({:?})",
-                        mtime, hidden_mtime
-                    );
-                    return None;
-                }
-            }
-        }
-        let has_overrides = bytes.windows(9).any(|w| w == b"overrides");
-        (Some(pre_manifest.clone()), has_overrides)
+    // Verify root package.json if present on disk (skipped when validating actual disk tree only)
+    let (root_manifest, root_may_have_overrides) = if !check_root_inputs {
+        (None, false)
     } else {
-        match std::fs::read(&pkg_json_path) {
-            Ok(bytes) => {
-                if let Ok(meta) = std::fs::symlink_metadata(&pkg_json_path) {
-                    if let Ok(mtime) = meta.modified() {
-                        if mtime > hidden_mtime {
-                            debug!(
-                                "Hidden lockfile invalid: package.json mtime ({:?}) is newer than hidden lockfile ({:?})",
-                                mtime, hidden_mtime
-                            );
-                            return None;
-                        }
+        let pkg_json_path = project_dir.join("package.json");
+        if let Some((bytes, pre_manifest)) = preloaded_root {
+            if let Ok(meta) = std::fs::symlink_metadata(&pkg_json_path) {
+                if let Ok(mtime) = meta.modified() {
+                    if mtime > hidden_mtime {
+                        debug!(
+                            "Hidden lockfile invalid: package.json mtime ({:?}) is newer than hidden lockfile ({:?})",
+                            mtime, hidden_mtime
+                        );
+                        return None;
                     }
                 }
-                let has_overrides = bytes.windows(9).any(|w| w == b"overrides");
-                (Manifest::from_slice_readonly(&bytes).ok(), has_overrides)
             }
-            Err(_) => (None, false),
+            let has_overrides = bytes.windows(9).any(|w| w == b"overrides");
+            (Some(pre_manifest.clone()), has_overrides)
+        } else {
+            match std::fs::read(&pkg_json_path) {
+                Ok(bytes) => {
+                    if let Ok(meta) = std::fs::symlink_metadata(&pkg_json_path) {
+                        if let Ok(mtime) = meta.modified() {
+                            if mtime > hidden_mtime {
+                                debug!(
+                                    "Hidden lockfile invalid: package.json mtime ({:?}) is newer than hidden lockfile ({:?})",
+                                    mtime, hidden_mtime
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    let has_overrides = bytes.windows(9).any(|w| w == b"overrides");
+                    (Manifest::from_slice_readonly(&bytes).ok(), has_overrides)
+                }
+                Err(_) => (None, false),
+            }
         }
     };
 
@@ -1676,34 +1702,161 @@ pub(crate) fn fast_path_stamp_is_fresh(project_dir: &Path, options: &InstallOpti
     if !is_pre_installer_eligible(options) {
         return false;
     }
-    let (stamp_path, _) = resolve_fast_noop_stamp_path_inner(
+
+    let mut normalized_opts;
+    let effective_opts: &InstallOptions = if options.config_override.is_some() {
+        options
+    } else {
+        normalized_opts = options.clone();
+        let cfg = if normalized_opts.force_non_root_policy {
+            Config::load(None).unwrap_or_default()
+        } else {
+            Config::load(Some(project_dir)).unwrap_or_default()
+        };
+        normalized_opts.config_override = Some(cfg.clone());
+        if crate::normalize_install_options_with_config(&mut normalized_opts, &cfg).is_err() {
+            return false;
+        }
+        &normalized_opts
+    };
+
+    let (stamp_path, canonical_project_dir) = resolve_fast_noop_stamp_path_inner(
         project_dir,
-        options.cache_dir.as_deref(),
-        options.config_override.as_ref(),
+        effective_opts.cache_dir.as_deref(),
+        effective_opts.config_override.as_ref(),
     );
-    let Ok(stamp_meta) = std::fs::symlink_metadata(&stamp_path) else {
+    let Ok(stamp_bytes) = std::fs::read(&stamp_path) else {
         return false;
     };
-    if !stamp_meta.is_file() || stamp_meta.len() == 0 {
+    let Some(stamp) = FastPathStamp::decode_and_verify(&stamp_bytes) else {
+        return false;
+    };
+
+    if stamp.rnpm_version != env!("CARGO_PKG_VERSION")
+        || stamp.host_os != std::env::consts::OS
+        || stamp.host_arch != std::env::consts::ARCH
+        || stamp.canonical_project_dir != canonical_project_dir
+        || stamp.default_force
+        || stamp.has_dev_engines
+        || stamp.root_has_install_hooks
+        || stamp.has_unsatisfied_peer_deps
+        || stamp.bin_links_enabled != effective_opts.bin_links
+    {
         return false;
     }
-    let Ok(stamp_mtime) = stamp_meta.modified() else {
-        return false;
-    };
-    let hidden_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
-    let Ok(hidden_mtime) = std::fs::symlink_metadata(&hidden_path).and_then(|m| m.modified()) else {
-        return false;
-    };
-    if stamp_mtime < hidden_mtime {
+
+    let expected_cli_fp = effective_opts
+        .cli_flags_fingerprint
+        .unwrap_or_else(|| cli_flags_fingerprint_from_options(effective_opts));
+    if stamp.cli_flags_fp != expected_cli_fp
+        || stamp.env_fingerprint != compute_relevant_env_fingerprint()
+        || stamp.process_cli_fp != compute_process_cli_fingerprint()
+    {
         return false;
     }
-    let pkg_path = project_dir.join("package.json");
-    if let Ok(pkg_mtime) = std::fs::symlink_metadata(&pkg_path).and_then(|m| m.modified()) {
-        if stamp_mtime < pkg_mtime {
+    for (name, expected_val) in &stamp.npmrc_env_vars {
+        if std::env::var(name).ok().as_deref() != expected_val.as_deref() {
             return false;
         }
     }
-    true
+
+    let probe_matches = |probe: &NpmrcProbe| -> bool {
+        let p = Path::new(&probe.path);
+        match &probe.stamp {
+            Some(exp) => verify_file_stamp_meta(p, exp).is_some(),
+            None => std::fs::symlink_metadata(p).is_err(),
+        }
+    };
+    if !stamp.npmrc_probes.iter().all(probe_matches)
+        || !stamp.ancestor_probes.iter().all(probe_matches)
+    {
+        return false;
+    }
+
+    if verify_file_stamp_meta(&project_dir.join("package.json"), &stamp.root_manifest).is_none() {
+        return false;
+    }
+
+    let hidden_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+    let Some(hidden_mtime) = verify_file_stamp_meta(&hidden_path, &stamp.hidden_lock) else {
+        return false;
+    };
+    let node_modules = project_dir.join("node_modules");
+    let Ok(nm_meta) = std::fs::symlink_metadata(&node_modules) else {
+        return false;
+    };
+    if !nm_meta.is_dir() || rnpm_fs::is_reparse_or_symlink_meta(&nm_meta) {
+        return false;
+    }
+    let Ok(nm_mtime) = nm_meta.modified() else {
+        return false;
+    };
+    let Some((nm_secs, nm_nanos)) = system_time_to_pair_opt(nm_mtime) else {
+        return false;
+    };
+    if nm_secs != stamp.nm_dir_mtime_secs
+        || nm_nanos != stamp.nm_dir_mtime_nanos
+        || nm_mtime > hidden_mtime
+    {
+        return false;
+    }
+
+    let shrinkwrap_path = project_dir.join("npm-shrinkwrap.json");
+    let lockfile_path = project_dir.join("package-lock.json");
+    let mut lockfile_version_num = None;
+    match &stamp.shrinkwrap {
+        Some(exp) => {
+            let Some((_, sw_bytes)) = verify_file_stamp(&shrinkwrap_path, exp) else {
+                return false;
+            };
+            lockfile_version_num = std::str::from_utf8(&sw_bytes)
+                .ok()
+                .and_then(crate::detect_lockfile_version);
+        }
+        None => {
+            if std::fs::symlink_metadata(&shrinkwrap_path).is_ok() {
+                return false;
+            }
+        }
+    }
+    match &stamp.package_lock {
+        Some(exp) => {
+            let Some((_, pl_bytes)) = verify_file_stamp(&lockfile_path, exp) else {
+                return false;
+            };
+            if lockfile_version_num.is_none() {
+                lockfile_version_num = std::str::from_utf8(&pl_bytes)
+                    .ok()
+                    .and_then(crate::detect_lockfile_version);
+            }
+        }
+        None => {
+            if std::fs::symlink_metadata(&lockfile_path).is_ok() {
+                return false;
+            }
+        }
+    }
+
+    if stamp.has_workspaces {
+        for ws in &stamp.workspaces {
+            let ws_dir = project_dir.join(&ws.relative_path);
+            let pkg_ok = match &ws.pkg_json {
+                Some(exp) => verify_file_stamp_meta(&ws_dir.join("package.json"), exp).is_some(),
+                None => std::fs::symlink_metadata(ws_dir.join("package.json")).is_err(),
+            };
+            let npmrc_ok = match &ws.npmrc {
+                Some(exp) => verify_file_stamp_meta(&ws_dir.join(".npmrc"), exp).is_some(),
+                None => std::fs::symlink_metadata(ws_dir.join(".npmrc")).is_err(),
+            };
+            if !pkg_ok || !npmrc_ok {
+                return false;
+            }
+        }
+    }
+
+    let current_opts_hash =
+        compute_fast_path_options_config_hash(project_dir, effective_opts, lockfile_version_num);
+    current_opts_hash == stamp.options_config_hash
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2304,7 +2457,7 @@ fn file_stamp_from_path_with_bytes(path: &Path, bytes: &[u8]) -> Option<FileStam
     file_stamp_from_bytes(&meta, bytes)
 }
 
-fn verify_file_stamp(path: &Path, expected: &FileStamp) -> Option<(SystemTime, Vec<u8>)> {
+fn verify_file_stamp_meta(path: &Path, expected: &FileStamp) -> Option<SystemTime> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() != expected.len {
         return None;
@@ -2314,6 +2467,11 @@ fn verify_file_stamp(path: &Path, expected: &FileStamp) -> Option<(SystemTime, V
     if secs != expected.mtime_secs || nanos != expected.mtime_nanos {
         return None;
     }
+    Some(mtime)
+}
+
+fn verify_file_stamp(path: &Path, expected: &FileStamp) -> Option<(SystemTime, Vec<u8>)> {
+    let mtime = verify_file_stamp_meta(path, expected)?;
     let bytes = std::fs::read(path).ok()?;
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
     if digest != expected.sha256 {
@@ -4381,51 +4539,59 @@ pub fn try_pre_installer_hot_noop_sync(
         };
         (path, key, bytes)
     } else {
-        // Probe the stamp path first so cold/missing projects avoid calling `Config::load`.
-        let (pre_path, pre_key) =
+        // When cache root is pinned via explicit options/CLI/env, it cannot be overridden
+        // by `.npmrc`, so a missing stamp lets cold callers return before calling `Config::load`.
+        let cache_pinned_outside_npmrc = options
+            .cache_dir
+            .as_deref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+            || rnpm_config::get_process_cli_overrides()
+                .as_ref()
+                .and_then(|o| o.get("cache"))
+                .is_some_and(|s| !s.is_empty())
+            || env_npm_config_cache_dir().is_some();
+        let (pre_path, _) =
             resolve_fast_noop_stamp_path_inner(project_dir, options.cache_dir.as_deref(), None);
-        if let Ok(bytes) = std::fs::read(&pre_path) {
-            normalized_opts = options.clone();
-            let cfg = if normalized_opts.force_non_root_policy {
-                Config::load(None).unwrap_or_default()
-            } else {
-                Config::load(Some(project_dir)).unwrap_or_default()
-            };
-            normalized_opts.config_override = Some(cfg.clone());
-            if crate::normalize_install_options_with_config(&mut normalized_opts, &cfg).is_err() {
-                debug!("Pre-installer fast path miss: normalize options failed");
-                return Ok(None);
+        let pre_bytes = if cache_pinned_outside_npmrc {
+            match std::fs::read(&pre_path) {
+                Ok(b) => Some(b),
+                Err(_) => {
+                    debug!("Pre-installer fast path miss: stamp unreadable");
+                    return Ok(None);
+                }
             }
-            effective_opts = &normalized_opts;
-            (pre_path, pre_key, bytes)
         } else {
-            normalized_opts = options.clone();
-            let cfg = if normalized_opts.force_non_root_policy {
-                Config::load(None).unwrap_or_default()
-            } else {
-                Config::load(Some(project_dir)).unwrap_or_default()
-            };
-            normalized_opts.config_override = Some(cfg.clone());
-            if crate::normalize_install_options_with_config(&mut normalized_opts, &cfg).is_err() {
-                debug!("Pre-installer fast path miss: normalize options failed");
-                return Ok(None);
-            }
-            effective_opts = &normalized_opts;
-            let (cfg_path, cfg_key) = resolve_fast_noop_stamp_path_inner(
-                project_dir,
-                effective_opts.cache_dir.as_deref(),
-                effective_opts.config_override.as_ref(),
-            );
-            if cfg_path == pre_path {
-                debug!("Pre-installer fast path miss: stamp unreadable");
-                return Ok(None);
-            }
-            let Ok(bytes) = std::fs::read(&cfg_path) else {
-                debug!("Pre-installer fast path miss: stamp unreadable");
-                return Ok(None);
-            };
-            (cfg_path, cfg_key, bytes)
+            None
+        };
+
+        normalized_opts = options.clone();
+        let cfg = if normalized_opts.force_non_root_policy {
+            Config::load(None).unwrap_or_default()
+        } else {
+            Config::load(Some(project_dir)).unwrap_or_default()
+        };
+        normalized_opts.config_override = Some(cfg.clone());
+        if crate::normalize_install_options_with_config(&mut normalized_opts, &cfg).is_err() {
+            debug!("Pre-installer fast path miss: normalize options failed");
+            return Ok(None);
         }
+        effective_opts = &normalized_opts;
+
+        let (cfg_path, cfg_key) = resolve_fast_noop_stamp_path_inner(
+            project_dir,
+            effective_opts.cache_dir.as_deref(),
+            effective_opts.config_override.as_ref(),
+        );
+        let bytes = if let Some(b) = pre_bytes.filter(|_| cfg_path == pre_path) {
+            b
+        } else {
+            let Ok(b) = std::fs::read(&cfg_path) else {
+                debug!("Pre-installer fast path miss: stamp unreadable");
+                return Ok(None);
+            };
+            b
+        };
+        (cfg_path, cfg_key, bytes)
     };
     let _ = &stamp_path;
     let Some(stamp) = FastPathStamp::decode_and_verify(&stamp_bytes) else {

@@ -22,25 +22,28 @@ struct ActiveTrashPathGuard(PathBuf);
 
 impl ActiveTrashPathGuard {
     fn register(path: PathBuf) -> Self {
-        if let Ok(mut set) = ACTIVE_TRASH_PATHS.lock() {
-            set.insert(path.clone());
-        }
+        let mut set = ACTIVE_TRASH_PATHS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.insert(path.clone());
         Self(path)
     }
 }
 
 impl Drop for ActiveTrashPathGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = ACTIVE_TRASH_PATHS.lock() {
-            set.remove(&self.0);
-        }
+        let mut set = ACTIVE_TRASH_PATHS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.0);
     }
 }
 
 fn is_active_trash_path(path: &Path) -> bool {
     ACTIVE_TRASH_PATHS
         .lock()
-        .is_ok_and(|set| set.contains(path))
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(path)
 }
 
 fn unlink_reparse_or_symlink(path: &Path) -> std::io::Result<()> {
@@ -105,20 +108,16 @@ impl TrashHandle {
 
 /// Registers an active background trash deletion handle.
 fn register_active_handle(handle: std::thread::JoinHandle<()>) {
-    if let Ok(mut list) = ACTIVE_HANDLES.lock() {
-        list.retain(|h| !h.is_finished());
-        list.push(handle);
-    }
+    let mut list = ACTIVE_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|h| !h.is_finished());
+    list.push(handle);
 }
 
 /// Waits for all currently active background trash deletions to complete.
 pub fn wait_all_trash_deletions() {
     let handles: Vec<_> = {
-        if let Ok(mut list) = ACTIVE_HANDLES.lock() {
-            std::mem::take(&mut *list)
-        } else {
-            Vec::new()
-        }
+        let mut list = ACTIVE_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *list)
     };
 
     for handle in handles {
