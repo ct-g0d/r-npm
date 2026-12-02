@@ -34,7 +34,9 @@ use rnpm_fs::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(windows)]
+use std::fs::OpenOptions;
 #[cfg(windows)]
 use std::io::Write;
 use std::io::{BufReader, Read};

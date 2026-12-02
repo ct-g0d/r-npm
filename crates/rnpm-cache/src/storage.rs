@@ -8,6 +8,7 @@ use data_encoding::{BASE64, HEXLOWER};
 use rnpm_core::{Algorithm, Integrity, IntegrityError};
 use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
+#[cfg(windows)]
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -1131,6 +1132,7 @@ fn write_create_new_wide_impl(
         fn GetLastError() -> u32;
     }
     const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const DELETE_ACCESS: u32 = 0x0001_0000;
     const CREATE_NEW: u32 = 1;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -1138,10 +1140,16 @@ fn write_create_new_wide_impl(
     const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
     const WINDOWS_EPOCH_OFFSET: u64 = 116_444_736_000_000_000;
 
+    let access = if capture_mtime {
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE_ACCESS
+    } else {
+        GENERIC_WRITE | DELETE_ACCESS
+    };
+
     let handle = unsafe {
         CreateFileW(
             wide_target_null.as_ptr(),
-            GENERIC_WRITE | DELETE_ACCESS,
+            access,
             0, // Exclusive during the brief write so concurrent readers retry until complete.
             std::ptr::null_mut(),
             CREATE_NEW,
@@ -1174,32 +1182,30 @@ fn write_create_new_wide_impl(
         })
     });
 
+    let mut set_ok = false;
     if let Some(ns) = effective_mtime {
         let ft_100ns = (ns / 100).saturating_add(WINDOWS_EPOCH_OFFSET);
         let ft = FileTimeRaw {
             dwLowDateTime: ft_100ns as u32,
             dwHighDateTime: (ft_100ns >> 32) as u32,
         };
-        unsafe {
-            SetFileTime(handle, std::ptr::null(), std::ptr::null(), &ft);
-        }
+        set_ok = unsafe { SetFileTime(handle, std::ptr::null(), std::ptr::null(), &ft) } != 0;
     }
 
     let mtime = if capture_mtime {
-        effective_mtime.or_else(|| {
-            let mut lwt = FileTimeRaw {
-                dwLowDateTime: 0,
-                dwHighDateTime: 0,
-            };
-            if unsafe { GetFileTime(handle, std::ptr::null_mut(), std::ptr::null_mut(), &mut lwt) }
-                != 0
-            {
-                let ft = ((lwt.dwHighDateTime as u64) << 32) | (lwt.dwLowDateTime as u64);
-                ft.checked_sub(WINDOWS_EPOCH_OFFSET).map(|t| t * 100)
-            } else {
-                None
-            }
-        })
+        let mut lwt = FileTimeRaw {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        if unsafe { GetFileTime(handle, std::ptr::null_mut(), std::ptr::null_mut(), &mut lwt) } != 0
+        {
+            let ft = ((lwt.dwHighDateTime as u64) << 32) | (lwt.dwLowDateTime as u64);
+            ft.checked_sub(WINDOWS_EPOCH_OFFSET).map(|t| t * 100)
+        } else if set_ok {
+            effective_mtime
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1227,9 +1233,17 @@ fn append_existing_if_small_wide(
             hTemplateFile: *mut std::ffi::c_void,
         ) -> *mut std::ffi::c_void;
         fn GetFileSizeEx(hFile: *mut std::ffi::c_void, lpFileSize: *mut i64) -> i32;
+        fn ReadFile(
+            hFile: *mut std::ffi::c_void,
+            lpBuffer: *mut std::ffi::c_void,
+            nNumberOfBytesToRead: u32,
+            lpNumberOfBytesRead: *mut u32,
+            lpOverlapped: *mut std::ffi::c_void,
+        ) -> i32;
         fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
     }
+    const FILE_READ_DATA: u32 = 0x0001;
     const FILE_APPEND_DATA: u32 = 0x0004;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_SHARE_ALL: u32 = 1 | 2 | 4;
@@ -1244,7 +1258,7 @@ fn append_existing_if_small_wide(
         handle = unsafe {
             CreateFileW(
                 wide_target_null.as_ptr(),
-                FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+                FILE_READ_DATA | FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
                 FILE_SHARE_ALL,
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
@@ -1269,22 +1283,46 @@ fn append_existing_if_small_wide(
         unsafe { CloseHandle(handle) };
         return Err(std::io::Error::from_raw_os_error(err as i32));
     }
-    if size <= 0 || (size as u64).saturating_add(data.len() as u64 + 1) > max_bytes {
+    let existing_len = usize::try_from(size.max(0)).unwrap_or(usize::MAX);
+    if size <= 0
+        || existing_len > 4096
+        || (size as u64).saturating_add(data.len() as u64) > max_bytes
+    {
         unsafe { CloseHandle(handle) };
         return Ok(false);
     }
 
-    let write_res = if data.len() < 1024 {
-        let mut stack = [0u8; 1025];
-        stack[0] = b'\n';
-        stack[1..1 + data.len()].copy_from_slice(data);
-        write_win32_handle_parts(handle, &[&stack[..1 + data.len()]])
-    } else {
-        let mut combined = Vec::with_capacity(1 + data.len());
-        combined.push(b'\n');
-        combined.extend_from_slice(data);
-        write_win32_handle_parts(handle, &[&combined])
-    };
+    let mut existing = [0u8; 4096];
+    let mut total_read = 0usize;
+    while total_read < existing_len {
+        let mut n_read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                existing.as_mut_ptr().add(total_read) as *mut _,
+                (existing_len - total_read) as u32,
+                &mut n_read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || n_read == 0 {
+            unsafe { CloseHandle(handle) };
+            return Ok(false);
+        }
+        total_read += n_read as usize;
+    }
+
+    // Compact instead of appending if the existing file is non-UTF-8, ends without `\n`,
+    // contains a tombstone, or has a crash-truncated/corrupt line that `verify()` would purge.
+    let existing_slice = &existing[..total_read];
+    if !existing_slice.ends_with(b"\n")
+        || parse_index_content_bytes(existing_slice, None, true).is_none()
+    {
+        unsafe { CloseHandle(handle) };
+        return Ok(false);
+    }
+
+    let write_res = write_win32_handle_parts(handle, &[data]);
     unsafe { CloseHandle(handle) };
     write_res.map(|()| true)
 }
@@ -3031,16 +3069,21 @@ impl Cache {
 
         #[cfg(not(windows))]
         {
-            if let Ok(mut f) = OpenOptions::new().append(true).open(&npm_path) {
+            if let Ok(mut f) = OpenOptions::new().read(true).append(true).open(&npm_path) {
                 if let Ok(meta) = f.metadata() {
                     let size = meta.len();
                     if size > 0
-                        && size.saturating_add(buf.len() as u64 + 1) <= INDEX_COMPACT_MAX_BYTES
+                        && size <= 4096
+                        && size.saturating_add(buf.len() as u64) <= INDEX_COMPACT_MAX_BYTES
                     {
-                        let mut line_buf = Vec::with_capacity(1 + buf.len());
-                        line_buf.push(b'\n');
-                        line_buf.extend_from_slice(&buf);
-                        if f.write_all(&line_buf).is_ok() {
+                        let existing_len = size as usize;
+                        let mut existing = [0u8; 4096];
+                        if f.read_exact(&mut existing[..existing_len]).is_ok()
+                            && existing[..existing_len].ends_with(b"\n")
+                            && parse_index_content_bytes(&existing[..existing_len], None, true)
+                                .is_some()
+                            && f.write_all(&buf).is_ok()
+                        {
                             return Ok(());
                         }
                     }
@@ -4519,10 +4562,13 @@ mod atomic_win_tests {
             .expect("valid earlier index line must survive truncated trailing line");
         assert_eq!(got, b"valid payload");
 
-        // Re-putting over an existing entry must overwrite cleanly via atomic rename fallback.
+        // Re-putting over an existing entry with a corrupt/truncated tail must compact
+        // cleanly so subsequent verify() and purge_corrupted() do not purge the live entry.
         cache.put(key, b"updated payload", None).unwrap();
         let (_, updated) = cache.get(key).unwrap().unwrap();
         assert_eq!(updated, b"updated payload");
+        assert!(cache.verify().unwrap().is_clean());
+        assert_eq!(cache.purge_corrupted().unwrap(), 0);
 
         // Mid-UTF-8 truncated trailing line must still recover the valid preceding line.
         let mut raw_utf8 = fs::read(&idx_path).unwrap();
@@ -4533,6 +4579,16 @@ mod atomic_win_tests {
             .unwrap()
             .expect("mid-UTF-8 truncated tail must recover preceding valid line");
         assert_eq!(recovered, b"updated payload");
+
+        // Re-putting over a non-UTF-8 corrupt tail must also compact rather than leaving
+        // invalid bytes behind the live line.
+        cache.put(key, b"healed after non-utf8 tail", None).unwrap();
+        assert!(cache.verify().unwrap().is_clean());
+        assert_eq!(cache.purge_corrupted().unwrap(), 0);
+        assert_eq!(
+            cache.get(key).unwrap().unwrap().1,
+            b"healed after non-utf8 tail"
+        );
 
         // A valid `integrity: null` tombstone must NOT resurrect the preceding entry.
         cache.put(key, b"before tombstone", None).unwrap();
