@@ -453,16 +453,17 @@ fn has_http_proxy_env_vars() -> bool {
 fn read_env_no_proxy() -> Option<String> {
     #[cfg(windows)]
     {
-        std::env::var("NO_PROXY").ok()
+        std::env::var("NO_PROXY").ok().filter(|v| !v.is_empty())
     }
     #[cfg(not(windows))]
     {
         std::env::var("NO_PROXY")
             .ok()
-            .or_else(|| std::env::var("no_proxy").ok())
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("no_proxy").ok().filter(|v| !v.is_empty()))
             .or_else(|| {
                 std::env::vars()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("no_proxy"))
+                    .filter(|(k, v)| !v.is_empty() && k.eq_ignore_ascii_case("no_proxy"))
                     .last()
                     .map(|(_, v)| v)
             })
@@ -482,7 +483,7 @@ fn parse_env_no_proxy_segments(config_no_proxy: Option<&str>) -> Vec<Vec<String>
                 .split('.')
                 .filter(|s| !s.is_empty())
                 .rev()
-                .map(str::to_string)
+                .map(str::to_ascii_lowercase)
                 .collect::<Vec<_>>()
         })
         .filter(|segments| !segments.is_empty())
@@ -490,20 +491,30 @@ fn parse_env_no_proxy_segments(config_no_proxy: Option<&str>) -> Vec<Vec<String>
 }
 
 #[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let fb = suffix.as_bytes();
+    sb.len() >= fb.len() && sb[sb.len() - fb.len()..].eq_ignore_ascii_case(fb)
+}
+
+#[inline]
 fn is_env_proxy_bypassed(host_str: &str, no_proxy: &[Vec<String>]) -> bool {
     // Never proxy RFC 2606 / RFC 6761 special-use reserved test domains (.invalid, .test, .example, .localhost)
-    if host_str.ends_with(".invalid")
-        || host_str.ends_with(".test")
-        || host_str.ends_with(".example")
-        || host_str.ends_with(".localhost")
+    if ends_with_ascii_ci(host_str, ".invalid")
+        || ends_with_ascii_ci(host_str, ".test")
+        || ends_with_ascii_ci(host_str, ".example")
+        || ends_with_ascii_ci(host_str, ".localhost")
         || host_str.eq_ignore_ascii_case("localhost")
     {
         return true;
     }
     let host: Vec<&str> = host_str.split('.').rev().collect();
-    no_proxy
-        .iter()
-        .any(|entry| entry.iter().enumerate().all(|(i, s)| host.get(i) == Some(&s.as_str())))
+    no_proxy.iter().any(|entry| {
+        entry
+            .iter()
+            .enumerate()
+            .all(|(i, s)| host.get(i).is_some_and(|h| h.eq_ignore_ascii_case(s)))
+    })
 }
 
 #[inline]
@@ -4601,6 +4612,18 @@ impl RegistryClient {
                     content_encoding = crate::http1_pool::ContentEncoding::Unsupported;
                     break;
                 }
+            }
+            if matches!(
+                content_encoding,
+                crate::http1_pool::ContentEncoding::Unsupported
+            ) {
+                return Err(RegistryError::Transport(crate::error::HttpTransportError {
+                    message: "Unsupported HTTP Content-Encoding".into(),
+                    is_connect: false,
+                    is_timeout: false,
+                    is_decode: true,
+                    is_transient: false,
+                }));
             }
 
             let etag = resp
@@ -8856,5 +8879,16 @@ nB99xJBcpcklOhB/x8L3Vb9kw8ZPzUvYKI7lj0+yjYJannulkI7H7LB4hxKnVKp5\n\
         })
         .unwrap();
         assert!(!client_combined_proxy.can_use_http1_pool(&plain_http));
+    }
+
+    #[test]
+    fn test_env_proxy_bypass_case_insensitive() {
+        let segments = parse_env_no_proxy_segments(Some("Internal.Corp, .LOCAL.NPM"));
+        assert!(is_env_proxy_bypassed("pkg.internal.corp", &segments));
+        assert!(is_env_proxy_bypassed("REGISTRY.LOCAL.NPM", &segments));
+        assert!(is_env_proxy_bypassed("registry.TEST", &segments));
+        assert!(is_env_proxy_bypassed("sub.EXAMPLE", &segments));
+        assert!(is_env_proxy_bypassed("LOCALHOST", &segments));
+        assert!(!is_env_proxy_bypassed("registry.npmjs.org", &segments));
     }
 }

@@ -570,6 +570,28 @@ fn test_malformed_packument_json_sequential_and_parallel() {
             parse_install_packument(&crlf_ver),
             Err(RegistryError::MalformedMetadata(_))
         ));
+
+        // 9. Parity with serde_json::de::IgnoredAny on valid 1e400 and invalid number syntax
+        let overflow_exp = build_packument_with_versions(
+            "overflow-exp-pkg",
+            version_count,
+            None,
+            Some("\"extraOverflowNumber\":1e400"),
+        );
+        assert_eq!(
+            parse_install_packument(&overflow_exp).unwrap().versions.len(),
+            version_count
+        );
+        let bad_num = build_packument_with_versions(
+            "bad-num-pkg",
+            version_count,
+            None,
+            Some("\"extraBadNumber\":01"),
+        );
+        assert!(matches!(
+            parse_install_packument(&bad_num),
+            Err(RegistryError::Json(_))
+        ));
     }
 }
 
@@ -683,6 +705,50 @@ async fn test_high_concurrency_metadata_and_tarball_coalescing() {
     assert!(
         total_tb_hits <= 4,
         "expected 32 concurrent tarball requests for 2 URLs to coalesce heavily (got {total_tb_hits} server hits)"
+    );
+
+    server.abort();
+}
+
+// =========================================================================
+// 7. Unsupported Content-Encoding Fails Fast Without Buffering Body
+// =========================================================================
+
+#[tokio::test]
+async fn test_unsupported_content_encoding_fails_fast() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if read_http_request(&mut stream).await.is_none() {
+                    return;
+                }
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: br\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(hdr.as_bytes()).await;
+                let _ = stream.write_all(b"partial-br").await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let config = RegistryClientConfig {
+        default_registry: Url::parse(&format!("http://{addr}/")).unwrap(),
+        user_agent: "stability-unsupported-enc-test".into(),
+        timeout: Duration::from_secs(5),
+        max_retries: 0,
+        ..Default::default()
+    };
+    let client = RegistryClient::with_config(config).unwrap();
+
+    let err = client
+        .get_package_metadata_install("br-encoded-pkg")
+        .await
+        .expect_err("unsupported Content-Encoding: br must fail fast");
+    assert!(
+        err.is_decode() && !err.is_transient(),
+        "expected non-transient decode error for Content-Encoding: br, got: {err:?}"
     );
 
     server.abort();

@@ -806,7 +806,7 @@ pub fn parse_packument_with_mode(
 ) -> Result<AbbreviatedPackageMetadata, RegistryError> {
     if bytes.len() >= 64 * 1024 {
         if let Some(res) = parallel_versions::try_parse_parallel(bytes, mode) {
-            // Parallel path already performed inline validation across worker threads.
+            // Parallel path already performed full Byzantine metadata validation.
             return res;
         }
     }
@@ -850,8 +850,8 @@ impl Drop for ConcurrentMetadataFetchGuard {
 
 mod parallel_versions {
     use super::{
-        validate_name_and_dist_tags, validate_version_inline, AbbreviatedPackageMetadata,
-        AbbreviatedVersion, CowStr, DistTagsSeed, PackumentParseMode, TimeSeed, VersionSeed,
+        AbbreviatedPackageMetadata, AbbreviatedVersion, CowStr, DistTagsSeed, PackumentParseMode,
+        TimeSeed, VersionSeed,
     };
     use crate::error::RegistryError;
     use serde::de::DeserializeSeed;
@@ -1138,7 +1138,7 @@ mod parallel_versions {
         p
     }
 
-    /// Fast 8-byte SWAR JSON string scanner for slices that will be parsed by `serde_json`.
+    /// Fast 4-byte lookup-table JSON string scanner for slices that will be parsed by `serde_json`.
     #[inline]
     fn skip_json_string(bytes: &[u8], start_quote: usize) -> Option<usize> {
         let len = bytes.len();
@@ -1147,12 +1147,15 @@ mod parallel_versions {
         }
         let mut p = start_quote + 1;
         loop {
-            while p + 8 <= len {
-                let w = load_u64(bytes, p);
-                if swar_has_str_special(w) {
+            while p + 4 <= len {
+                let m = STR_SCAN[bytes[p] as usize]
+                    | STR_SCAN[bytes[p + 1] as usize]
+                    | STR_SCAN[bytes[p + 2] as usize]
+                    | STR_SCAN[bytes[p + 3] as usize];
+                if m != 0 {
                     break;
                 }
-                p += 8;
+                p += 4;
             }
             while p < len && STR_SCAN[bytes[p] as usize] == 0 {
                 p += 1;
@@ -1340,16 +1343,11 @@ mod parallel_versions {
             if matches!(bytes.get(p).copied(), Some(b'+' | b'-')) {
                 p += 1;
             }
-            let exp_start = p;
             if !bytes.get(p).is_some_and(|b| b.is_ascii_digit()) {
                 return None;
             }
             while p < len && bytes[p].is_ascii_digit() {
                 p += 1;
-            }
-            // Defer extreme exponents (e.g. 1e9999) to serde_json for exact f64 range checking.
-            if p - exp_start > 3 {
-                return None;
             }
         }
         Some(p)
@@ -1574,11 +1572,16 @@ mod parallel_versions {
             None => None,
         };
         let dist_tags: HashMap<String, String> = match scanned.dist_tags_slice {
-            Some(s) => match DistTagsSeed.deserialize(&mut serde_json::Deserializer::from_slice(s))
-            {
-                Ok(m) => m,
-                Err(_) => return None,
-            },
+            Some(s) => {
+                let mut de = serde_json::Deserializer::from_slice(s);
+                let Ok(m) = DistTagsSeed.deserialize(&mut de) else {
+                    return None;
+                };
+                if de.end().is_err() {
+                    return None;
+                }
+                m
+            }
             None => HashMap::new(),
         };
         let modified: Option<String> = match scanned.modified_slice {
@@ -1589,10 +1592,16 @@ mod parallel_versions {
             None => None,
         };
         let time: BTreeMap<String, String> = match scanned.time_slice {
-            Some(s) => match TimeSeed.deserialize(&mut serde_json::Deserializer::from_slice(s)) {
-                Ok(t) => t,
-                Err(_) => return None,
-            },
+            Some(s) => {
+                let mut de = serde_json::Deserializer::from_slice(s);
+                let Ok(t) = TimeSeed.deserialize(&mut de) else {
+                    return None;
+                };
+                if de.end().is_err() {
+                    return None;
+                }
+                t
+            }
             None => BTreeMap::new(),
         };
 
@@ -1603,16 +1612,12 @@ mod parallel_versions {
         let entries = &scanned.version_entries;
         let num_workers = ParsePool::global()
             .max_threads
-            .min(entries.len() / 16)
+            .min(entries.len() / 24)
             .max(1);
-        let chunk_len = entries.len().div_ceil(num_workers * 2).max(16);
+        let chunk_len = entries.len().div_ceil(num_workers);
         let chunks: Vec<&[(&[u8], &[u8])]> = entries.chunks(chunk_len).collect();
 
-        struct ChunkOutput {
-            versions: Vec<(String, AbbreviatedVersion)>,
-            validation_err: Option<RegistryError>,
-        }
-        type ChunkResult = Result<ChunkOutput, ()>;
+        type ChunkResult = Result<Vec<(String, AbbreviatedVersion)>, ()>;
         struct Slot(UnsafeCell<Option<ChunkResult>>);
         // Safety: each index `idx` is written once by the worker claiming `idx`.
         unsafe impl Sync for Slot {}
@@ -1620,91 +1625,66 @@ mod parallel_versions {
         let slots: Vec<Slot> = (0..chunks.len()).map(|_| Slot(UnsafeCell::new(None))).collect();
         let next_chunk = AtomicUsize::new(0);
 
-        run_parallel(num_workers, &|| {
-            let mut verified_origin_prefix: Option<String> = None;
-            loop {
-                let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
-                if idx >= chunks.len() {
+        run_parallel(num_workers, &|| loop {
+            let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if idx >= chunks.len() {
+                break;
+            }
+            let slice = chunks[idx];
+            let mut out = Vec::with_capacity(slice.len());
+            let mut ok = true;
+            for &(k_bytes, v_bytes) in slice {
+                let raw_vk = if k_bytes.len() >= 2 {
+                    &k_bytes[1..k_bytes.len() - 1]
+                } else {
+                    ok = false;
+                    break;
+                };
+                let key_owned = if raw_vk.iter().all(|&b| b.is_ascii() && b != b'\\') {
+                    match std::str::from_utf8(raw_vk) {
+                        Ok(s) => s.to_owned(),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    match serde_json::from_slice::<CowStr<'_>>(k_bytes) {
+                        Ok(cow_key) => cow_key.into_owned(),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                };
+                let mut de = serde_json::Deserializer::from_slice(v_bytes);
+                let seed = VersionSeed {
+                    mode,
+                    root_name: root_name_opt,
+                    version_key: Some(key_owned.as_str()),
+                };
+                let Ok(ver) = seed.deserialize(&mut de) else {
+                    ok = false;
+                    break;
+                };
+                if de.end().is_err() {
+                    ok = false;
                     break;
                 }
-                let slice = chunks[idx];
-                let mut out = Vec::with_capacity(slice.len());
-                let mut ok = true;
-                let mut validation_err: Option<RegistryError> = None;
-                for &(k_bytes, v_bytes) in slice {
-                    let raw_vk = if k_bytes.len() >= 2 {
-                        &k_bytes[1..k_bytes.len() - 1]
-                    } else {
-                        ok = false;
-                        break;
-                    };
-                    let key_owned = if !raw_vk.contains(&b'\\') && raw_vk.is_ascii() {
-                        match std::str::from_utf8(raw_vk) {
-                            Ok(s) => s.to_owned(),
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    } else {
-                        match serde_json::from_slice::<CowStr<'_>>(k_bytes) {
-                            Ok(cow_key) => cow_key.into_owned(),
-                            Err(_) => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    };
-                    let mut de = serde_json::Deserializer::from_slice(v_bytes);
-                    let seed = VersionSeed {
-                        mode,
-                        root_name: root_name_opt,
-                        version_key: Some(key_owned.as_str()),
-                    };
-                    let Ok(ver) = seed.deserialize(&mut de) else {
-                        ok = false;
-                        break;
-                    };
-                    if de.end().is_err() {
-                        ok = false;
-                        break;
-                    }
-                    if validation_err.is_none() {
-                        if let Err(err) = validate_version_inline(
-                            pkg_name_ref,
-                            &key_owned,
-                            &ver,
-                            &mut verified_origin_prefix,
-                        ) {
-                            validation_err = Some(err);
-                        }
-                    }
-                    out.push((key_owned, ver));
-                }
-                unsafe {
-                    *slots[idx].0.get() = Some(if ok {
-                        Ok(ChunkOutput {
-                            versions: out,
-                            validation_err,
-                        })
-                    } else {
-                        Err(())
-                    });
-                }
+                out.push((key_owned, ver));
+            }
+            unsafe {
+                *slots[idx].0.get() = Some(if ok { Ok(out) } else { Err(()) });
             }
         });
 
         let mut versions = BTreeMap::new();
-        let mut first_validation_err: Option<RegistryError> = None;
         for slot in slots {
             let chunk = match slot.0.into_inner() {
                 Some(Ok(c)) => c,
                 _ => return None,
             };
-            if first_validation_err.is_none() && chunk.validation_err.is_some() {
-                first_validation_err = chunk.validation_err;
-            }
-            for (k, v) in chunk.versions {
+            for (k, v) in chunk {
                 match versions.entry(k) {
                     Entry::Occupied(occ) => {
                         return Some(Err(RegistryError::Json(serde::de::Error::custom(format!(
@@ -1719,20 +1699,18 @@ mod parallel_versions {
             }
         }
 
-        if let Err(err) = validate_name_and_dist_tags(&pkg_name, &dist_tags) {
-            return Some(Err(err));
-        }
-        if let Some(err) = first_validation_err {
-            return Some(Err(err));
-        }
-
-        Some(Ok(AbbreviatedPackageMetadata {
+        let metadata = AbbreviatedPackageMetadata {
             name: pkg_name,
             dist_tags,
             modified,
             versions,
             time,
-        }))
+        };
+        if let Err(err) = metadata.validate() {
+            return Some(Err(err));
+        }
+
+        Some(Ok(metadata))
     }
 }
 

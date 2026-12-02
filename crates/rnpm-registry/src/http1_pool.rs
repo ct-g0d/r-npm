@@ -261,31 +261,29 @@ impl Http1Pool {
         }
         drop(dead);
 
-        if healthy.is_empty() {
-            return;
-        }
-
         let mut overflow_drop: Vec<TcpStream> = Vec::new();
         {
             let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
             let shard_ref = &mut *guard;
-            if shard_ref.by_host.contains_key(key) {
-                // Another task already checked in newer sockets while we probed; drop the older
-                // ones outside the lock so `by_host[key]` stays strictly chronological.
+            if healthy.is_empty() || shard_ref.by_host.contains_key(key) {
+                // Either all probed sockets were dead/expired, or another task already checked in
+                // newer sockets while we probed; drop the older ones outside the lock so
+                // `by_host[key]` stays strictly chronological.
                 for conn in healthy {
                     overflow_drop.push(conn.stream);
                 }
             } else {
-                for mut conn in healthy {
-                    if shard_ref.total_idle >= MAX_SHARD_IDLE_CONNS {
-                        overflow_drop.push(conn.stream);
-                        continue;
-                    }
-                    let host_len = shard_ref.by_host.get(key).map_or(0, VecDeque::len);
-                    if host_len >= max_idle_per_host {
-                        overflow_drop.push(conn.stream);
-                        continue;
-                    }
+                // `healthy` is ordered [oldest .. newest]; if the shard or per-host cap is
+                // smaller than `healthy.len()`, retain the newest `avail` sockets and drop oldest.
+                let avail = MAX_SHARD_IDLE_CONNS
+                    .saturating_sub(shard_ref.total_idle)
+                    .min(max_idle_per_host);
+                let skip = healthy.len().saturating_sub(avail);
+                let mut iter = healthy.into_iter();
+                for conn in iter.by_ref().take(skip) {
+                    overflow_drop.push(conn.stream);
+                }
+                for mut conn in iter {
                     let seq = shard_ref.next_seq;
                     shard_ref.next_seq = shard_ref.next_seq.wrapping_add(1);
                     conn.seq = seq;
