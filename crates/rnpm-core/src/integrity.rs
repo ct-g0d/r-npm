@@ -379,7 +379,7 @@ impl Integrity {
 
     pub fn parse(input: &str) -> Result<Self, IntegrityError> {
         let bytes = input.as_bytes();
-        if !bytes.iter().any(|b| b.is_ascii_whitespace()) {
+        if !bytes.iter().any(|&b| b.is_ascii_whitespace() || b >= 0x80) {
             if bytes.is_empty() {
                 return Err(IntegrityError::Empty);
             }

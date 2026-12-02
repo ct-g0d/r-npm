@@ -145,6 +145,19 @@ fn overrides_deep_arrow_chain_and_combinatorial_ancestors() {
     let overrides = Overrides::from_json_value(Some(&json), BTreeMap::new());
     assert!(overrides.resolve_override("a", "^1.0.0", &["a"]).unwrap().is_none());
 
+    // Combined arrow key + deep nested object exceeding MAX_OVERRIDE_DEPTH (64) is bounded cleanly.
+    let mut nested = serde_json::json!({ "leaf": "2.0.0" });
+    for i in (0..62).rev() {
+        let mut m = serde_json::Map::new();
+        m.insert(format!("n{i}"), nested);
+        nested = serde_json::Value::Object(m);
+    }
+    let mut combined_map = serde_json::Map::new();
+    combined_map.insert("a > b > c".to_string(), nested);
+    let combined_json = serde_json::Value::Object(combined_map);
+    let combined_ov = Overrides::from_json_value(Some(&combined_json), BTreeMap::new());
+    assert!(!combined_ov.mentions("leaf"));
+
     // 15-hop rule against 40 repeated ancestors must finish fast without combinatorial blowup
     let mut chain = vec!["a"; 15];
     chain.push("target");
@@ -226,6 +239,13 @@ fn spec_windows_bare_paths_and_scp_edge_cases() {
         PackageTarget::Range(Range::parse("1.0.0 - 2.0.0").unwrap())
     );
 
+    let eq_space = PackageSpec::parse("pkg@= 1.2.3").unwrap();
+    assert_eq!(eq_space.target, PackageTarget::Version(Version::new(1, 2, 3)));
+    assert_eq!(
+        PackageTarget::parse("= 1.2.3").unwrap(),
+        PackageTarget::Version(Version::new(1, 2, 3))
+    );
+
     assert!(is_scp_git_url("git@github.com:org/repo.git"));
     assert!(!is_scp_git_url("git@github.com:org/re\u{00a0}po.git"));
     assert!(!is_scp_git_url("git@.com:org/repo.git"));
@@ -265,11 +285,26 @@ fn integrity_strict_base64_and_strongest_algorithm_str() {
         Err(IntegrityError::InvalidBase64(_))
     ));
 
-    // Empty / whitespace-only returns Empty.
+    // Empty / whitespace-only (including Unicode whitespace) returns Empty.
     assert_eq!(Integrity::parse(""), Err(IntegrityError::Empty));
+    assert_eq!(Integrity::parse("\u{00a0}"), Err(IntegrityError::Empty));
     assert_eq!(
         Integrity::strongest_algorithm_str("   \t\n "),
         Err(IntegrityError::Empty)
+    );
+    assert_eq!(
+        Integrity::strongest_algorithm_str("\u{00a0}"),
+        Err(IntegrityError::Empty)
+    );
+
+    let nbsp_multi = format!("\u{00a0}{sha1}\u{00a0}{sha512}\u{00a0}");
+    assert_eq!(
+        Integrity::parse(&nbsp_multi).unwrap().strongest_algorithm(),
+        Some(Algorithm::Sha512)
+    );
+    assert_eq!(
+        Integrity::strongest_algorithm_str(&nbsp_multi).unwrap(),
+        Some(Algorithm::Sha512)
     );
 
     // Case-insensitive algorithm prefix on single token.

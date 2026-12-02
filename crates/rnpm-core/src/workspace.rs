@@ -96,13 +96,16 @@ pub fn discover_workspaces_from_manifest(
     Ok(members)
 }
 
-fn with_normalized_glob_segments<R>(posix_pattern: &str, f: impl FnOnce(&[&str]) -> R) -> R {
+fn with_segments<const COLLAPSE_DOUBLE_STAR: bool, R>(
+    posix_pattern: &str,
+    f: impl FnOnce(&[&str]) -> R,
+) -> R {
     let mut stack = [""; 16];
     let mut len = 0usize;
     let mut overflow: Vec<&str> = Vec::new();
     for s in posix_pattern.split('/').filter(|s| !s.is_empty()) {
         if overflow.is_empty() {
-            if s == "**" && len > 0 && stack[len - 1] == "**" {
+            if COLLAPSE_DOUBLE_STAR && s == "**" && len > 0 && stack[len - 1] == "**" {
                 continue;
             }
             if len < stack.len() {
@@ -113,7 +116,7 @@ fn with_normalized_glob_segments<R>(posix_pattern: &str, f: impl FnOnce(&[&str])
                 overflow.push(s);
             }
         } else {
-            if s == "**" && overflow.last() == Some(&"**") {
+            if COLLAPSE_DOUBLE_STAR && s == "**" && overflow.last() == Some(&"**") {
                 continue;
             }
             overflow.push(s);
@@ -143,7 +146,7 @@ pub fn match_glob_patterns(
         let clean_pattern = clean_pattern.strip_prefix(".\\").unwrap_or(clean_pattern);
         let posix_pattern = crate::to_posix_path_cow(clean_pattern);
 
-        with_normalized_glob_segments(&posix_pattern, |segments| {
+        with_segments::<true, _>(&posix_pattern, |segments| {
             if segments.is_empty() {
                 return Ok(());
             }
@@ -202,7 +205,7 @@ pub fn match_glob_patterns(
             let posix_rel_cow = crate::to_posix_path_cow(&rel_lossy);
             let posix_rel = posix_rel_cow.trim_end_matches('/');
 
-            with_normalized_glob_segments(posix_rel, |path_segs| {
+            with_segments::<false, _>(posix_rel, |path_segs| {
                 normalized_negs
                     .iter()
                     .zip(neg_segs_list.iter())
@@ -412,7 +415,7 @@ fn matches_neg_pattern_precomputed(
 fn matches_neg_pattern(neg_pattern: &str, rel_path: &str) -> bool {
     let neg_pattern = neg_pattern.trim_end_matches('/');
     let rel_path = rel_path.trim_end_matches('/');
-    with_normalized_glob_segments(neg_pattern, |neg_segs| {
+    with_segments::<true, _>(neg_pattern, |neg_segs| {
         let path_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
         matches_neg_pattern_precomputed(neg_pattern, neg_segs, rel_path, &path_segs)
     })
@@ -494,7 +497,7 @@ pub fn path_matches_workspace_patterns(path: &str, patterns: &[String]) -> bool 
         let posix_pattern_cow = crate::to_posix_path_cow(clean_pattern);
         let posix_pattern = posix_pattern_cow.trim_end_matches('/');
 
-        if with_normalized_glob_segments(posix_pattern, |pat_segs| {
+        if with_segments::<true, _>(posix_pattern, |pat_segs| {
             !pat_segs.is_empty() && match_segments(pat_segs, &path_segs)
         }) {
             matched = true;
@@ -517,7 +520,7 @@ pub fn path_matches_workspace_patterns(path: &str, patterns: &[String]) -> bool 
         let posix_neg_cow = crate::to_posix_path_cow(neg_clean);
         let posix_neg = posix_neg_cow.trim_end_matches('/');
 
-        let excluded = with_normalized_glob_segments(posix_neg, |pat_segs| {
+        let excluded = with_segments::<true, _>(posix_neg, |pat_segs| {
             matches_neg_pattern_precomputed(posix_neg, pat_segs, clean_path, &path_segs)
         });
         if excluded {

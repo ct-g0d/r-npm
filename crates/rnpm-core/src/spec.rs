@@ -203,7 +203,9 @@ impl PackageTarget {
             for &b in bytes {
                 if b == b'.' {
                     dots = dots.saturating_add(1);
-                } else if matches!(b, b' ' | b'\t' | b'*' | b'|') {
+                } else if matches!(b, b'*' | b'|')
+                    || (first != b'=' && matches!(b, b' ' | b'\t'))
+                {
                     has_range_only = true;
                     break;
                 }

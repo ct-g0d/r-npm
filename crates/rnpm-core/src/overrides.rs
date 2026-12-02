@@ -1249,14 +1249,14 @@ fn parse_overrides_into_map_depth(
     };
 
     for (k, v) in map {
-        let Some(parsed_val) = parse_override_val_depth(v, depth) else {
-            continue;
-        };
-
         let parts = split_arrow_key(k);
         if depth + parts.len() > MAX_OVERRIDE_DEPTH {
             continue;
         }
+        let Some(parsed_val) = parse_override_val_depth(v, depth + parts.len() - 1) else {
+            continue;
+        };
+
         insert_override_rule_depth(rules, &parts, parsed_val, depth);
     }
 }
