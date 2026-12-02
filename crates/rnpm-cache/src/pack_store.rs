@@ -18,7 +18,7 @@
 use crate::error::CacheError;
 pub use crate::error::PackError;
 use crate::index::encode_hex_lower;
-use crate::lock::{CacheLock, CachedMaintenanceLock, MaintenanceLockGuard};
+use crate::lock::{CacheLock, CachedMaintenanceLock, MaintenanceLockGuard, SharedMaintenanceLease};
 use data_encoding::{BASE64, HEXLOWER};
 use flate2::bufread::GzDecoder;
 use memmap2::Mmap;
@@ -2348,7 +2348,28 @@ impl PackStore {
 
     /// Purge a package pack and its index from disk and in-memory cache.
     pub fn purge(&self, integrity: &str) -> Result<(), CacheError> {
-        let _maint = self.acquire_maintenance_shared()?;
+        self.purge_inner(integrity, None)
+    }
+
+    /// Purge a package pack under an already-held parent maintenance lease.
+    pub fn purge_with_lease(
+        &self,
+        integrity: &str,
+        lease: SharedMaintenanceLease<'_>,
+    ) -> Result<(), CacheError> {
+        self.purge_inner(integrity, Some(lease))
+    }
+
+    fn purge_inner(
+        &self,
+        integrity: &str,
+        lease: Option<SharedMaintenanceLease<'_>>,
+    ) -> Result<(), CacheError> {
+        let _maint = if lease.is_some_and(|l| l.lock_id() == self.maintenance_lock.lock_id()) {
+            None
+        } else {
+            Some(self.acquire_maintenance_shared()?)
+        };
         let (prefix, safe_stem, sha512_hex, canon) = Self::integrity_key_parts_with_canon(integrity);
 
         // 1. Remove from in-memory cache
@@ -2482,7 +2503,7 @@ impl PackStore {
         &self,
         integrity: &str,
     ) -> Result<Option<Arc<PackagePack>>, CacheError> {
-        self.get_package_pack_arc_inner(integrity, true, true)
+        self.get_package_pack_arc_inner(integrity, true, true, None)
     }
 
     /// Retrieve a shared `Arc<PackagePack>`, optionally skipping per-entry CAS stat/verification
@@ -2492,7 +2513,7 @@ impl PackStore {
         integrity: &str,
         verify_cas: bool,
     ) -> Result<Option<Arc<PackagePack>>, CacheError> {
-        self.get_package_pack_arc_inner(integrity, verify_cas, true)
+        self.get_package_pack_arc_inner(integrity, verify_cas, true, None)
     }
 
     /// Retrieve a `PackagePack` directly from disk, bypassing `mmap_cache` so removals
@@ -2503,7 +2524,18 @@ impl PackStore {
         integrity: &str,
         verify_cas: bool,
     ) -> Result<Option<Arc<PackagePack>>, CacheError> {
-        self.get_package_pack_arc_inner(integrity, verify_cas, false)
+        self.get_package_pack_arc_inner(integrity, verify_cas, false, None)
+    }
+
+    /// Retrieve a `PackagePack` directly from disk under an already-held parent maintenance
+    /// lease, eliminating per-package lock roundtrips and `pending_excl` deadlock hazards.
+    pub fn get_package_pack_uncached_with_lease(
+        &self,
+        integrity: &str,
+        verify_cas: bool,
+        lease: SharedMaintenanceLease<'_>,
+    ) -> Result<Option<Arc<PackagePack>>, CacheError> {
+        self.get_package_pack_arc_inner(integrity, verify_cas, false, Some(lease))
     }
 
     fn get_package_pack_arc_inner(
@@ -2511,6 +2543,7 @@ impl PackStore {
         integrity: &str,
         verify_cas: bool,
         cache_in_mem: bool,
+        lease: Option<SharedMaintenanceLease<'_>>,
     ) -> Result<Option<Arc<PackagePack>>, CacheError> {
         let need_cas = verify_cas && self.check_has_cas_files();
         let cas_ready = |pack: &PackagePack| -> bool {
@@ -2550,7 +2583,11 @@ impl PackStore {
             Self::integrity_key_parts_with_canon(integrity)
         };
 
-        let _maint = self.acquire_maintenance_shared()?;
+        let _maint = if lease.is_some_and(|l| l.lock_id() == self.maintenance_lock.lock_id()) {
+            None
+        } else {
+            Some(self.acquire_maintenance_shared()?)
+        };
 
         // 2. Open .pack once (single-file v2 embeds index trailer; legacy v1 reads sibling .idx).
         const DIRECT_READ_THRESHOLD: u64 = 4 * 1024 * 1024;
@@ -5136,8 +5173,7 @@ impl PackStore {
                 if cached != 0 {
                     return cached == 2;
                 }
-                let eligible = is_same_volume(&self.root, target_dir)
-                    && (is_block_cloning_supported(target_dir) || is_refs_volume(target_dir));
+                let eligible = is_refs_volume(target_dir) && is_same_volume(&self.root, target_dir);
                 {
                     let mut cache = self.block_clone_cache.write().unwrap();
                     cache.insert(volume_root_key(target_dir), eligible);
@@ -5155,8 +5191,7 @@ impl PackStore {
             }
         }
 
-        let eligible = is_same_volume(&self.root, target_dir)
-            && (is_block_cloning_supported(target_dir) || is_refs_volume(target_dir));
+        let eligible = is_refs_volume(target_dir) && is_same_volume(&self.root, target_dir);
 
         let mut cache = self.block_clone_cache.write().unwrap();
         cache.insert(key, eligible);
@@ -7781,5 +7816,47 @@ mod tests {
             let _ = fs::set_permissions(dir.path(), restore);
             res.expect("PackStore operations must succeed under a read-only parent directory");
         }
+    }
+
+    #[test]
+    fn test_batch_shared_lease_workers_do_not_deadlock_with_pending_exclusive() {
+        let dir = tempdir().unwrap();
+        let store_root = dir.path().join("store");
+        let store = Arc::new(PackStore::new(&store_root).unwrap());
+        let files = [PackInputFile::new("package.json", 0o644, b"{}")];
+        let integ = "sha512-batchlease01==";
+        store.put_package_pack(integ, &files).unwrap();
+
+        let maint_batch = store.acquire_maintenance_shared().unwrap();
+        let lease = maint_batch.shared_lease();
+        let lock_path = PackStore::maintenance_lock_path_for(&store_root);
+
+        let excl_done = Arc::new(AtomicBool::new(false));
+        let excl_done_bg = Arc::clone(&excl_done);
+        let cleaner = std::thread::spawn(move || {
+            let _excl = MaintenanceLockGuard::acquire_exclusive(&lock_path).unwrap();
+            excl_done_bg.store(true, Ordering::SeqCst);
+        });
+
+        // Give the exclusive waiter time to register `pending_excl` while `maint_batch` is held.
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !excl_done.load(Ordering::SeqCst),
+            "exclusive waiter must block while batch shared lease is held"
+        );
+
+        std::thread::scope(|s| {
+            let store_ref = &store;
+            s.spawn(move || {
+                let loaded = store_ref
+                    .get_package_pack_uncached_with_lease(integ, false, lease)
+                    .unwrap();
+                assert!(loaded.is_some());
+            });
+        });
+
+        drop(maint_batch);
+        cleaner.join().unwrap();
+        assert!(excl_done.load(Ordering::SeqCst));
     }
 }
