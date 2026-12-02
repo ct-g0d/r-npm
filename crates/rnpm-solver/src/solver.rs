@@ -13,7 +13,7 @@ use crate::fast_util::{
 };
 use crate::graph::{DependencyEdge, DependencyGraph, DependencyType, Node, NodeFlags};
 use crate::hoisting::{
-    cached_parse_package_target, cached_target_rc, cached_target_with_cache, cached_version_rc,
+    cached_parse_package_target, cached_target_with_cache, cached_version_rc,
     determine_placement_with_peers_cached, parsed_version_satisfies_target, PlacementDecision,
     SolverTargetCache,
 };
@@ -23,6 +23,10 @@ use crate::types::{PackageMetadata, PackageMetadataProvider, PackageVersionMetad
 
 const NO_SYM: SymId = SymId(u32::MAX);
 const EMPTY_SYM: SymId = SymId(0);
+const MAX_NESTING_DEPTH: u16 = 128;
+const MAX_SOLVER_TASKS: usize = 500_000;
+const MAX_REHOMES_PER_PACKAGE: usize = 64;
+const MAX_DEFERRED_PEER_ACTIVATIONS: usize = 16;
 
 /// Configuration options for dependency resolution.
 #[derive(Debug, Clone)]
@@ -325,10 +329,28 @@ impl TaskQueue {
         None
     }
 
+    fn any_matching<F>(&self, mut f: F) -> bool
+    where
+        F: FnMut(&ResolveTask) -> bool,
+    {
+        if self.len == 0 {
+            return false;
+        }
+        for level in &self.levels {
+            if level.heap.iter().any(|h| f(&h.task)) || level.deferred.iter().any(&mut f) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn retain<F>(&mut self, mut f: F, interner: &StringInterner)
     where
         F: FnMut(&ResolveTask) -> bool,
     {
+        if self.len == 0 {
+            return;
+        }
         let len = &mut self.len;
         let pending_root = &mut self.pending_root;
         for level in &mut self.levels {
@@ -486,9 +508,13 @@ pub struct Solver<'a, P: PackageMetadataProvider> {
     scratch_child_tasks: Vec<ResolveTask>,
     /// Tracks whether any pass mutated `self.graph` without updating all 7 secondary maps.
     indices_dirty: bool,
-    /// Per-package distinct placed `(version_str, parsed_version, live_count)` summary for `prefer_dedupe`.
+    /// Per-package distinct placed `(version_str, parsed_version, live_count)` summary for `prefer_dedupe`,
+    /// kept deterministically sorted descending by `(Version, String)`.
     dedupe_ver_counts: FastMap<String, Vec<(String, Version, usize)>>,
     dedupe_cache_dirty: bool,
+    /// Oscillation guards for rehoming and deferred optional peer reactivations.
+    rehome_counts: FastMap<String, usize>,
+    deferred_peer_activations: FastMap<(SymId, SymId), usize>,
 }
 
 /// Compares two strings using Arborist-compatible collation.
@@ -567,6 +593,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             indices_dirty: false,
             dedupe_ver_counts: FastMap::default(),
             dedupe_cache_dirty: false,
+            rehome_counts: FastMap::default(),
+            deferred_peer_activations: FastMap::default(),
         }
     }
 
@@ -585,7 +613,16 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 }
             }
             if let Some(v) = parsed.cloned().or_else(|| Version::parse(version).ok()) {
-                list.push((version.to_string(), v, 1));
+                // Keep deterministically sorted descending by `(Version, version_str)`.
+                let pos = list
+                    .iter()
+                    .position(|entry| {
+                        v.cmp(&entry.1)
+                            .then_with(|| version.cmp(entry.0.as_str()))
+                            == std::cmp::Ordering::Greater
+                    })
+                    .unwrap_or(list.len());
+                list.insert(pos, (version.to_string(), v, 1));
             }
         } else if let Some(v) = parsed.cloned().or_else(|| Version::parse(version).ok()) {
             counts.insert(name.to_string(), vec![(version.to_string(), v, 1)]);
@@ -598,14 +635,19 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         name: &str,
         version: &str,
     ) {
+        let mut remove_key = false;
         if let Some(list) = counts.get_mut(name) {
             if let Some(idx) = list.iter().position(|entry| entry.0 == version) {
                 if list[idx].2 > 1 {
                     list[idx].2 -= 1;
                 } else {
-                    list.swap_remove(idx);
+                    list.remove(idx);
+                    remove_key = list.is_empty();
                 }
             }
+        }
+        if remove_key {
+            counts.remove(name);
         }
     }
 
@@ -682,6 +724,40 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             .push_with_spec(parent, name_sym, spec_sym)
     }
 
+    #[inline]
+    fn push_ancestor_node_placed(
+        &mut self,
+        parent: u32,
+        name_sym: SymId,
+        install_sym: SymId,
+        version_sym: SymId,
+        location_sym: SymId,
+    ) -> u32 {
+        let spec_sym = if self.overrides.rules.is_empty() {
+            name_sym
+        } else {
+            let ver = self.strings.get(version_sym);
+            if !ver.is_empty() {
+                let name = self.strings.get(name_sym);
+                let mut buf = String::with_capacity(name.len() + 1 + ver.len());
+                buf.push_str(name);
+                buf.push('@');
+                buf.push_str(ver);
+                self.strings.intern_owned(buf)
+            } else {
+                name_sym
+            }
+        };
+        self.ancestor_arena.push_full(
+            parent,
+            name_sym,
+            spec_sym,
+            install_sym,
+            version_sym,
+            location_sym,
+        )
+    }
+
     pub(crate) fn intern_ancestor_chain_with_versions(
         &mut self,
         chain: &[(&str, Option<&str>)],
@@ -711,7 +787,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         let parent_depth = if parent_location.is_empty() {
             0
         } else {
-            parent_location.matches("node_modules").count() as u16
+            parent_location
+                .matches("node_modules")
+                .count()
+                .min(u16::MAX as usize) as u16
         };
         let is_mine = !parent_location.contains("node_modules");
         let is_root = is_mine;
@@ -825,7 +904,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         let parent_depth = if parent_location.is_empty() {
             0
         } else {
-            parent_location.matches("node_modules").count() as u16
+            parent_location
+                .matches("node_modules")
+                .count()
+                .min(u16::MAX as usize) as u16
         };
         let is_mine = !parent_location.contains("node_modules");
         let is_root = is_mine;
@@ -871,7 +953,14 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 name,
             );
             if visible.is_some_and(|node| node.location == provider_location) {
-                self.queue.push_task(task, &self.strings);
+                let count = self
+                    .deferred_peer_activations
+                    .entry((task.parent_location, task.install_name))
+                    .or_default();
+                if *count < MAX_DEFERRED_PEER_ACTIVATIONS {
+                    *count += 1;
+                    self.queue.push_task(task, &self.strings);
+                }
             } else {
                 requeue.push(task);
             }
@@ -1106,6 +1195,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             self.graph.rebuild_indices();
         }
         let mut siblings: Vec<ResolveTask> = Vec::with_capacity(16);
+        let mut processed_tasks: usize = 0;
         loop {
             if self.queue.is_empty() {
                 if self.deferred_workspaces.is_empty() {
@@ -1118,7 +1208,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     }
                 }
             }
-            let first = self.queue.pop_front(&self.strings).unwrap();
+            let Some(first) = self.queue.pop_front(&self.strings) else {
+                break;
+            };
             let first_parent = first.parent_location;
             // Arborist queues nodes, then places all of a node's problem
             // edges before visiting another node. A newly hoisted child can
@@ -1131,9 +1223,19 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 .front()
                 .is_some_and(|queued| queued.parent_location == first_parent)
             {
-                siblings.push(self.queue.pop_front(&self.strings).unwrap());
+                if let Some(next) = self.queue.pop_front(&self.strings) {
+                    siblings.push(next);
+                } else {
+                    break;
+                }
             }
             for &task in &siblings {
+                processed_tasks += 1;
+                if processed_tasks > MAX_SOLVER_TASKS {
+                    return Err(SolverError::CycleDetected(format!(
+                        "Dependency resolution exceeded {MAX_SOLVER_TASKS} task limit (possible cyclic oscillation)"
+                    )));
+                }
                 self.process_task(task)?;
             }
         }
@@ -1177,6 +1279,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             .version
             .clone()
             .unwrap_or_else(|| "1.0.0".to_string());
+        let root_parsed_ver = Version::parse(&root_version).ok();
 
         // Initialize root node at ""
         let root_node = Node {
@@ -1210,7 +1313,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 .and_then(|v| v.as_str())
                 .map(str::to_owned),
             engines: root_manifest.engines.clone(),
-            parsed_version: None,
+            parsed_version: root_parsed_ver,
             extra: {
                 let mut extra = root_manifest.extra.clone();
                 if let Some(ref bd) = root_manifest.bundled_dependencies {
@@ -1380,21 +1483,17 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         {
             return Ok(());
         }
-        if self.options.legacy_peer_deps
-            && (task.dep_type == DependencyType::Peer
-                || task.dep_type == DependencyType::PeerOptional)
-        {
+        let is_peer =
+            task.dep_type == DependencyType::Peer || task.dep_type == DependencyType::PeerOptional;
+        if self.options.legacy_peer_deps && is_peer {
+            return Ok(());
+        }
+        if is_peer && self.queue.has_pending_root(task.install_name) {
+            self.queue.push_back(task);
             return Ok(());
         }
 
-        // 1. Apply overrides without allocations if no rules exist
-        struct TaskDepSpec {
-            install_name: String,
-            package_name: String,
-            target: Arc<PackageTarget>,
-            is_alias: bool,
-        }
-
+        // 1. Apply overrides and resolve spec using compact interned SymIds (zero String allocs on common path)
         let has_overrides = !self.overrides.rules.is_empty();
         let install_name_str = self.strings.get(task.install_name);
         let raw_spec_str = self.strings.get(task.raw_spec);
@@ -1423,7 +1522,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         let might_override = has_overrides
             && (self.overrides.has_target(install_name_str)
                 || alias_split.is_some_and(|(real_pkg, _)| self.overrides.has_target(real_pkg)));
-        let (effective_spec, dep_spec) = if !might_override {
+        let (eff_spec_sym, install_name_sym, pkg_sym, target_arc, is_alias) = if !might_override {
             let trimmed_spec = raw_spec_str.trim();
             if !trimmed_spec.starts_with("npm:") {
                 let sym_idx = task.raw_spec.0 as usize;
@@ -1442,29 +1541,24 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     self.target_cache[sym_idx] = Some(Arc::clone(&arc));
                     arc
                 };
-                let install_name_trimmed = install_name_str.trim().to_string();
-                let package_name = install_name_trimmed.clone();
-                let eff = raw_spec_str.to_string();
-                (
-                    eff,
-                    TaskDepSpec {
-                        install_name: install_name_trimmed,
-                        package_name,
-                        target: target_arc,
-                        is_alias: false,
-                    },
-                )
+                let trimmed_install = install_name_str.trim();
+                let install_sym = if trimmed_install.len() == install_name_str.len() {
+                    task.install_name
+                } else {
+                    let owned = trimmed_install.to_string();
+                    self.strings.intern_owned(owned)
+                };
+                (task.raw_spec, install_sym, install_sym, target_arc, false)
             } else {
-                let eff = raw_spec_str.to_string();
-                let parsed = DependencySpec::parse(install_name_str, &eff)?;
+                let parsed = DependencySpec::parse(install_name_str, raw_spec_str)?;
+                let inst_sym = self.strings.intern_owned(parsed.install_name);
+                let pkg_sym = self.strings.intern_owned(parsed.package_name);
                 (
-                    eff,
-                    TaskDepSpec {
-                        install_name: parsed.install_name,
-                        package_name: parsed.package_name,
-                        target: Arc::new(parsed.target),
-                        is_alias: parsed.is_alias,
-                    },
+                    task.raw_spec,
+                    inst_sym,
+                    pkg_sym,
+                    Arc::new(parsed.target),
+                    parsed.is_alias,
                 )
             }
         } else {
@@ -1531,40 +1625,26 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 raw_spec_str.to_string()
             };
             let parsed = DependencySpec::parse(install_name_str, &effective_spec)?;
+            let eff_sym = self.strings.intern_owned(effective_spec);
+            let inst_sym = self.strings.intern_owned(parsed.install_name);
+            let pkg_sym = self.strings.intern_owned(parsed.package_name);
             (
-                effective_spec,
-                TaskDepSpec {
-                    install_name: parsed.install_name,
-                    package_name: parsed.package_name,
-                    target: Arc::new(parsed.target),
-                    is_alias: parsed.is_alias,
-                },
+                eff_sym,
+                inst_sym,
+                pkg_sym,
+                Arc::new(parsed.target),
+                parsed.is_alias,
             )
-        };
-        let pkg_sym = if dep_spec.is_alias {
-            self.strings.intern(&dep_spec.package_name)
-        } else {
-            task.install_name
         };
 
         // 3. Check for cyclic peer dependencies and existing peer instances
-        let is_peer =
-            task.dep_type == DependencyType::Peer || task.dep_type == DependencyType::PeerOptional;
         let mut replace_transitive_root_peer = false;
-        if is_peer
-            && (self.queue.has_pending_root(task.install_name)
-                || self.queue.has_pending_root(pkg_sym))
-        {
-            // A depth-first subtree can encounter a peer before the root's
-            // direct dependency that is meant to satisfy it. Defer that
-            // peer until the pending root task has been resolved so strict
-            // diagnostics and alias satisfaction see the same visible node
-            // npm would use.
+        if is_peer && pkg_sym != task.install_name && self.queue.has_pending_root(pkg_sym) {
             self.queue.push_back(task);
             return Ok(());
         }
         if is_peer {
-            let alias_sym = (task.install_name != pkg_sym).then_some(task.install_name);
+            let alias_sym = (install_name_sym != pkg_sym).then_some(install_name_sym);
             if self
                 .ancestor_arena
                 .contains_any(task.ancestor_head, pkg_sym, alias_sym)
@@ -1577,7 +1657,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         format!(
                             "{} -> {}",
                             self.strings.get(task.parent_package_name),
-                            dep_spec.package_name
+                            self.strings.get(pkg_sym)
                         )
                     });
                 debug!(
@@ -1585,16 +1665,17 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     cycle_path_str
                 );
                 let parent_loc = self.strings.get(task.parent_location);
+                let install_name = self.strings.get(install_name_sym);
                 let existing_opt = crate::hoisting::find_visible_peer_node(
                     &self.graph,
                     parent_loc,
-                    &dep_spec.install_name,
-                    &dep_spec.install_name,
+                    install_name,
+                    install_name,
                 );
                 if let Some(existing) = existing_opt {
                     let existing_loc = existing.location.clone();
                     let satisfies =
-                        crate::hoisting::node_satisfies_target(existing, &dep_spec.target);
+                        crate::hoisting::node_satisfies_target(existing, &target_arc);
                     if !satisfies {
                         if task.dep_type == DependencyType::Peer {
                             if self.peer_conflict_is_fatal(task.is_mine) {
@@ -1603,31 +1684,35 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                 let ancestors = self
                                     .ancestor_arena
                                     .to_vec(task.ancestor_head, &self.strings);
-                                let parent_pkg = self.strings.get(task.parent_package_name).to_string();
+                                let parent_pkg =
+                                    self.strings.get(task.parent_package_name).to_string();
+                                let pkg_name = self.strings.get(pkg_sym).to_string();
+                                let eff_spec = self.strings.get(eff_spec_sym).to_string();
+                                let inst_name = self.strings.get(install_name_sym).to_string();
                                 return Err(SolverError::peer_conflict(
                                     parent_pkg,
-                                    &dep_spec.package_name,
-                                    &effective_spec,
+                                    &pkg_name,
+                                    &eff_spec,
                                     Some(existing_ver.clone()),
                                     Some(existing_loc.clone()),
                                     ancestors,
                                     format!(
                                         "Installed {}@{} at '{}' does not satisfy peer constraint '{}'",
-                                        existing_name, existing_ver, existing_loc, effective_spec
+                                        existing_name, existing_ver, existing_loc, eff_spec
                                     ),
                                 )
                                 .with_eresolve({
                                     let full_dep_spec = DependencySpec {
-                                        install_name: dep_spec.install_name.clone(),
-                                        package_name: dep_spec.package_name.clone(),
-                                        target: (*dep_spec.target).clone(),
-                                        raw_spec: effective_spec.clone(),
-                                        is_alias: dep_spec.is_alias,
+                                        install_name: inst_name,
+                                        package_name: pkg_name,
+                                        target: (*target_arc).clone(),
+                                        raw_spec: eff_spec.clone(),
+                                        is_alias,
                                     };
                                     self.explain_peer_set_conflict(
                                         task,
                                         &full_dep_spec,
-                                        &effective_spec,
+                                        &eff_spec,
                                         &existing_loc,
                                     )
                                 }));
@@ -1635,8 +1720,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                 warn!(
                                     "Peer dependency conflict in cycle: {} requires {}@{}, but found {}@{} (non-strict mode)",
                                     self.strings.get(task.parent_package_name),
-                                    dep_spec.package_name,
-                                    effective_spec,
+                                    self.strings.get(pkg_sym),
+                                    self.strings.get(eff_spec_sym),
                                     existing.name,
                                     existing.version
                                 );
@@ -1644,7 +1729,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         } else if task.dep_type == DependencyType::PeerOptional {
                             debug!(
                                 "Optional peer dependency '{}' for '{}' in cycle conflicts with installed {}@{} at '{}'; omitting optional peer",
-                                dep_spec.package_name,
+                                self.strings.get(pkg_sym),
                                 self.strings.get(task.parent_package_name),
                                 existing.name,
                                 existing.version,
@@ -1655,11 +1740,11 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     }
 
                     self.graph.add_edge(DependencyEdge {
-                        from_location: parent_loc.to_string(),
+                        from_location: self.strings.get(task.parent_location).to_string(),
                         to_location: existing_loc,
-                        install_name: dep_spec.install_name,
-                        package_name: dep_spec.package_name,
-                        spec: effective_spec,
+                        install_name: self.strings.get(install_name_sym).to_string(),
+                        package_name: self.strings.get(pkg_sym).to_string(),
+                        spec: self.strings.get(eff_spec_sym).to_string(),
                         dep_type: task.dep_type,
                     });
                     return Ok(());
@@ -1668,28 +1753,27 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
 
             // Check if peer is already satisfied in ancestor/root scope
             let parent_loc = self.strings.get(task.parent_location);
+            let install_name = self.strings.get(install_name_sym);
+            let pkg_name = self.strings.get(pkg_sym);
+            let eff_spec = self.strings.get(eff_spec_sym);
             if let Some(existing) = crate::hoisting::find_visible_peer_node(
                 &self.graph,
                 parent_loc,
-                &dep_spec.install_name,
-                &dep_spec.install_name,
+                install_name,
+                install_name,
             ) {
-                if crate::hoisting::node_matches_peer_name(
-                    existing,
-                    &dep_spec.install_name,
-                    &dep_spec.package_name,
-                ) {
-                    if crate::hoisting::node_satisfies_target(existing, &dep_spec.target) {
+                if crate::hoisting::node_matches_peer_name(existing, install_name, pkg_name) {
+                    if crate::hoisting::node_satisfies_target(existing, &target_arc) {
                         debug!(
                             "Peer dependency '{}@{}' satisfied by existing node at '{}'",
-                            dep_spec.package_name, effective_spec, existing.location
+                            pkg_name, eff_spec, existing.location
                         );
                         self.graph.add_edge(DependencyEdge {
                             from_location: parent_loc.to_string(),
                             to_location: existing.location.clone(),
-                            install_name: dep_spec.install_name,
-                            package_name: dep_spec.package_name,
-                            spec: effective_spec,
+                            install_name: install_name.to_string(),
+                            package_name: pkg_name.to_string(),
+                            spec: eff_spec.to_string(),
                             dep_type: task.dep_type,
                         });
                         return Ok(());
@@ -1697,13 +1781,12 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         let scope = crate::hoisting::peer_provider_scope(
                             &self.graph,
                             parent_loc,
-                            &dep_spec.install_name,
+                            install_name,
                         );
-                        let sibling = if scope.is_empty() {
-                            format!("node_modules/{}", dep_spec.install_name)
-                        } else {
-                            format!("{scope}/node_modules/{}", dep_spec.install_name)
-                        };
+                        let sibling_exists =
+                            crate::hoisting::with_scoped_path(scope, install_name, |s| {
+                                self.graph.nodes.contains_key(s)
+                            });
                         if self.peer_conflict_is_fatal(task.is_mine) {
                             let existing_ver = existing.version.clone();
                             let existing_loc = existing.location.clone();
@@ -1711,49 +1794,53 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                             let ancestors = self
                                 .ancestor_arena
                                 .to_vec(task.ancestor_head, &self.strings);
-                            let parent_pkg = self.strings.get(task.parent_package_name).to_string();
+                            let parent_pkg =
+                                self.strings.get(task.parent_package_name).to_string();
+                            let pkg_name_owned = pkg_name.to_string();
+                            let eff_spec_owned = eff_spec.to_string();
+                            let inst_name_owned = install_name.to_string();
                             return Err(SolverError::peer_conflict(
                                 parent_pkg,
-                                &dep_spec.package_name,
-                                &effective_spec,
+                                &pkg_name_owned,
+                                &eff_spec_owned,
                                 Some(existing_ver.clone()),
                                 Some(existing_loc.clone()),
                                 ancestors,
                                 format!(
                                     "Installed {}@{} at '{}' does not satisfy peer constraint '{}'",
-                                    existing_name, existing_ver, existing_loc, effective_spec
+                                    existing_name, existing_ver, existing_loc, eff_spec_owned
                                 ),
                             )
                             .with_eresolve({
                                 let full_dep_spec = DependencySpec {
-                                    install_name: dep_spec.install_name.clone(),
-                                    package_name: dep_spec.package_name.clone(),
-                                    target: (*dep_spec.target).clone(),
-                                    raw_spec: effective_spec.clone(),
-                                    is_alias: dep_spec.is_alias,
+                                    install_name: inst_name_owned,
+                                    package_name: pkg_name_owned,
+                                    target: (*target_arc).clone(),
+                                    raw_spec: eff_spec_owned.clone(),
+                                    is_alias,
                                 };
                                 self.explain_peer_set_conflict(
                                     task,
                                     &full_dep_spec,
-                                    &effective_spec,
+                                    &eff_spec_owned,
                                     &existing_loc,
                                 )
                             }));
-                        } else if self.graph.nodes.contains_key(&sibling) {
+                        } else if sibling_exists {
                             warn!(
                                 "Peer dependency conflict: {} requires {}@{}, but found {}@{} (non-strict mode)",
                                 self.strings.get(task.parent_package_name),
-                                dep_spec.package_name,
-                                effective_spec,
+                                pkg_name,
+                                eff_spec,
                                 existing.name,
                                 existing.version
                             );
                             self.graph.add_edge(DependencyEdge {
                                 from_location: parent_loc.to_string(),
                                 to_location: existing.location.clone(),
-                                install_name: dep_spec.install_name,
-                                package_name: dep_spec.package_name,
-                                spec: effective_spec,
+                                install_name: install_name.to_string(),
+                                package_name: pkg_name.to_string(),
+                                spec: eff_spec.to_string(),
                                 dep_type: task.dep_type,
                             });
                             return Ok(());
@@ -1762,76 +1849,87 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         let scope = crate::hoisting::peer_provider_scope(
                             &self.graph,
                             parent_loc,
-                            &dep_spec.install_name,
+                            install_name,
                         );
-                        let sibling = (!scope.is_empty())
-                            .then(|| format!("{scope}/node_modules/{}", dep_spec.install_name));
-                        let root_pins_provider = sibling.is_none()
-                            && !crate::hoisting::root_provider_replaceable(
+                        let existing_loc = existing.location.clone();
+                        let existing_ver = existing.version.clone();
+                        let existing_name = existing.name.clone();
+                        let has_nonempty_scope = !scope.is_empty();
+                        let sibling_exists = has_nonempty_scope
+                            && crate::hoisting::with_scoped_path(scope, install_name, |s| {
+                                self.graph.nodes.contains_key(s)
+                            });
+                        let is_root_slot = existing_loc.strip_prefix("node_modules/")
+                            == Some(install_name);
+                        let root_replaceable = !has_nonempty_scope
+                            && crate::hoisting::root_provider_replaceable_cached(
                                 &self.graph,
                                 existing,
-                                &dep_spec.install_name,
-                                &effective_spec,
-                            )
-                            && existing.location
-                                == format!("node_modules/{}", dep_spec.install_name)
+                                install_name,
+                                eff_spec,
+                                Some(&mut self.hoist_target_cache),
+                            );
+                        let install_name = self.strings.get(install_name_sym);
+                        let pkg_name = self.strings.get(pkg_sym);
+                        let eff_spec = self.strings.get(eff_spec_sym);
+                        let parent_loc = self.strings.get(task.parent_location);
+                        let root_pins_provider = !has_nonempty_scope
+                            && !root_replaceable
+                            && is_root_slot
                             && self.graph.nodes.get(&self.graph.root_location).is_some_and(
                                 |root| {
-                                    root.dependencies.contains_key(&dep_spec.install_name)
-                                        || root.dev_dependencies.contains_key(&dep_spec.install_name)
-                                        || root
-                                            .optional_dependencies
-                                            .contains_key(&dep_spec.install_name)
+                                    root.dependencies.contains_key(install_name)
+                                        || root.dev_dependencies.contains_key(install_name)
+                                        || root.optional_dependencies.contains_key(install_name)
                                 },
                             );
                         if root_pins_provider && self.peer_conflict_is_fatal(task.is_mine) {
-                            let existing_ver = existing.version.clone();
-                            let existing_loc = existing.location.clone();
-                            let existing_name = existing.name.clone();
                             let ancestors = self
                                 .ancestor_arena
                                 .to_vec(task.ancestor_head, &self.strings);
-                            let parent_pkg = self.strings.get(task.parent_package_name).to_string();
+                            let parent_pkg =
+                                self.strings.get(task.parent_package_name).to_string();
+                            let pkg_name_owned = pkg_name.to_string();
+                            let eff_spec_owned = eff_spec.to_string();
+                            let inst_name_owned = install_name.to_string();
                             return Err(SolverError::peer_conflict(
                                 parent_pkg,
-                                &dep_spec.package_name,
-                                &effective_spec,
+                                &pkg_name_owned,
+                                &eff_spec_owned,
                                 Some(existing_ver.clone()),
                                 Some(existing_loc.clone()),
                                 ancestors,
                                 format!(
                                     "Installed {}@{} at '{}' does not satisfy optional peer constraint '{}'",
-                                    existing_name, existing_ver, existing_loc, effective_spec
+                                    existing_name, existing_ver, existing_loc, eff_spec_owned
                                 ),
                             )
                             .with_eresolve({
                                 let full_dep_spec = DependencySpec {
-                                    install_name: dep_spec.install_name.clone(),
-                                    package_name: dep_spec.package_name.clone(),
-                                    target: (*dep_spec.target).clone(),
-                                    raw_spec: effective_spec.clone(),
-                                    is_alias: dep_spec.is_alias,
+                                    install_name: inst_name_owned,
+                                    package_name: pkg_name_owned,
+                                    target: (*target_arc).clone(),
+                                    raw_spec: eff_spec_owned.clone(),
+                                    is_alias,
                                 };
                                 self.explain_placed_peer_conflict(
                                     task,
                                     &full_dep_spec,
-                                    &effective_spec,
+                                    &eff_spec_owned,
                                     &existing_loc,
                                 )
                             }));
                         }
-                        replace_transitive_root_peer = sibling.is_none() && !root_pins_provider;
+                        replace_transitive_root_peer = !has_nonempty_scope && !root_pins_provider;
                         if !replace_transitive_root_peer
-                            && sibling
-                                .as_ref()
-                                .is_none_or(|location| self.graph.nodes.contains_key(location))
+                            && (!has_nonempty_scope || sibling_exists)
                         {
                             self.graph.add_edge(DependencyEdge {
                                 from_location: parent_loc.to_string(),
-                                to_location: existing.location.clone(),
-                                install_name: dep_spec.install_name,
-                                package_name: dep_spec.package_name,
-                                spec: effective_spec,
+                                to_location: existing_loc,
+                                install_name: install_name.to_string(),
+                                package_name: pkg_name.to_string(),
+                                spec: eff_spec.to_string(),
                                 dep_type: task.dep_type,
                             });
                             return Ok(());
@@ -1841,8 +1939,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             } else if task.dep_type == DependencyType::PeerOptional {
                 debug!(
                     "Optional peer dependency '{}@{}' for '{}' is not present in scope; skipping auto-install",
-                    dep_spec.package_name,
-                    effective_spec,
+                    pkg_name,
+                    eff_spec,
                     self.strings.get(task.parent_package_name)
                 );
                 if self.options.repair_optional_peers {
@@ -1857,7 +1955,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
 
         // 4. Resolve package metadata and choose matching version
         let pkg_idx = pkg_sym.0 as usize;
-        let cacheable_target = Self::is_cacheable_target(&dep_spec.target);
+        let cacheable_target = Self::is_cacheable_target(&target_arc);
         let used_pkg_cache = cacheable_target
             && self
                 .pkg_cache
@@ -1870,24 +1968,28 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         e.allowed_transitive
                     }
                 });
-        let pkg_meta_opt = self.get_cached_meta_by_sym(
-            pkg_sym,
-            &dep_spec.package_name,
-            &effective_spec,
-            &dep_spec.target,
-            task.is_root,
-        )?;
+        let pkg_meta_opt = {
+            let pkg_name_owned = self.strings.get(pkg_sym).to_string();
+            let eff_spec_owned = self.strings.get(eff_spec_sym).to_string();
+            self.get_cached_meta_by_sym(
+                pkg_sym,
+                &pkg_name_owned,
+                &eff_spec_owned,
+                &target_arc,
+                task.is_root,
+            )?
+        };
         let Some(mut pkg_meta) = pkg_meta_opt else {
+            let pkg_name = self.strings.get(pkg_sym).to_string();
+            let inst_name = self.strings.get(install_name_sym).to_string();
+            let eff_spec = self.strings.get(eff_spec_sym).to_string();
             if task.dep_type == DependencyType::Optional
                 || task.dep_type == DependencyType::PeerOptional
             {
-                debug!(
-                    "Optional dependency '{}' not found, skipping",
-                    dep_spec.package_name
-                );
+                debug!("Optional dependency '{}' not found, skipping", pkg_name);
                 if task.dep_type == DependencyType::Optional {
-                    self.graph.skipped.insert(dep_spec.package_name);
-                    self.graph.skipped.insert(dep_spec.install_name);
+                    self.graph.skipped.insert(pkg_name);
+                    self.graph.skipped.insert(inst_name);
                 }
                 return Ok(());
             }
@@ -1895,7 +1997,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 if !self.options.is_strict_peers() {
                     warn!(
                         "Unresolved peer dependency '{}@{}' (non-strict mode), skipping",
-                        dep_spec.package_name, effective_spec
+                        pkg_name, eff_spec
                     );
                     return Ok(());
                 }
@@ -1904,30 +2006,31 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     .to_vec(task.ancestor_head, &self.strings);
                 return Err(SolverError::peer_conflict(
                     self.strings.get(task.parent_package_name),
-                    dep_spec.package_name,
-                    effective_spec.clone(),
+                    pkg_name,
+                    eff_spec.clone(),
                     None,
                     None,
                     ancestors,
-                    format!("Peer package '{}' not found in registry", effective_spec),
+                    format!("Peer package '{}' not found in registry", eff_spec),
                 ));
             }
             return Err(SolverError::UnresolvedDependency {
-                name: dep_spec.package_name,
-                spec: effective_spec,
+                name: pkg_name,
+                spec: eff_spec,
                 message: "Package not found in metadata provider".to_string(),
             });
         };
 
-        let parent_loc = self.strings.get(task.parent_location);
-        let peer_scope = parent_loc
-            .rsplit_once("/node_modules/")
-            .map(|(scope, _)| scope)
-            .unwrap_or("");
         let mut peer_advisories: Vec<Arc<PackageTarget>> = if is_peer {
+            let parent_loc = self.strings.get(task.parent_location);
+            let install_name = self.strings.get(install_name_sym);
+            let peer_scope = parent_loc
+                .rsplit_once("/node_modules/")
+                .map(|(scope, _)| scope)
+                .unwrap_or("");
             let mut advisories = Vec::new();
             if self.graph.has_dep_index() {
-                if let Some(locs) = self.graph.nodes_for_dep(&dep_spec.install_name) {
+                if let Some(locs) = self.graph.nodes_for_dep(install_name) {
                     for loc in locs {
                         if let Some(node) = self.graph.nodes.get(loc) {
                             let scope = node
@@ -1938,11 +2041,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                             if scope == peer_scope
                                 && node
                                     .peer_dependencies_meta
-                                    .get(&dep_spec.install_name)
+                                    .get(install_name)
                                     .is_some_and(|meta| meta.optional)
                             {
-                                if let Some(spec) = node.peer_dependencies.get(&dep_spec.install_name)
-                                {
+                                if let Some(spec) = node.peer_dependencies.get(install_name) {
                                     if let Some(target) = cached_target_with_cache(
                                         Some(&mut self.hoist_target_cache),
                                         spec,
@@ -1964,10 +2066,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     if scope == peer_scope
                         && node
                             .peer_dependencies_meta
-                            .get(&dep_spec.install_name)
+                            .get(install_name)
                             .is_some_and(|meta| meta.optional)
                     {
-                        if let Some(spec) = node.peer_dependencies.get(&dep_spec.install_name) {
+                        if let Some(spec) = node.peer_dependencies.get(install_name) {
                             if let Some(target) = cached_target_with_cache(
                                 Some(&mut self.hoist_target_cache),
                                 spec,
@@ -1983,6 +2085,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             Vec::new()
         };
         if is_peer {
+            let parent_loc = self.strings.get(task.parent_location);
+            let install_name = self.strings.get(install_name_sym);
             let mut sources = VecDeque::from([parent_loc.to_string()]);
             let mut seen: FastSet<String> = fast_set_with_capacity(8);
             while let Some(location) = sources.pop_front() {
@@ -1992,7 +2096,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 if self.graph.has_incoming_index() {
                     if let Some(incoming_indices) = self.graph.incoming_edges_for(&location) {
                         for &idx in incoming_indices {
-                            let incoming = &self.graph.edges[idx];
+                            let Some(incoming) = self.graph.edges.get(idx) else {
+                                continue;
+                            };
                             if matches!(
                                 incoming.dep_type,
                                 DependencyType::Peer | DependencyType::PeerOptional
@@ -2002,13 +2108,11 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                             {
                                 let dev = (!source.location.contains("node_modules")
                                     && self.options.dev)
-                                    .then(|| source.dev_dependencies.get(&dep_spec.install_name))
+                                    .then(|| source.dev_dependencies.get(install_name))
                                     .flatten();
                                 if let Some(spec) = dev
-                                    .or_else(|| {
-                                        source.optional_dependencies.get(&dep_spec.install_name)
-                                    })
-                                    .or_else(|| source.dependencies.get(&dep_spec.install_name))
+                                    .or_else(|| source.optional_dependencies.get(install_name))
+                                    .or_else(|| source.dependencies.get(install_name))
                                 {
                                     if let Some(target) = cached_target_with_cache(
                                         Some(&mut self.hoist_target_cache),
@@ -2035,11 +2139,11 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         } else if let Some(source) = self.graph.nodes.get(&incoming.from_location) {
                             let dev = (!source.location.contains("node_modules")
                                 && self.options.dev)
-                                .then(|| source.dev_dependencies.get(&dep_spec.install_name))
+                                .then(|| source.dev_dependencies.get(install_name))
                                 .flatten();
                             if let Some(spec) = dev
-                                .or_else(|| source.optional_dependencies.get(&dep_spec.install_name))
-                                .or_else(|| source.dependencies.get(&dep_spec.install_name))
+                                .or_else(|| source.optional_dependencies.get(install_name))
+                                .or_else(|| source.dependencies.get(install_name))
                             {
                                 if let Some(target) = cached_target_with_cache(
                                     Some(&mut self.hoist_target_cache),
@@ -2063,7 +2167,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         }
         let can_memo = cacheable_target
             && !might_override
-            && !dep_spec.is_alias
+            && !is_alias
             && self.options.lockfile.is_none()
             && !self.options.prefer_dedupe
             && self.options.vulnerability_constraints.is_empty()
@@ -2080,22 +2184,25 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         let mut matched_idx_opt = if memo_hit.is_some() {
             memo_hit
         } else {
+            let parent_loc = self.strings.get(task.parent_location);
+            let install_name = self.strings.get(install_name_sym);
+            let pkg_name = self.strings.get(pkg_sym);
             let idx_opt = self
                 .select_version_idx_cached(
                     parent_loc,
-                    &dep_spec.install_name,
-                    &dep_spec.package_name,
+                    install_name,
+                    pkg_name,
                     &pkg_meta,
-                    &dep_spec.target,
+                    &target_arc,
                     &peer_advisories,
                 )
                 .or_else(|| {
                     self.select_version_idx_cached(
                         parent_loc,
-                        &dep_spec.install_name,
-                        &dep_spec.package_name,
+                        install_name,
+                        pkg_name,
                         &pkg_meta,
-                        &dep_spec.target,
+                        &target_arc,
                         &[],
                     )
                 });
@@ -2110,28 +2217,31 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         };
         // If served from cache on a partial disk provider and nothing matched, allow one fresh provider lookup.
         if matched_idx_opt.is_none() && used_pkg_cache {
-            if let Some(fresh_raw) = self.provider.get_package_for_edge(
-                &dep_spec.package_name,
-                &effective_spec,
-                task.is_root,
-            )? {
+            let pkg_name_str = self.strings.get(pkg_sym);
+            let eff_spec_str = self.strings.get(eff_spec_sym);
+            if let Some(fresh_raw) =
+                self.provider
+                    .get_package_for_edge(pkg_name_str, eff_spec_str, task.is_root)?
+            {
                 let fresh_arc = Arc::new(CachedPackageMeta::from_meta(fresh_raw));
+                let parent_loc = self.strings.get(task.parent_location);
+                let install_name = self.strings.get(install_name_sym);
                 let retried = self
                     .select_version_idx_cached(
                         parent_loc,
-                        &dep_spec.install_name,
-                        &dep_spec.package_name,
+                        install_name,
+                        pkg_name_str,
                         &fresh_arc,
-                        &dep_spec.target,
+                        &target_arc,
                         &peer_advisories,
                     )
                     .or_else(|| {
                         self.select_version_idx_cached(
                             parent_loc,
-                            &dep_spec.install_name,
-                            &dep_spec.package_name,
+                            install_name,
+                            pkg_name_str,
                             &fresh_arc,
-                            &dep_spec.target,
+                            &target_arc,
                             &[],
                         )
                     });
@@ -2145,40 +2255,45 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     }
                     pkg_meta = fresh_arc;
                     let parent_loc = self.strings.get(task.parent_location);
+                    let install_name = self.strings.get(install_name_sym);
+                    let pkg_name = self.strings.get(pkg_sym);
                     matched_idx_opt = self
                         .select_version_idx_cached(
                             parent_loc,
-                            &dep_spec.install_name,
-                            &dep_spec.package_name,
+                            install_name,
+                            pkg_name,
                             &pkg_meta,
-                            &dep_spec.target,
+                            &target_arc,
                             &peer_advisories,
                         )
                         .or_else(|| {
                             self.select_version_idx_cached(
                                 parent_loc,
-                                &dep_spec.install_name,
-                                &dep_spec.package_name,
+                                install_name,
+                                pkg_name,
                                 &pkg_meta,
-                                &dep_spec.target,
+                                &target_arc,
                                 &[],
                             )
                         });
                 }
             }
         }
-        let matched_version_opt = matched_idx_opt.map(|idx| &pkg_meta.entries[idx]);
+        let matched_version_opt = matched_idx_opt.and_then(|idx| pkg_meta.entries.get(idx));
         let Some(chosen_version) = matched_version_opt else {
+            let pkg_name = self.strings.get(pkg_sym).to_string();
+            let inst_name = self.strings.get(install_name_sym).to_string();
+            let eff_spec = self.strings.get(eff_spec_sym).to_string();
             if task.dep_type == DependencyType::Optional
                 || task.dep_type == DependencyType::PeerOptional
             {
                 debug!(
                     "No matching version for optional dependency '{}@{}', skipping",
-                    dep_spec.package_name, effective_spec
+                    pkg_name, eff_spec
                 );
                 if task.dep_type == DependencyType::Optional {
-                    self.graph.skipped.insert(dep_spec.package_name);
-                    self.graph.skipped.insert(dep_spec.install_name);
+                    self.graph.skipped.insert(pkg_name);
+                    self.graph.skipped.insert(inst_name);
                 }
                 return Ok(());
             }
@@ -2186,7 +2301,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 if !self.options.is_strict_peers() {
                     warn!(
                         "Unresolved peer dependency '{}@{}' (non-strict mode), skipping",
-                        dep_spec.package_name, effective_spec
+                        pkg_name, eff_spec
                     );
                     return Ok(());
                 }
@@ -2195,17 +2310,17 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     .to_vec(task.ancestor_head, &self.strings);
                 return Err(SolverError::peer_conflict(
                     self.strings.get(task.parent_package_name),
-                    dep_spec.package_name,
-                    effective_spec.clone(),
+                    pkg_name,
+                    eff_spec.clone(),
                     None,
                     None,
                     ancestors,
-                    format!("No version satisfying '{}'", effective_spec),
+                    format!("No version satisfying '{}'", eff_spec),
                 ));
             }
             return Err(SolverError::UnresolvedDependency {
-                name: dep_spec.package_name,
-                spec: effective_spec,
+                name: pkg_name,
+                spec: eff_spec,
                 message: "No matching version found satisfying constraint".to_string(),
             });
         };
@@ -2230,7 +2345,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 .ancestor_arena
                 .to_vec(task.ancestor_head, &self.strings);
             return Err(SolverError::platform_incompatible(
-                &dep_spec.package_name,
+                self.strings.get(pkg_sym),
                 &chosen_version.version,
                 wanted,
                 current,
@@ -2241,7 +2356,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         if platform_skipped {
             debug!(
                 "Optional package '{}@{}' retained in lockfile but skipped on platform ({:?})",
-                dep_spec.package_name, chosen_version.version, self.options.platform
+                self.strings.get(pkg_sym),
+                chosen_version.version,
+                self.options.platform
             );
         }
 
@@ -2307,10 +2424,11 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             let mut ancestors: Vec<&str> = Vec::new();
             let mut task_ancestors: Vec<&str> = Vec::new();
             if need_nested {
+                let pkg_name_owned = self.strings.get(pkg_sym).to_string();
                 let child_ancestor_head = self.push_ancestor_node(
                     task.ancestor_head,
                     pkg_sym,
-                    &dep_spec.package_name,
+                    &pkg_name_owned,
                     Some(&chosen_version.version),
                 );
                 self.ancestor_arena
@@ -2391,8 +2509,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
 
         // 6. Hoisting & Tree Placement
         let parent_loc = self.strings.get(task.parent_location);
+        let install_name = self.strings.get(install_name_sym);
+        let pkg_name = self.strings.get(pkg_sym);
         let peer_scope = is_peer.then(|| {
-            crate::hoisting::peer_provider_scope(&self.graph, parent_loc, &dep_spec.install_name)
+            crate::hoisting::peer_provider_scope(&self.graph, parent_loc, install_name)
         });
         // The placement routine treats this as an ordinary child of the
         // deepest allowed scope; it must not nest inside its peer owner.
@@ -2415,9 +2535,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         let mut placement = determine_placement_with_peers_cached(
             &self.graph,
             placement_parent,
-            &dep_spec.install_name,
-            &dep_spec.package_name,
-            &dep_spec.target,
+            install_name,
+            pkg_name,
+            &target_arc,
             &chosen_version.dependencies,
             candidate_peers,
             &chosen_version.peer_dependencies_meta,
@@ -2431,30 +2551,23 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         );
 
         let is_unlocked = (!self.options.unlocked_packages.is_empty()
-            && (self
-                .options
-                .unlocked_packages
-                .contains(&dep_spec.install_name)
-                || self
-                    .options
-                    .unlocked_packages
-                    .contains(&dep_spec.package_name)))
+            && (self.options.unlocked_packages.contains(install_name)
+                || self.options.unlocked_packages.contains(pkg_name)))
             || (!self.options.vulnerability_constraints.is_empty()
                 && (self
                     .options
                     .vulnerability_constraints
-                    .contains_key(&dep_spec.install_name)
-                || self
-                    .options
-                    .vulnerability_constraints
-                    .contains_key(&dep_spec.package_name)));
+                    .contains_key(install_name)
+                    || self
+                        .options
+                        .vulnerability_constraints
+                        .contains_key(pkg_name)));
 
         if !is_unlocked {
             if let Some(ref lockfile) = self.options.lockfile {
                 let mut found_loc = None;
-                let parent_loc = self.strings.get(task.parent_location);
                 let mut cand_buf =
-                    String::with_capacity(parent_loc.len() + dep_spec.install_name.len() + 16);
+                    String::with_capacity(parent_loc.len() + install_name.len() + 16);
                 for scope in crate::hoisting::iter_ancestor_scopes(parent_loc) {
                     cand_buf.clear();
                     if scope.is_empty() {
@@ -2463,7 +2576,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         cand_buf.push_str(scope);
                         cand_buf.push_str("/node_modules/");
                     }
-                    cand_buf.push_str(&dep_spec.install_name);
+                    cand_buf.push_str(install_name);
                     if let Some(pkg) = lockfile.packages.get(cand_buf.as_str()) {
                         if pkg.version.as_deref() == Some(&chosen_version.version) {
                             found_loc = Some(cand_buf.clone());
@@ -2473,9 +2586,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 }
                 if let Some(loc) = found_loc {
                     if let Some(existing) = self.graph.nodes.get(&loc) {
-                        if existing.name == dep_spec.package_name
-                            && existing.version == chosen_version.version
-                        {
+                        if existing.name == pkg_name && existing.version == chosen_version.version {
                             placement = PlacementDecision::Reuse(loc);
                         }
                     } else if !self.graph.nodes.contains_key(&loc) {
@@ -2485,57 +2596,84 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             }
         }
         if replace_transitive_root_peer {
-            let root_slot = format!("node_modules/{}", dep_spec.install_name);
-            if crate::hoisting::provider_accepts_version(
+            let root_slot = format!("node_modules/{install_name}");
+            if crate::hoisting::provider_accepts_version_cached(
                 &self.graph,
                 &root_slot,
                 &chosen_version.version,
+                parsed_ver_opt.as_ref(),
+                Some(&mut self.hoist_target_cache),
             ) {
                 // Node#canReplace: every dependent accepts the new version, so it
                 // takes the old node's place instead of nesting around it.
                 self.detach_subtree(&root_slot);
                 placement = PlacementDecision::PlaceNew(root_slot);
             } else {
-                if let Some(existing) = self.graph.nodes.get(&root_slot) {
+                let pinned_info = if let Some(existing) = self.graph.nodes.get(&root_slot) {
                     let pinned_by_peer = if self.graph.has_incoming_index() {
                         if let Some(incoming) = self.graph.incoming_edges_for(&root_slot) {
-                            incoming.iter().any(|&i| {
-                                let edge = &self.graph.edges[i];
-                                matches!(
+                            let mut pinned = false;
+                            for &i in incoming {
+                                let Some(edge) = self.graph.edges.get(i) else {
+                                    continue;
+                                };
+                                if matches!(
                                     edge.dep_type,
                                     DependencyType::Peer | DependencyType::PeerOptional
-                                ) && cached_parse_package_target(&edge.spec).is_some_and(
-                                    |target| {
-                                        crate::hoisting::node_satisfies_target(existing, &target)
-                                    },
+                                ) && cached_target_with_cache(
+                                    Some(&mut self.hoist_target_cache),
+                                    &edge.spec,
                                 )
-                            })
+                                .is_some_and(|target| {
+                                    crate::hoisting::node_satisfies_target(existing, &target)
+                                }) {
+                                    pinned = true;
+                                    break;
+                                }
+                            }
+                            pinned
                         } else {
                             false
                         }
                     } else {
-                        self.graph.edges.iter().any(|edge| {
-                            edge.to_location == root_slot
+                        let mut pinned = false;
+                        for edge in &self.graph.edges {
+                            if edge.to_location == root_slot
                                 && matches!(
                                     edge.dep_type,
                                     DependencyType::Peer | DependencyType::PeerOptional
                                 )
-                                && cached_parse_package_target(&edge.spec).is_some_and(|target| {
+                                && cached_target_with_cache(
+                                    Some(&mut self.hoist_target_cache),
+                                    &edge.spec,
+                                )
+                                .is_some_and(|target| {
                                     crate::hoisting::node_satisfies_target(existing, &target)
                                 })
-                        })
+                            {
+                                pinned = true;
+                                break;
+                            }
+                        }
+                        pinned
                     };
-                    if pinned_by_peer && self.peer_conflict_is_fatal(task.is_mine) {
-                        let existing_ver = existing.version.clone();
-                        let existing_loc = existing.location.clone();
+                    pinned_by_peer.then(|| (existing.version.clone(), existing.location.clone()))
+                } else {
+                    None
+                };
+                if let Some((existing_ver, existing_loc)) = pinned_info {
+                    if self.peer_conflict_is_fatal(task.is_mine) {
                         let ancestors = self
                             .ancestor_arena
                             .to_vec(task.ancestor_head, &self.strings);
                         let parent_pkg = self.strings.get(task.parent_package_name).to_string();
+                        let pkg_name_owned = self.strings.get(pkg_sym).to_string();
+                        let inst_name_owned = self.strings.get(install_name_sym).to_string();
+                        let eff_spec_owned = self.strings.get(eff_spec_sym).to_string();
                         return Err(SolverError::peer_conflict(
                             parent_pkg,
-                            &dep_spec.package_name,
-                            &effective_spec,
+                            &pkg_name_owned,
+                            &eff_spec_owned,
                             Some(existing_ver),
                             Some(existing_loc.clone()),
                             ancestors,
@@ -2543,27 +2681,98 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                         )
                         .with_eresolve({
                             let full_dep_spec = DependencySpec {
-                                install_name: dep_spec.install_name.clone(),
-                                package_name: dep_spec.package_name.clone(),
-                                target: (*dep_spec.target).clone(),
-                                raw_spec: effective_spec.clone(),
-                                is_alias: dep_spec.is_alias,
+                                install_name: inst_name_owned,
+                                package_name: pkg_name_owned,
+                                target: (*target_arc).clone(),
+                                raw_spec: eff_spec_owned.clone(),
+                                is_alias,
                             };
                             self.explain_placed_peer_conflict(
                                 task,
                                 &full_dep_spec,
-                                &effective_spec,
+                                &eff_spec_owned,
                                 &existing_loc,
                             )
                         }));
                     }
                 }
-                if !self.rehome_transitive_root_node(&root_slot, &dep_spec.install_name) {
+                let inst_owned = self.strings.get(install_name_sym).to_string();
+                if !self.rehome_transitive_root_node(&root_slot, &inst_owned) {
                     return Ok(());
                 }
                 placement = PlacementDecision::PlaceNew(root_slot);
             }
         }
+
+        // Guard against oscillating non-peer conflicting version cycles
+        // (e.g. A@1.0.0 -> B@1.0.0 -> A@2.0.0 -> B@2.0.0 -> A@1.0.0) and excessive nesting depth.
+        let mut version_sym = NO_SYM;
+        if let PlacementDecision::PlaceNew(ref target_loc) = placement {
+            if target_loc.contains("/node_modules/") {
+                let v_sym = self.strings.intern(&chosen_version.version);
+                version_sym = v_sym;
+                if let Some(anc_loc_sym) = self.ancestor_arena.find_exact_version_ancestor(
+                    task.ancestor_head,
+                    install_name_sym,
+                    pkg_sym,
+                    v_sym,
+                ) {
+                    let anc_loc = self.strings.get(anc_loc_sym);
+                    let pkg_name = self.strings.get(pkg_sym);
+                    if self.graph.nodes.get(anc_loc).is_some_and(|n| {
+                        n.name == pkg_name && n.version == chosen_version.version
+                    }) {
+                        debug!(
+                            "Breaking conflicting-version dependency cycle for '{}@{}': reusing ancestor at '{}'",
+                            pkg_name, chosen_version.version, anc_loc
+                        );
+                        placement = PlacementDecision::Reuse(anc_loc.to_string());
+                    } else {
+                        let install_name = self.strings.get(install_name_sym);
+                        let fallback = self
+                            .graph
+                            .nodes_for_install(install_name)
+                            .and_then(|locs| {
+                                locs.iter()
+                                    .filter(|loc| {
+                                        self.graph.nodes.get(loc.as_str()).is_some_and(|n| {
+                                            n.name == pkg_name && n.version == chosen_version.version
+                                        })
+                                    })
+                                    .min()
+                                    .cloned()
+                            });
+                        if let Some(existing_loc) = fallback {
+                            debug!(
+                                "Breaking conflicting-version dependency cycle for '{}@{}': reusing existing node at '{}'",
+                                pkg_name, chosen_version.version, existing_loc
+                            );
+                            placement = PlacementDecision::Reuse(existing_loc);
+                        } else {
+                            debug!(
+                                "Breaking conflicting-version dependency cycle for '{}@{}' at '{}'",
+                                pkg_name, chosen_version.version, target_loc
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    let target_depth = target_loc
+                        .matches("node_modules")
+                        .count()
+                        .min(u16::MAX as usize) as u16;
+                    if target_depth > MAX_NESTING_DEPTH {
+                        return Err(SolverError::CycleDetected(format!(
+                            "Maximum dependency nesting depth ({MAX_NESTING_DEPTH}) exceeded while placing '{}@{}' at '{}'",
+                            self.strings.get(pkg_sym),
+                            chosen_version.version,
+                            target_loc
+                        )));
+                    }
+                }
+            }
+        }
+
         let parent_skipped = self
             .graph
             .nodes
@@ -2575,7 +2784,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             PlacementDecision::Reuse(existing_loc) => {
                 debug!(
                     "Deduplicated '{}': reusing existing node at '{}'",
-                    dep_spec.install_name, existing_loc
+                    self.strings.get(install_name_sym),
+                    existing_loc
                 );
                 let mut unskipped_names: Option<(String, String)> = None;
                 if let Some(existing) = self.graph.nodes.get_mut(&existing_loc) {
@@ -2589,19 +2799,15 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     }
                 }
                 if let Some((pkg_name, inst_name)) = unskipped_names {
-                    let name_still_skipped = self
-                        .graph
-                        .nodes
-                        .values()
-                        .any(|n| n.flags.skipped && (n.name == pkg_name || n.install_name == pkg_name));
+                    let name_still_skipped = self.graph.nodes.values().any(|n| {
+                        n.flags.skipped && (n.name == pkg_name || n.install_name == pkg_name)
+                    });
                     if !name_still_skipped {
                         self.graph.skipped.remove(&pkg_name);
                     }
-                    let inst_still_skipped = self
-                        .graph
-                        .nodes
-                        .values()
-                        .any(|n| n.flags.skipped && (n.name == inst_name || n.install_name == inst_name));
+                    let inst_still_skipped = self.graph.nodes.values().any(|n| {
+                        n.flags.skipped && (n.name == inst_name || n.install_name == inst_name)
+                    });
                     if !inst_still_skipped {
                         self.graph.skipped.remove(&inst_name);
                     }
@@ -2609,9 +2815,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 self.graph.add_edge(DependencyEdge {
                     from_location: self.strings.get(task.parent_location).to_string(),
                     to_location: existing_loc,
-                    install_name: dep_spec.install_name,
-                    package_name: dep_spec.package_name,
-                    spec: effective_spec,
+                    install_name: self.strings.get(install_name_sym).to_string(),
+                    package_name: self.strings.get(pkg_sym).to_string(),
+                    spec: self.strings.get(eff_spec_sym).to_string(),
                     dep_type: task.dep_type,
                 });
             }
@@ -2621,33 +2827,35 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 // slot. Without this repair, traversal order leaves the
                 // lower version at the root and nests the higher-priority
                 // package, producing the common Jest p-limit mismatch.
-                if target_loc.strip_prefix("node_modules/") == Some(dep_spec.install_name.as_str())
+                let needs_rehome = target_loc.strip_prefix("node_modules/")
+                    == Some(self.strings.get(install_name_sym))
                     && self.graph.nodes.get(&target_loc).is_some_and(|existing| {
-                        existing.name == dep_spec.package_name
-                            && !crate::hoisting::node_satisfies_target(existing, &dep_spec.target)
-                    })
-                {
-                    let _ = self.rehome_transitive_root_node(&target_loc, &dep_spec.install_name);
+                        existing.name == self.strings.get(pkg_sym)
+                            && !crate::hoisting::node_satisfies_target(existing, &target_arc)
+                    });
+                if needs_rehome {
+                    let inst_owned = self.strings.get(install_name_sym).to_string();
+                    let _ = self.rehome_transitive_root_node(&target_loc, &inst_owned);
                 }
+                let install_name_owned = self.strings.get(install_name_sym).to_string();
+                let pkg_name_owned = self.strings.get(pkg_sym).to_string();
+                let eff_spec_owned = self.strings.get(eff_spec_sym).to_string();
                 debug!(
                     "Placing package '{}' (install: '{}', version: '{}') at '{}'",
-                    dep_spec.package_name,
-                    dep_spec.install_name,
-                    chosen_version.version,
-                    target_loc
+                    pkg_name_owned, install_name_owned, chosen_version.version, target_loc
                 );
 
                 let parent_loc = self.strings.get(task.parent_location);
                 let is_bundled = if parent_loc.is_empty() {
                     self.graph.nodes.get("").is_some_and(|p| {
-                        p.is_bundled_dependency(&dep_spec.install_name)
-                            || p.is_bundled_dependency(&dep_spec.package_name)
+                        p.is_bundled_dependency(&install_name_owned)
+                            || p.is_bundled_dependency(&pkg_name_owned)
                     })
                 } else {
                     self.graph.nodes.get(parent_loc).is_some_and(|p| {
                         p.flags.bundled
-                            || p.is_bundled_dependency(&dep_spec.install_name)
-                            || p.is_bundled_dependency(&dep_spec.package_name)
+                            || p.is_bundled_dependency(&install_name_owned)
+                            || p.is_bundled_dependency(&pkg_name_owned)
                     })
                 };
 
@@ -2665,8 +2873,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
 
                 let node = Node {
                     location: target_loc.clone(),
-                    install_name: dep_spec.install_name.clone(),
-                    name: dep_spec.package_name.clone(),
+                    install_name: install_name_owned.clone(),
+                    name: pkg_name_owned.clone(),
                     version: chosen_version.version.clone(),
                     parsed_version: parsed_ver_opt,
                     resolved: chosen_version.dist_tarball.clone(),
@@ -2698,28 +2906,27 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 self.add_graph_node(target_loc.clone(), node);
                 self.activate_invalidated_workspaces(&target_loc);
                 self.activate_deferred_optional_peers(&target_loc);
-                if target_loc.strip_prefix("node_modules/") == Some(dep_spec.install_name.as_str()) {
+                if target_loc.strip_prefix("node_modules/") == Some(install_name_owned.as_str()) {
                     self.dedupe_nested_compatible_nodes(
                         &target_loc,
-                        &dep_spec.package_name,
-                        &dep_spec.install_name,
-                        &dep_spec.target,
+                        &pkg_name_owned,
+                        &install_name_owned,
+                        &target_arc,
                     );
                 }
 
                 if platform_skipped || parent_skipped {
-                    self.graph.skipped.insert(dep_spec.package_name.clone());
-                    self.graph.skipped.insert(dep_spec.install_name.clone());
+                    self.graph.skipped.insert(pkg_name_owned.clone());
+                    self.graph.skipped.insert(install_name_owned.clone());
                 }
 
-                let child_pkg_name = dep_spec.package_name.clone();
                 self.provider.prefetch_tarball_hint(chosen_version);
                 self.graph.add_edge(DependencyEdge {
                     from_location: self.strings.get(task.parent_location).to_string(),
                     to_location: target_loc.clone(),
-                    install_name: dep_spec.install_name,
-                    package_name: dep_spec.package_name,
-                    spec: effective_spec,
+                    install_name: install_name_owned,
+                    package_name: pkg_name_owned,
+                    spec: eff_spec_owned,
                     dep_type: task.dep_type,
                 });
 
@@ -2732,14 +2939,18 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     return Ok(());
                 }
 
-                // Arena-backed ancestor chain: 1 push instead of cloning Vec<String> + Arc.
-                let child_ancestor_head = self.push_ancestor_node(
+                // Arena-backed ancestor chain recording exact (install_name, pkg_name, version, location).
+                if version_sym == NO_SYM {
+                    version_sym = self.strings.intern(&chosen_version.version);
+                }
+                let target_loc_sym = self.strings.intern(&target_loc);
+                let child_ancestor_head = self.push_ancestor_node_placed(
                     task.ancestor_head,
                     pkg_sym,
-                    &child_pkg_name,
-                    Some(&chosen_version.version),
+                    install_name_sym,
+                    version_sym,
+                    target_loc_sym,
                 );
-                let target_loc_sym = self.strings.intern(&target_loc);
                 let child_depth = if target_loc.is_empty() {
                     0
                 } else if target_loc.starts_with("node_modules/")
@@ -2747,7 +2958,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 {
                     1
                 } else {
-                    target_loc.matches("node_modules").count() as u16
+                    target_loc
+                        .matches("node_modules")
+                        .count()
+                        .min(u16::MAX as usize) as u16
                 };
 
                 let bundled_val = if chosen_version.extra.is_empty() {
@@ -3027,7 +3241,11 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                     parent_depth: if peer_scope.is_empty() {
                                         0
                                     } else {
-                                        peer_scope.matches("node_modules").count() as u16
+                                        peer_scope
+                                            .matches("node_modules")
+                                            .count()
+                                            .min(u16::MAX as usize)
+                                            as u16
                                     },
                                     ancestor_head: root_anc_head,
                                     advisory: child_task.raw_spec,
@@ -3059,10 +3277,6 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         Ok(())
     }
 
-    /// Move a transitive root occupant beneath the sole package that still
-    /// requires its version. Direct root dependencies are never moved, and
-    /// ambiguous multi-parent occupants are left untouched for the normal
-    /// conflict-nesting path.
     /// Removes a node and the nodes nested under it, then every node it
     /// reached that nothing outside that set still reaches (Arborist prunes
     /// them; a dependency cycle does not keep itself alive).
@@ -3094,11 +3308,12 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             if has_outgoing_index {
                 if let Some(indices) = self.graph.outgoing_edges_for(&loc) {
                     for &idx in indices {
-                        let edge = &self.graph.edges[idx];
-                        if edge.to_location.contains("node_modules/")
-                            && self.graph.nodes.contains_key(&edge.to_location)
-                        {
-                            work.push_back(edge.to_location.clone());
+                        if let Some(edge) = self.graph.edges.get(idx) {
+                            if edge.to_location.contains("node_modules/")
+                                && self.graph.nodes.contains_key(&edge.to_location)
+                            {
+                                work.push_back(edge.to_location.clone());
+                            }
                         }
                     }
                 }
@@ -3136,9 +3351,12 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             }
             let has_external_incoming = if has_incoming_index {
                 self.graph.incoming_edges_for(loc).is_some_and(|indices| {
-                    indices
-                        .iter()
-                        .any(|&idx| !reached.contains(&self.graph.edges[idx].from_location))
+                    indices.iter().any(|&idx| {
+                        self.graph
+                            .edges
+                            .get(idx)
+                            .is_some_and(|e| !reached.contains(&e.from_location))
+                    })
                 })
             } else {
                 self.graph
@@ -3157,9 +3375,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             if has_outgoing_index {
                 if let Some(indices) = self.graph.outgoing_edges_for(&loc) {
                     for &idx in indices {
-                        let edge = &self.graph.edges[idx];
-                        if reached.contains(&edge.to_location) {
-                            work.push_back(edge.to_location.clone());
+                        if let Some(edge) = self.graph.edges.get(idx) {
+                            if reached.contains(&edge.to_location) {
+                                work.push_back(edge.to_location.clone());
+                            }
                         }
                     }
                 }
@@ -3173,10 +3392,12 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             nested_buf.clear();
             nested_buf.push_str(&loc);
             nested_buf.push_str("/node_modules/");
-            for (key, _) in self.graph.nodes.range(nested_buf.clone()..) {
-                if !key.starts_with(nested_buf.as_str()) {
-                    break;
-                }
+            for (key, _) in self
+                .graph
+                .nodes
+                .range::<str, _>((Included(nested_buf.as_str()), Unbounded))
+                .take_while(|(k, _)| k.starts_with(nested_buf.as_str()))
+            {
                 if reached.contains(key) {
                     work.push_back(key.clone());
                 }
@@ -3187,6 +3408,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             if !kept.contains(&loc) {
                 detached.insert(loc);
             }
+        }
+        if detached.is_empty() {
+            return;
         }
         if self.options.prefer_dedupe {
             for loc in &detached {
@@ -3201,10 +3425,15 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             .retain(|edge| !detached.contains(&edge.from_location));
         self.graph.rebuild_indices();
         let strings = &self.strings;
-        self.queue.retain(
-            |task| !detached.contains(strings.get(task.parent_location)),
-            strings,
-        );
+        if self
+            .queue
+            .any_matching(|task| detached.contains(strings.get(task.parent_location)))
+        {
+            self.queue.retain(
+                |task| !detached.contains(strings.get(task.parent_location)),
+                strings,
+            );
+        }
         for tasks in self.deferred_workspaces.values_mut() {
             tasks.retain(|task| !detached.contains(strings.get(task.parent_location)));
         }
@@ -3213,8 +3442,21 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         }
     }
 
+    /// Move a transitive root occupant beneath the sole package that still
+    /// requires its version. Direct root dependencies are never moved, and
+    /// ambiguous multi-parent occupants are left untouched for the normal
+    /// conflict-nesting path.
     fn rehome_transitive_root_node(&mut self, root_location: &str, install_name: &str) -> bool {
         use std::ops::Bound::{Included, Unbounded};
+        if self
+            .rehome_counts
+            .get(install_name)
+            .copied()
+            .unwrap_or(0)
+            >= MAX_REHOMES_PER_PACKAGE
+        {
+            return false;
+        }
         if let Some(ref lockfile) = self.options.lockfile {
             if lockfile.packages.contains_key(root_location)
                 && !self.options.unlocked_packages.contains(install_name)
@@ -3226,29 +3468,39 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 return false;
             }
         }
-        let incoming: Vec<&DependencyEdge> = if self.graph.has_incoming_index() {
+        let Some(existing_node) = self.graph.nodes.get(root_location).cloned() else {
+            return false;
+        };
+        let incoming_indices: Vec<usize> = if self.graph.has_incoming_index() {
             self.graph
                 .incoming_edges_for(root_location)
-                .map(|idxs| idxs.iter().map(|&i| &self.graph.edges[i]).collect())
+                .map(|idxs| idxs.to_vec())
                 .unwrap_or_default()
         } else {
             self.graph
                 .edges
                 .iter()
-                .filter(|edge| edge.to_location == root_location)
+                .enumerate()
+                .filter_map(|(i, edge)| (edge.to_location == root_location).then_some(i))
                 .collect()
         };
-        if incoming.is_empty() || incoming.iter().any(|edge| edge.from_location.is_empty()) {
+        if incoming_indices.is_empty() {
             return false;
         }
-        let Some(existing_node) = self.graph.nodes.get(root_location).cloned() else {
-            return false;
-        };
-        let mut parent: Option<&str> = None;
+        let mut parent: Option<String> = None;
         let mut any_compatible = false;
-        for edge in &incoming {
-            let compatible = cached_target_rc(&edge.spec)
-                .is_some_and(|target| crate::hoisting::node_satisfies_target(&existing_node, &target));
+        for idx in incoming_indices {
+            let Some(edge) = self.graph.edges.get(idx) else {
+                continue;
+            };
+            if edge.from_location.is_empty() {
+                return false;
+            }
+            let compatible = cached_target_with_cache(
+                Some(&mut self.hoist_target_cache),
+                &edge.spec,
+            )
+            .is_some_and(|target| crate::hoisting::node_satisfies_target(&existing_node, &target));
             if !compatible {
                 continue;
             }
@@ -3259,8 +3511,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             ) {
                 return false;
             }
-            match parent {
-                None => parent = Some(edge.from_location.as_str()),
+            match parent.as_deref() {
+                None => parent = Some(edge.from_location.clone()),
                 Some(p) if p == edge.from_location.as_str() => {}
                 Some(_) => return false,
             }
@@ -3268,7 +3520,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         if !any_compatible {
             return false;
         }
-        let parent = parent.unwrap().to_string();
+        let Some(parent) = parent else {
+            return false;
+        };
         let nested = format!("{parent}/node_modules/{install_name}");
         if self.graph.nodes.contains_key(&nested) {
             return false;
@@ -3276,6 +3530,10 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         let Some(mut node) = self.graph.nodes.remove(root_location) else {
             return false;
         };
+        *self
+            .rehome_counts
+            .entry(install_name.to_string())
+            .or_default() += 1;
         node.location = nested.clone();
         self.graph.nodes.insert(nested.clone(), node);
 
@@ -3290,10 +3548,11 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             .collect();
         for child_key in child_keys {
             if let Some(mut child_node) = self.graph.nodes.remove(&child_key) {
-                let suffix = &child_key[root_location.len()..];
-                let new_loc = format!("{nested}{suffix}");
-                child_node.location = new_loc.clone();
-                self.graph.nodes.insert(new_loc, child_node);
+                if let Some(suffix) = child_key.strip_prefix(root_location) {
+                    let new_loc = format!("{nested}{suffix}");
+                    child_node.location = new_loc.clone();
+                    self.graph.nodes.insert(new_loc, child_node);
+                }
             }
         }
 
@@ -3301,53 +3560,84 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         for edge in &mut self.graph.edges {
             if edge.from_location == root_location {
                 edge.from_location = nested.clone();
-            } else if edge.from_location.starts_with(&prefix) {
-                let suffix = &edge.from_location[root_location.len()..];
-                edge.from_location = format!("{nested}{suffix}");
+            } else if let Some(suffix) = edge.from_location.strip_prefix(root_location) {
+                if suffix.starts_with("/node_modules/") {
+                    edge.from_location = format!("{nested}{suffix}");
+                }
             }
 
             if edge.to_location == root_location {
-                let keep_nested = cached_target_rc(&edge.spec).is_some_and(|target| {
+                let keep_nested = cached_target_with_cache(
+                    Some(&mut self.hoist_target_cache),
+                    &edge.spec,
+                )
+                .is_some_and(|target| {
                     crate::hoisting::node_satisfies_target(&existing_node, &target)
                 });
                 if keep_nested {
                     edge.to_location = nested.clone();
                 }
-            } else if edge.to_location.starts_with(&prefix) {
-                let suffix = &edge.to_location[root_location.len()..];
-                edge.to_location = format!("{nested}{suffix}");
+            } else if let Some(suffix) = edge.to_location.strip_prefix(root_location) {
+                if suffix.starts_with("/node_modules/") {
+                    edge.to_location = format!("{nested}{suffix}");
+                }
             }
         }
         self.graph.rebuild_indices();
 
         // Children waiting to expand still belong to the moved package.
-        for mut task in self.queue.drain_all(&self.strings) {
-            let new_loc = {
-                let old_loc = self.strings.get(task.parent_location);
-                if old_loc == root_location || old_loc.starts_with(&prefix) {
-                    Some(format!("{nested}{}", &old_loc[root_location.len()..]))
-                } else {
-                    None
-                }
-            };
-            if let Some(nl) = new_loc {
-                task.parent_depth = nl.matches("node_modules").count() as u16;
-                task.parent_location = self.strings.intern_owned(nl);
-            }
-            self.queue.push_task(task, &self.strings);
-        }
-        for tasks in self.deferred_optional_peers.values_mut() {
-            for task in tasks {
+        // Only drain/re-push the queue if at least one queued task actually matches.
+        let has_matching_queued = self.queue.any_matching(|task| {
+            let old_loc = self.strings.get(task.parent_location);
+            old_loc == root_location || old_loc.starts_with(&prefix)
+        });
+        if has_matching_queued {
+            for mut task in self.queue.drain_all(&self.strings) {
                 let new_loc = {
                     let old_loc = self.strings.get(task.parent_location);
-                    if old_loc == root_location || old_loc.starts_with(&prefix) {
-                        Some(format!("{nested}{}", &old_loc[root_location.len()..]))
+                    if old_loc == root_location {
+                        Some(nested.clone())
+                    } else if let Some(suffix) = old_loc.strip_prefix(root_location) {
+                        if suffix.starts_with("/node_modules/") {
+                            Some(format!("{nested}{suffix}"))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
                 };
                 if let Some(nl) = new_loc {
-                    task.parent_depth = nl.matches("node_modules").count() as u16;
+                    task.parent_depth = nl
+                        .matches("node_modules")
+                        .count()
+                        .min(u16::MAX as usize) as u16;
+                    task.parent_location = self.strings.intern_owned(nl);
+                }
+                self.queue.push_task(task, &self.strings);
+            }
+        }
+        for tasks in self.deferred_optional_peers.values_mut() {
+            for task in tasks {
+                let new_loc = {
+                    let old_loc = self.strings.get(task.parent_location);
+                    if old_loc == root_location {
+                        Some(nested.clone())
+                    } else if let Some(suffix) = old_loc.strip_prefix(root_location) {
+                        if suffix.starts_with("/node_modules/") {
+                            Some(format!("{nested}{suffix}"))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(nl) = new_loc {
+                    task.parent_depth = nl
+                        .matches("node_modules")
+                        .count()
+                        .min(u16::MAX as usize) as u16;
                     task.parent_location = self.strings.intern_owned(nl);
                 }
             }
@@ -3409,7 +3699,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             let mut safe = true;
             if let Some(edge_indices) = self.graph.incoming_edges_for(&candidate) {
                 for &edge_idx in edge_indices {
-                    let edge = &self.graph.edges[edge_idx];
+                    let Some(edge) = self.graph.edges.get(edge_idx) else {
+                        continue;
+                    };
                     if edge.to_location != candidate {
                         continue;
                     }
@@ -3478,6 +3770,13 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         }
         self.indices_dirty = true;
 
+        let has_any_outgoing = !self.graph.has_outgoing_index()
+            || approved_candidates.iter().any(|c| {
+                self.graph
+                    .outgoing_edges_for(c)
+                    .is_some_and(|v| !v.is_empty())
+            });
+
         let mut removed_set: FastSet<String> = fast_set_with_capacity(approved_candidates.len());
         let mut removed_syms: FastSet<SymId> = fast_set_with_capacity(approved_candidates.len());
         for candidate in &approved_candidates {
@@ -3495,17 +3794,24 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             removed_set.insert(candidate.clone());
         }
 
-        let before_edges = self.graph.edges.len();
-        self.graph
-            .edges
-            .retain(|edge| !removed_set.contains(edge.from_location.as_str()));
-        if self.graph.edges.len() < before_edges {
-            self.graph.rebuild_edge_indices();
+        if has_any_outgoing {
+            let before_edges = self.graph.edges.len();
+            self.graph
+                .edges
+                .retain(|edge| !removed_set.contains(edge.from_location.as_str()));
+            if self.graph.edges.len() < before_edges {
+                self.graph.rebuild_edge_indices();
+            }
         }
 
         // Prune queued or deferred child tasks whose parent was deleted.
-        self.queue
-            .retain(|task| !removed_syms.contains(&task.parent_location), &self.strings);
+        if self
+            .queue
+            .any_matching(|task| removed_syms.contains(&task.parent_location))
+        {
+            self.queue
+                .retain(|task| !removed_syms.contains(&task.parent_location), &self.strings);
+        }
         for tasks in self.deferred_optional_peers.values_mut() {
             tasks.retain(|task| !removed_syms.contains(&task.parent_location));
         }
@@ -3524,7 +3830,6 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         }
     }
 
-    /// Selects the highest version matching target constraint in a single linear pass (O(N), zero Vec allocations, zero metadata clones).
     /// buildIdealTree loads every root edge's peer set (nodeFromEdge) before
     /// placing any of them, so a root dependency whose required peer cannot
     /// agree with the root's own edge to that peer fails first, as "unable to
@@ -3610,7 +3915,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 }
                 let (Some(root_dep), Some(peer_target)) = (
                     DependencySpec::parse(peer, root_spec).ok(),
-                    cached_target_rc(peer_spec),
+                    cached_target_with_cache(Some(&mut self.hoist_target_cache), peer_spec),
                 ) else {
                     continue;
                 };
@@ -3621,68 +3926,47 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 {
                     continue;
                 }
-            let peer_sym = self.strings.intern(peer);
-            let peer_idx = peer_sym.0 as usize;
-            let peer_used_cache = Self::is_cacheable_target(&root_target)
-                && self
-                    .pkg_cache
-                    .get(peer_idx)
-                    .and_then(|e| e.as_ref())
-                    .is_some_and(|e| e.allowed_root);
-            let Some(mut peer_meta) = self
-                .get_cached_meta_by_sym(peer_sym, peer, root_spec, &root_target, true)
-                .ok()
-                .flatten()
-            else {
-                continue;
-            };
-            // nodeFromEdge(parentEdge, ..., peerEdge): the root's choice,
-            // steered by the peer edge, must also satisfy the peer edge.
-            let peer_target_slice = std::slice::from_ref(&peer_target);
-            let mut root_choice_opt = self
-                .select_version_cached("", peer, peer, &peer_meta, &root_target, peer_target_slice)
-                .or_else(|| {
-                    self.select_version_cached("", peer, peer, &peer_meta, &root_target, &[])
-                });
-            if root_choice_opt.is_none() && peer_used_cache {
-                if let Ok(Some(fresh_raw)) =
-                    self.provider.get_package_for_edge(peer, root_spec, true)
-                {
-                    let fresh_arc = Arc::new(CachedPackageMeta::from_meta(fresh_raw));
-                    let retried = self
-                        .select_version_cached(
-                            "",
-                            peer,
-                            peer,
-                            &fresh_arc,
-                            &root_target,
-                            peer_target_slice,
-                        )
-                        .or_else(|| {
-                            self.select_version_cached(
-                                "",
-                                peer,
-                                peer,
-                                &fresh_arc,
-                                &root_target,
-                                &[],
-                            )
-                        });
-                    if retried.is_some()
-                        || fresh_arc.entries.len() >= peer_meta.entries.len()
-                        || fresh_arc.dist_tags != peer_meta.dist_tags
+                let peer_sym = self.strings.intern(peer);
+                let peer_idx = peer_sym.0 as usize;
+                let peer_used_cache = Self::is_cacheable_target(&root_target)
+                    && self
+                        .pkg_cache
+                        .get(peer_idx)
+                        .and_then(|e| e.as_ref())
+                        .is_some_and(|e| e.allowed_root);
+                let Some(mut peer_meta) = self
+                    .get_cached_meta_by_sym(peer_sym, peer, root_spec, &root_target, true)
+                    .ok()
+                    .flatten()
+                else {
+                    continue;
+                };
+                // nodeFromEdge(parentEdge, ..., peerEdge): the root's choice,
+                // steered by the peer edge, must also satisfy the peer edge.
+                let peer_target_slice = std::slice::from_ref(&peer_target);
+                let mut root_choice_opt = self
+                    .select_version_cached(
+                        "",
+                        peer,
+                        peer,
+                        &peer_meta,
+                        &root_target,
+                        peer_target_slice,
+                    )
+                    .or_else(|| {
+                        self.select_version_cached("", peer, peer, &peer_meta, &root_target, &[])
+                    });
+                if root_choice_opt.is_none() && peer_used_cache {
+                    if let Ok(Some(fresh_raw)) =
+                        self.provider.get_package_for_edge(peer, root_spec, true)
                     {
-                        if let Some(Some(entry)) = self.pkg_cache.get_mut(peer_idx) {
-                            entry.meta = Arc::clone(&fresh_arc);
-                            entry.version_memo.clear();
-                        }
-                        peer_meta = fresh_arc;
-                        root_choice_opt = self
+                        let fresh_arc = Arc::new(CachedPackageMeta::from_meta(fresh_raw));
+                        let retried = self
                             .select_version_cached(
                                 "",
                                 peer,
                                 peer,
-                                &peer_meta,
+                                &fresh_arc,
                                 &root_target,
                                 peer_target_slice,
                             )
@@ -3691,17 +3975,45 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                     "",
                                     peer,
                                     peer,
-                                    &peer_meta,
+                                    &fresh_arc,
                                     &root_target,
                                     &[],
                                 )
                             });
+                        if retried.is_some()
+                            || fresh_arc.entries.len() >= peer_meta.entries.len()
+                            || fresh_arc.dist_tags != peer_meta.dist_tags
+                        {
+                            if let Some(Some(entry)) = self.pkg_cache.get_mut(peer_idx) {
+                                entry.meta = Arc::clone(&fresh_arc);
+                                entry.version_memo.clear();
+                            }
+                            peer_meta = fresh_arc;
+                            root_choice_opt = self
+                                .select_version_cached(
+                                    "",
+                                    peer,
+                                    peer,
+                                    &peer_meta,
+                                    &root_target,
+                                    peer_target_slice,
+                                )
+                                .or_else(|| {
+                                    self.select_version_cached(
+                                        "",
+                                        peer,
+                                        peer,
+                                        &peer_meta,
+                                        &root_target,
+                                        &[],
+                                    )
+                                });
+                        }
                     }
                 }
-            }
-            let Some(root_choice) = root_choice_opt else {
-                continue;
-            };
+                let Some(root_choice) = root_choice_opt else {
+                    continue;
+                };
                 let satisfies =
                     crate::hoisting::version_satisfies_target(&root_choice.version, &peer_target);
                 if satisfies {
@@ -3820,7 +4132,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             self.graph
                 .incoming_edges_for(location)
                 .and_then(|idxs| idxs.iter().min())
-                .map(|&idx| &self.graph.edges[idx])
+                .and_then(|&idx| self.graph.edges.get(idx))
         } else {
             self.graph.edges.iter().find(|e| e.to_location == location)
         };
@@ -4124,7 +4436,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
             target,
             advisories,
         )
-        .map(|idx| &meta.entries[idx])
+        .and_then(|idx| meta.entries.get(idx))
     }
 
     fn select_version_idx_cached<'s>(
@@ -4151,7 +4463,8 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         if !is_unlocked {
             if let Some(ref lockfile) = self.options.lockfile {
                 let mut found_pkg = None;
-                let mut cand_buf = String::with_capacity(parent_location.len() + install_name.len() + 16);
+                let mut cand_buf =
+                    String::with_capacity(parent_location.len() + install_name.len() + 16);
                 for scope in crate::hoisting::iter_ancestor_scopes(parent_location) {
                     cand_buf.clear();
                     if scope.is_empty() {
@@ -4252,15 +4565,99 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 };
 
                 if self.options.prefer_dedupe {
-                    let mut scope_buf =
-                        String::with_capacity(parent_location.len() + install_name.len() + 16);
-                    if let Some(loc) = DependencyGraph::find_in_scope_hierarchy(
-                        &self.graph.nodes,
-                        parent_location,
-                        install_name,
-                        &mut scope_buf,
-                    ) {
-                        if let Some(existing_node) = self.graph.nodes.get(loc) {
+                    if !self.dedupe_cache_dirty {
+                        // Fast exit: if no node of `pkg_name` is placed anywhere in the graph yet,
+                        // skip both the ancestor scope walk and the placed-version scan.
+                        if let Some(placed_vers) = self.dedupe_ver_counts.get(pkg_name) {
+                            if !placed_vers.is_empty() {
+                                // 1. Prefer the nearest visible node in scope hierarchy (zero-alloc).
+                                let mut visible_node: Option<&Node> = None;
+                                for scope in crate::hoisting::iter_ancestor_scopes(parent_location)
+                                {
+                                    if let Some(n) = crate::hoisting::with_scoped_path(
+                                        scope,
+                                        install_name,
+                                        |loc| self.graph.nodes.get(loc),
+                                    ) {
+                                        visible_node = Some(n);
+                                        break;
+                                    }
+                                }
+                                if let Some(existing_node) = visible_node {
+                                    if existing_node.name == pkg_name {
+                                        let cached_rc = if existing_node.parsed_version.is_none() {
+                                            cached_version_rc(&existing_node.version)
+                                        } else {
+                                            None
+                                        };
+                                        let parsed_opt = existing_node
+                                            .parsed_version
+                                            .as_ref()
+                                            .or(cached_rc.as_deref());
+                                        if let Some(parsed) = parsed_opt {
+                                            if range.satisfies(parsed)
+                                                && is_safe(parsed)
+                                                && advisories.iter().all(|target| {
+                                                    parsed_version_satisfies_target(
+                                                        parsed,
+                                                        Some(&existing_node.version),
+                                                        target,
+                                                    )
+                                                })
+                                            {
+                                                if let Some(idx) =
+                                                    meta.get_idx_by_key(&existing_node.version)
+                                                {
+                                                    if meta.entries[idx].deprecated.is_none() {
+                                                        return Some(idx);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 2. `placed_vers` is deterministically sorted descending by `(Version, String)`,
+                                // so the first compatible undeprecated entry wins immediately.
+                                let mut first_deprecated: Option<usize> = None;
+                                for (v_str, parsed, _) in placed_vers {
+                                    if range.satisfies(parsed)
+                                        && is_safe(parsed)
+                                        && advisories.iter().all(|target| {
+                                            parsed_version_satisfies_target(
+                                                parsed,
+                                                Some(v_str),
+                                                target,
+                                            )
+                                        })
+                                    {
+                                        if let Some(idx) = meta.get_idx_by_key(v_str) {
+                                            if meta.entries[idx].deprecated.is_none() {
+                                                return Some(idx);
+                                            } else if first_deprecated.is_none() {
+                                                first_deprecated = Some(idx);
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(idx) = first_deprecated {
+                                    return Some(idx);
+                                }
+                            }
+                        }
+                    } else {
+                        let mut visible_node: Option<&Node> = None;
+                        for scope in crate::hoisting::iter_ancestor_scopes(parent_location) {
+                            if let Some(n) = crate::hoisting::with_scoped_path(
+                                scope,
+                                install_name,
+                                |loc| self.graph.nodes.get(loc),
+                            ) {
+                                visible_node = Some(n);
+                                break;
+                            }
+                        }
+                        if let Some(existing_node) = visible_node {
                             if existing_node.name == pkg_name {
                                 let cached_rc = if existing_node.parsed_version.is_none() {
                                     cached_version_rc(&existing_node.version)
@@ -4282,7 +4679,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                             )
                                         })
                                     {
-                                        if let Some(idx) = meta.get_idx_by_key(&existing_node.version) {
+                                        if let Some(idx) =
+                                            meta.get_idx_by_key(&existing_node.version)
+                                        {
                                             if meta.entries[idx].deprecated.is_none() {
                                                 return Some(idx);
                                             }
@@ -4291,42 +4690,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                 }
                             }
                         }
-                    }
 
-                    if !self.dedupe_cache_dirty {
-                        if let Some(placed_vers) = self.dedupe_ver_counts.get(pkg_name) {
-                            let mut best_undep: Option<(usize, &'s Version)> = None;
-                            let mut best_any: Option<(usize, &'s Version)> = None;
-                            for (v_str, parsed, _) in placed_vers {
-                                if let Some((_, best_v)) = best_undep {
-                                    if parsed <= best_v {
-                                        continue;
-                                    }
-                                }
-                                if range.satisfies(parsed)
-                                    && is_safe(parsed)
-                                    && advisories.iter().all(|target| {
-                                        parsed_version_satisfies_target(parsed, Some(v_str), target)
-                                    })
-                                {
-                                    if let Some(idx) = meta.get_idx_by_key(v_str) {
-                                        if meta.entries[idx].deprecated.is_none() {
-                                            best_undep = Some((idx, parsed));
-                                        } else if best_undep.is_none()
-                                            && best_any.is_none_or(|(_, bv)| parsed > bv)
-                                        {
-                                            best_any = Some((idx, parsed));
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some((idx, _)) = best_undep {
-                                return Some(idx);
-                            } else if let Some((idx, _)) = best_any {
-                                return Some(idx);
-                            }
-                        }
-                    } else {
                         let mut best_placed_undeprecated: Option<(usize, Version)> = None;
                         let mut best_placed: Option<(usize, Version)> = None;
                         let mut checked_vers: [&'s str; 8] = [""; 8];
@@ -4602,22 +4966,43 @@ fn validate_fast_path_graph(
     overrides: &Overrides,
 ) -> bool {
     let mut node_by_loc: FastMap<&str, &Node> = fast_map_with_capacity(graph.nodes.len());
+    let mut root_nm_by_name: FastMap<&str, &Node> = fast_map_with_capacity(graph.nodes.len());
+    let mut parent_scopes: FastSet<&str> = fast_set_with_capacity(graph.nodes.len() / 8 + 8);
     for (loc, node) in &graph.nodes {
-        node_by_loc.insert(loc.as_str(), node);
+        let loc_str = loc.as_str();
+        node_by_loc.insert(loc_str, node);
+        if let Some(leaf) = loc_str.strip_prefix("node_modules/") {
+            if !leaf.contains("/node_modules/") {
+                root_nm_by_name.insert(leaf, node);
+            }
+        }
+        if let Some(parent) = crate::hoisting::parent_scope(loc_str) {
+            if !parent.is_empty() {
+                parent_scopes.insert(parent);
+            }
+        }
     }
     let mut buf = String::with_capacity(128);
+    let mut target_cache: SolverTargetCache = fast_map_with_capacity(128);
     let has_overrides = !overrides.rules.is_empty();
 
     for (loc, node) in &graph.nodes {
         if node.flags.skipped {
             continue;
         }
+        let loc_str = loc.as_str();
+        let is_leaf_under_root = (loc_str.is_empty()
+            || crate::hoisting::parent_scope(loc_str) == Some(""))
+            && !parent_scopes.contains(loc_str);
 
         // Direct prod dependencies
         for (dep_name, dep_spec) in &node.dependencies {
             if !validate_fast_path_dep(
                 &node_by_loc,
-                loc,
+                &root_nm_by_name,
+                &parent_scopes,
+                is_leaf_under_root,
+                loc_str,
                 dep_name,
                 dep_spec,
                 DependencyType::Prod,
@@ -4625,17 +5010,21 @@ fn validate_fast_path_graph(
                 overrides,
                 has_overrides,
                 &mut buf,
+                &mut target_cache,
             ) {
                 return false;
             }
         }
 
         // devDependencies (only checked on root node if options.dev)
-        if loc.is_empty() && options.dev {
+        if loc_str.is_empty() && options.dev {
             for (dep_name, dep_spec) in &node.dev_dependencies {
                 if !validate_fast_path_dep(
                     &node_by_loc,
-                    loc,
+                    &root_nm_by_name,
+                    &parent_scopes,
+                    is_leaf_under_root,
+                    loc_str,
                     dep_name,
                     dep_spec,
                     DependencyType::Dev,
@@ -4643,6 +5032,7 @@ fn validate_fast_path_graph(
                     overrides,
                     has_overrides,
                     &mut buf,
+                    &mut target_cache,
                 ) {
                     return false;
                 }
@@ -4653,7 +5043,10 @@ fn validate_fast_path_graph(
         for (dep_name, dep_spec) in &node.optional_dependencies {
             if !validate_fast_path_dep(
                 &node_by_loc,
-                loc,
+                &root_nm_by_name,
+                &parent_scopes,
+                is_leaf_under_root,
+                loc_str,
                 dep_name,
                 dep_spec,
                 DependencyType::Optional,
@@ -4661,6 +5054,7 @@ fn validate_fast_path_graph(
                 overrides,
                 has_overrides,
                 &mut buf,
+                &mut target_cache,
             ) {
                 return false;
             }
@@ -4685,7 +5079,10 @@ fn validate_fast_path_graph(
                 };
                 if !validate_fast_path_dep(
                     &node_by_loc,
-                    loc,
+                    &root_nm_by_name,
+                    &parent_scopes,
+                    is_leaf_under_root,
+                    loc_str,
                     dep_name,
                     dep_spec,
                     peer_type,
@@ -4693,6 +5090,7 @@ fn validate_fast_path_graph(
                     overrides,
                     has_overrides,
                     &mut buf,
+                    &mut target_cache,
                 ) {
                     return false;
                 }
@@ -4704,9 +5102,13 @@ fn validate_fast_path_graph(
 }
 
 #[inline]
-fn fast_path_node_satisfies_target(target_node: &Node, target: &PackageTarget) -> bool {
+fn fast_path_node_satisfies_target(
+    target_node: &Node,
+    target: &PackageTarget,
+    target_cache: &mut SolverTargetCache,
+) -> bool {
     if let PackageTarget::Alias { target: inner, .. } = target {
-        return fast_path_node_satisfies_target(target_node, inner);
+        return fast_path_node_satisfies_target(target_node, inner, target_cache);
     }
     if crate::hoisting::node_satisfies_target(target_node, target) {
         return true;
@@ -4737,12 +5139,13 @@ fn fast_path_node_satisfies_target(target_node: &Node, target: &PackageTarget) -
                             && crate::hoisting::is_git_hex_hash(rc, 40)
                         {
                             if let Some(semver_spec) = c.strip_prefix("semver:").map(str::trim) {
-                                return cached_target_rc(semver_spec).is_some_and(|range_target| {
-                                    crate::hoisting::node_satisfies_target(
-                                        target_node,
-                                        &range_target,
-                                    )
-                                });
+                                return cached_target_with_cache(Some(target_cache), semver_spec)
+                                    .is_some_and(|range_target| {
+                                        crate::hoisting::node_satisfies_target(
+                                            target_node,
+                                            &range_target,
+                                        )
+                                    });
                             }
                             return true;
                         }
@@ -4754,8 +5157,12 @@ fn fast_path_node_satisfies_target(target_node: &Node, target: &PackageTarget) -
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_fast_path_dep(
     node_by_loc: &FastMap<&str, &Node>,
+    root_nm_by_name: &FastMap<&str, &Node>,
+    parent_scopes: &FastSet<&str>,
+    is_leaf_under_root: bool,
     from_loc: &str,
     dep_name: &str,
     raw_spec: &str,
@@ -4764,22 +5171,31 @@ fn validate_fast_path_dep(
     overrides: &Overrides,
     has_overrides: bool,
     buf: &mut String,
+    target_cache: &mut SolverTargetCache,
 ) -> bool {
-    let mut target_node_opt: Option<&Node> = None;
-    for scope in crate::hoisting::iter_ancestor_scopes(from_loc) {
-        buf.clear();
-        if scope.is_empty() {
-            buf.push_str("node_modules/");
-        } else {
+    let target_node_opt: Option<&Node> = if is_leaf_under_root {
+        root_nm_by_name.get(dep_name).copied()
+    } else {
+        let mut found: Option<&Node> = None;
+        for scope in crate::hoisting::iter_ancestor_scopes(from_loc) {
+            if scope.is_empty() {
+                found = root_nm_by_name.get(dep_name).copied();
+                break;
+            }
+            if !parent_scopes.contains(scope) {
+                continue;
+            }
+            buf.clear();
             buf.push_str(scope);
             buf.push_str("/node_modules/");
+            buf.push_str(dep_name);
+            if let Some(&n) = node_by_loc.get(buf.as_str()) {
+                found = Some(n);
+                break;
+            }
         }
-        buf.push_str(dep_name);
-        if let Some(&n) = node_by_loc.get(buf.as_str()) {
-            target_node_opt = Some(n);
-            break;
-        }
-    }
+        found
+    };
 
     let Some(target_node) = target_node_opt else {
         // Missing target
@@ -4884,7 +5300,11 @@ fn validate_fast_path_dep(
             };
             if let Ok(parsed_override) = DependencySpec::parse(dep_name, &final_override) {
                 return target_node.name == parsed_override.package_name
-                    && fast_path_node_satisfies_target(target_node, &parsed_override.target);
+                    && fast_path_node_satisfies_target(
+                        target_node,
+                        &parsed_override.target,
+                        target_cache,
+                    );
             }
             return false;
         }
@@ -4897,12 +5317,12 @@ fn validate_fast_path_dep(
             return false;
         };
         let sub = sub_spec.unwrap_or("*");
-        let Some(t) = cached_target_rc(sub) else {
+        let Some(t) = cached_target_with_cache(Some(target_cache), sub) else {
             return false;
         };
         (real_name, t)
     } else {
-        let Some(t) = cached_target_rc(effective_spec) else {
+        let Some(t) = cached_target_with_cache(Some(target_cache), effective_spec) else {
             return false;
         };
         (dep_name.trim(), t)
@@ -4912,7 +5332,7 @@ fn validate_fast_path_dep(
         return false;
     }
 
-    if !fast_path_node_satisfies_target(target_node, &target_rc) {
+    if !fast_path_node_satisfies_target(target_node, &target_rc, target_cache) {
         if dep_type == DependencyType::Peer || dep_type == DependencyType::PeerOptional {
             return !options.is_strict_peers();
         }
@@ -5088,6 +5508,12 @@ mod tests {
         node_by_loc.insert("node_modules/a", &node_a);
         node_by_loc.insert("node_modules/b", &node_b);
         node_by_loc.insert("node_modules/c", &node_c);
+        let mut root_nm_by_name: FastMap<&str, &Node> = FastMap::default();
+        root_nm_by_name.insert("a", &node_a);
+        root_nm_by_name.insert("b", &node_b);
+        root_nm_by_name.insert("c", &node_c);
+        let parent_scopes: FastSet<&str> = FastSet::default();
+        let mut target_cache: SolverTargetCache = FastMap::default();
 
         let overrides = Overrides::from_json_value(
             Some(&serde_json::json!({
@@ -5103,6 +5529,9 @@ mod tests {
         assert!(
             !validate_fast_path_dep(
                 &node_by_loc,
+                &root_nm_by_name,
+                &parent_scopes,
+                true,
                 "node_modules/b",
                 "c",
                 "^1.0.0",
@@ -5111,6 +5540,7 @@ mod tests {
                 &overrides,
                 true,
                 &mut buf,
+                &mut target_cache,
             ),
             "nested override targeting `c` must force full logical-ancestry resolution instead of accepting hoisted `c@1.0.0`"
         );

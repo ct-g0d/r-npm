@@ -661,48 +661,49 @@ pub(crate) fn determine_placement_with_peers_cached(
         });
     }
 
-    // Attempt 1: Check root node_modules (zero String alloc on hit)
-    let mut root_unshadowed = false;
-    if let Some(decision) = with_scoped_path("", install_name, |root_loc| {
-        if let Some(existing) = graph.nodes.get(root_loc) {
+    // Check once via install index whether any nested `<scope>/node_modules/<install_name>`
+    // can possibly exist anywhere in the graph.
+    let may_have_nested = !graph.has_install_index()
+        || graph.nodes_for_install(install_name).is_some_and(|locs| {
+            let min_nested_len = 14 + install_name.len();
+            locs.iter()
+                .any(|l| l.len() > min_nested_len && l.contains("/node_modules/"))
+        });
+
+    let root_existing: Option<&crate::graph::Node> =
+        with_scoped_path("", install_name, |root_loc| graph.nodes.get(root_loc));
+    let first_parent = parent_scope(parent_location);
+    let has_intermediate_ancestors = first_parent.is_some_and(|p| !p.is_empty());
+
+    // Fast Path A: no nested node for `install_name` exists anywhere in the graph.
+    // Neither shadowing nor intermediate/parent occupancy can exist.
+    if !may_have_nested {
+        if let Some(existing) = root_existing {
             if existing.name == package_name
                 && node_satisfies_target(existing, target)
-                && reuse_peer_set(existing, root_loc, &mut target_cache)
-                && !is_shadowed_by_incompatible_between(
-                    graph,
-                    parent_location,
-                    "",
-                    install_name,
-                    target,
-                )
+                && reuse_peer_set(existing, &existing.location, &mut target_cache)
             {
-                return Some(PlacementDecision::Reuse(root_loc.to_owned()));
+                return PlacementDecision::Reuse(existing.location.clone());
             }
-        } else if strategy != PlacementStrategy::Shallow
-            && !is_shadowed_by_incompatible_between(graph, parent_location, "", install_name, target)
-        {
-            root_unshadowed = true;
-            if !candidate_peer_conflict(
-                graph,
-                root_loc,
-                parent_location,
-                dependencies,
-                peer_dependencies,
-                peer_dependencies_meta,
-                placing_peer,
-                target_cache.as_deref_mut(),
-            ) {
-                return Some(PlacementDecision::PlaceNew(root_loc.to_owned()));
+        } else if strategy != PlacementStrategy::Shallow {
+            if let Some(decision) = with_scoped_path("", install_name, |root_loc| {
+                (!candidate_peer_conflict(
+                    graph,
+                    root_loc,
+                    parent_location,
+                    dependencies,
+                    peer_dependencies,
+                    peer_dependencies_meta,
+                    placing_peer,
+                    target_cache.as_deref_mut(),
+                ))
+                .then(|| PlacementDecision::PlaceNew(root_loc.to_owned()))
+            }) {
+                return decision;
             }
         }
-        None
-    }) {
-        return decision;
-    }
 
-    // Attempt 2: Check intermediate ancestor scopes from root towards parent
-    if let Some(first_parent) = parent_scope(parent_location) {
-        if !first_parent.is_empty() {
+        if has_intermediate_ancestors {
             let mut stack_ancestors = [""; 16];
             let mut stack_len = 0usize;
             let mut overflow_ancestors: Vec<&str> = Vec::new();
@@ -727,127 +728,245 @@ pub(crate) fn determine_placement_with_peers_cached(
                 }
                 curr = next;
             }
-
             let ancestor_slice = if overflow_ancestors.is_empty() {
                 &stack_ancestors[..stack_len]
             } else {
                 overflow_ancestors.as_slice()
             };
-
-            if !ancestor_slice.is_empty() {
-                // Check via install index whether any nested `<scope>/node_modules/<install_name>`
-                // can possibly exist (which determines both existing candidates and intermediate shadows).
-                let may_have_nested = !graph.has_install_index()
-                    || graph.nodes_for_install(install_name).is_some_and(|locs| {
-                        let min_nested_len = 14 + install_name.len();
-                        locs.iter().any(|l| {
-                            l.len() > min_nested_len
-                                && (parent_location.len() > l.len().saturating_sub(min_nested_len)
-                                    || l.starts_with("node_modules/")
-                                    || l.contains("/node_modules/"))
-                        })
-                    });
-
-                // Compute shadow cutoff index once in bottom-up order:
-                // walking from `parent_location` up through `ancestor_slice`, the FIRST
-                // occupied node for `install_name` determines whether ancestors strictly
-                // above it are shadowed (when incompatible) or all unshadowed (when compatible).
-                let unshadowed_len = if root_unshadowed || !may_have_nested {
-                    ancestor_slice.len()
-                } else {
-                    let parent_occupant = with_scoped_path(parent_location, install_name, |loc| {
-                        graph
-                            .nodes
-                            .get(loc)
-                            .map(|node| node_satisfies_target(node, target))
-                    });
-                    match parent_occupant {
-                        Some(true) => ancestor_slice.len(),
-                        Some(false) => 0,
-                        None => {
-                            let mut cutoff = ancestor_slice.len();
-                            for (idx, &anc) in ancestor_slice.iter().enumerate() {
-                                let occ = with_scoped_path(anc, install_name, |loc| {
-                                    graph
-                                        .nodes
-                                        .get(loc)
-                                        .map(|node| node_satisfies_target(node, target))
-                                });
-                                match occ {
-                                    Some(true) => break,
-                                    Some(false) => {
-                                        // Any ancestor strictly above `idx` is shadowed by `anc`;
-                                        // `anc` itself is incompatible and will fail below if visited.
-                                        cutoff = idx;
-                                        break;
-                                    }
-                                    None => {}
-                                }
-                            }
-                            cutoff
-                        }
-                    }
-                };
-
-                for &ancestor in ancestor_slice[..unshadowed_len].iter().rev() {
-                    let mut found: Option<PlacementDecision> = None;
-                    with_scoped_path(ancestor, install_name, |cand_loc| {
-                        let existing = if may_have_nested {
-                            graph.nodes.get(cand_loc)
-                        } else {
-                            None
-                        };
-                        if let Some(existing) = existing {
-                            if existing.name == package_name
-                                && node_satisfies_target(existing, target)
-                                && reuse_peer_set(existing, cand_loc, &mut target_cache)
-                            {
-                                found = Some(PlacementDecision::Reuse(cand_loc.to_owned()));
-                            }
-                        } else if !candidate_peer_conflict(
-                            graph,
-                            cand_loc,
-                            parent_location,
-                            dependencies,
-                            peer_dependencies,
-                            peer_dependencies_meta,
-                            placing_peer,
-                            target_cache.as_deref_mut(),
-                        ) && !candidate_shadows_ancestor_dep_cached(
-                            graph,
-                            ancestor,
-                            install_name,
-                            package_name,
-                            target,
-                            resolved_version,
-                            resolved_parsed,
-                            target_cache.as_deref_mut(),
-                        ) && !candidate_shadows_descendant_dep_parsed_with_cache(
-                            graph,
-                            ancestor,
-                            install_name,
-                            resolved_version,
-                            resolved_parsed,
-                            target_cache.as_deref_mut(),
-                        ) {
-                            found = Some(PlacementDecision::PlaceNew(cand_loc.to_owned()));
-                        }
-                    });
-                    if let Some(decision) = found {
-                        return decision;
-                    }
+            for &ancestor in ancestor_slice.iter().rev() {
+                if let Some(decision) = with_scoped_path(ancestor, install_name, |cand_loc| {
+                    (!candidate_peer_conflict(
+                        graph,
+                        cand_loc,
+                        parent_location,
+                        dependencies,
+                        peer_dependencies,
+                        peer_dependencies_meta,
+                        placing_peer,
+                        target_cache.as_deref_mut(),
+                    ) && !candidate_shadows_ancestor_dep_cached(
+                        graph,
+                        ancestor,
+                        install_name,
+                        package_name,
+                        target,
+                        resolved_version,
+                        resolved_parsed,
+                        target_cache.as_deref_mut(),
+                    ) && !candidate_shadows_descendant_dep_parsed_with_cache(
+                        graph,
+                        ancestor,
+                        install_name,
+                        resolved_version,
+                        resolved_parsed,
+                        target_cache.as_deref_mut(),
+                    ))
+                    .then(|| PlacementDecision::PlaceNew(cand_loc.to_owned()))
+                }) {
+                    return decision;
                 }
+            }
+        }
+
+        return with_scoped_path(parent_location, install_name, |cand_loc| {
+            PlacementDecision::PlaceNew(cand_loc.to_owned())
+        });
+    }
+
+    // Fast Path B: nested nodes exist, but `parent_location` is directly under root (no intermediate ancestors).
+    // Look up `parent_location/node_modules/<install_name>` at most once and reuse it for both Attempt 1 and Attempt 3.
+    if !has_intermediate_ancestors {
+        let parent_occ = with_scoped_path(parent_location, install_name, |loc| {
+            graph.nodes.get(loc)
+        });
+        let parent_occ_sat = parent_occ.map(|n| node_satisfies_target(n, target));
+        let root_shadowed = parent_occ_sat == Some(false);
+
+        if !root_shadowed {
+            if let Some(existing) = root_existing {
+                if existing.name == package_name
+                    && node_satisfies_target(existing, target)
+                    && reuse_peer_set(existing, &existing.location, &mut target_cache)
+                {
+                    return PlacementDecision::Reuse(existing.location.clone());
+                }
+            } else if strategy != PlacementStrategy::Shallow {
+                if let Some(decision) = with_scoped_path("", install_name, |root_loc| {
+                    (!candidate_peer_conflict(
+                        graph,
+                        root_loc,
+                        parent_location,
+                        dependencies,
+                        peer_dependencies,
+                        peer_dependencies_meta,
+                        placing_peer,
+                        target_cache.as_deref_mut(),
+                    ))
+                    .then(|| PlacementDecision::PlaceNew(root_loc.to_owned()))
+                }) {
+                    return decision;
+                }
+            }
+        }
+
+        if let Some(existing) = parent_occ {
+            if existing.name == package_name && parent_occ_sat == Some(true) {
+                return PlacementDecision::Reuse(existing.location.clone());
+            }
+        }
+        return with_scoped_path(parent_location, install_name, |cand_loc| {
+            PlacementDecision::PlaceNew(cand_loc.to_owned())
+        });
+    }
+
+    // General Path: nested nodes exist AND `parent_location` has intermediate ancestor scopes.
+    // Fuse shadow detection, ancestor collection, and occupancy caching into a single bottom-up pass.
+    let parent_occ = with_scoped_path(parent_location, install_name, |loc| {
+        graph.nodes.get(loc)
+    });
+    let parent_occ_sat = parent_occ.map(|n| node_satisfies_target(n, target));
+    let mut first_occ: Option<bool> = parent_occ_sat;
+    let mut unshadowed_len: Option<usize> = if parent_occ_sat == Some(false) {
+        Some(0)
+    } else {
+        None
+    };
+
+    let mut stack_ancestors: [(&str, Option<Option<&crate::graph::Node>>); 16] = [("", None); 16];
+    let mut stack_len = 0usize;
+    let mut overflow_ancestors: Vec<(&str, Option<Option<&crate::graph::Node>>)> = Vec::new();
+    let mut curr = parent_location;
+    while let Some(next) = parent_scope(curr) {
+        if next.is_empty() || first_occ == Some(false) {
+            break;
+        }
+        let is_valid_anc = next.contains("/node_modules/")
+            || next.starts_with("node_modules/")
+            || graph.nodes.contains_key(next);
+        let cached_occ = if first_occ.is_none() {
+            let occ = with_scoped_path(next, install_name, |loc| graph.nodes.get(loc));
+            if let Some(node) = occ {
+                let sat = node_satisfies_target(node, target);
+                first_occ = Some(sat);
+                if !sat {
+                    let cur_len = if overflow_ancestors.is_empty() {
+                        stack_len
+                    } else {
+                        overflow_ancestors.len()
+                    };
+                    unshadowed_len = Some(cur_len);
+                }
+            }
+            Some(occ)
+        } else {
+            None
+        };
+        if first_occ != Some(false) && is_valid_anc {
+            if stack_len < 16 && overflow_ancestors.is_empty() {
+                stack_ancestors[stack_len] = (next, cached_occ);
+                stack_len += 1;
+            } else {
+                if overflow_ancestors.is_empty() {
+                    overflow_ancestors.extend_from_slice(&stack_ancestors[..stack_len]);
+                }
+                overflow_ancestors.push((next, cached_occ));
+            }
+        }
+        curr = next;
+    }
+
+    let root_shadowed = first_occ == Some(false);
+
+    // Attempt 1: Check root node_modules
+    if !root_shadowed {
+        if let Some(existing) = root_existing {
+            if existing.name == package_name
+                && node_satisfies_target(existing, target)
+                && reuse_peer_set(existing, &existing.location, &mut target_cache)
+            {
+                return PlacementDecision::Reuse(existing.location.clone());
+            }
+        } else if strategy != PlacementStrategy::Shallow {
+            if let Some(decision) = with_scoped_path("", install_name, |root_loc| {
+                (!candidate_peer_conflict(
+                    graph,
+                    root_loc,
+                    parent_location,
+                    dependencies,
+                    peer_dependencies,
+                    peer_dependencies_meta,
+                    placing_peer,
+                    target_cache.as_deref_mut(),
+                ))
+                .then(|| PlacementDecision::PlaceNew(root_loc.to_owned()))
+            }) {
+                return decision;
             }
         }
     }
 
-    // Attempt 3: Conflict nesting under parent
-    with_scoped_path(parent_location, install_name, |cand_loc| {
-        if let Some(existing) = graph.nodes.get(cand_loc) {
-            if existing.name == package_name && node_satisfies_target(existing, target) {
-                return PlacementDecision::Reuse(cand_loc.to_owned());
+    // Attempt 2: Check unshadowed intermediate ancestor scopes from root towards parent
+    let ancestor_slice = if overflow_ancestors.is_empty() {
+        &stack_ancestors[..stack_len]
+    } else {
+        overflow_ancestors.as_slice()
+    };
+    let limit = unshadowed_len.unwrap_or(ancestor_slice.len());
+    for &(ancestor, cached_occ) in ancestor_slice[..limit].iter().rev() {
+        let mut found: Option<PlacementDecision> = None;
+        with_scoped_path(ancestor, install_name, |cand_loc| {
+            let existing = match cached_occ {
+                Some(occ) => occ,
+                None => graph.nodes.get(cand_loc),
+            };
+            if let Some(existing) = existing {
+                if existing.name == package_name
+                    && node_satisfies_target(existing, target)
+                    && reuse_peer_set(existing, cand_loc, &mut target_cache)
+                {
+                    found = Some(PlacementDecision::Reuse(cand_loc.to_owned()));
+                }
+            } else if !candidate_peer_conflict(
+                graph,
+                cand_loc,
+                parent_location,
+                dependencies,
+                peer_dependencies,
+                peer_dependencies_meta,
+                placing_peer,
+                target_cache.as_deref_mut(),
+            ) && !candidate_shadows_ancestor_dep_cached(
+                graph,
+                ancestor,
+                install_name,
+                package_name,
+                target,
+                resolved_version,
+                resolved_parsed,
+                target_cache.as_deref_mut(),
+            ) && !candidate_shadows_descendant_dep_parsed_with_cache(
+                graph,
+                ancestor,
+                install_name,
+                resolved_version,
+                resolved_parsed,
+                target_cache.as_deref_mut(),
+            ) {
+                found = Some(PlacementDecision::PlaceNew(cand_loc.to_owned()));
             }
+        });
+        if let Some(decision) = found {
+            return decision;
         }
+    }
+
+    // Attempt 3: Conflict nesting under parent (reusing cached parent_occ)
+    if let Some(existing) = parent_occ {
+        if existing.name == package_name && parent_occ_sat == Some(true) {
+            return PlacementDecision::Reuse(existing.location.clone());
+        }
+    }
+    with_scoped_path(parent_location, install_name, |cand_loc| {
         PlacementDecision::PlaceNew(cand_loc.to_owned())
     })
 }
@@ -1101,8 +1220,8 @@ fn candidate_shadows_descendant_dep_parsed_with_cache(
     // walk only `scope`'s subtree via BTreeMap range instead of scanning unrelated nodes/edges.
     if !scope.is_empty()
         && graph.has_outgoing_index()
-        && (rel_nodes.map_or(0, <[String]>::len) > 64
-            || rel_edges.map_or(0, <[usize]>::len) > 64)
+        && (rel_nodes.map_or(0, <[String]>::len) > 32
+            || rel_edges.map_or(0, <[usize]>::len) > 32)
     {
         let mut check_subtree_entry = |loc: &str, node: &crate::graph::Node| -> bool {
             if !is_in_scope_subtree(loc, scope) {
@@ -1124,16 +1243,18 @@ fn candidate_shadows_descendant_dep_parsed_with_cache(
             if has_rel_edges {
                 if let Some(out_indices) = graph.outgoing_edges_for(loc) {
                     for &idx in out_indices {
-                        if check_edge(
-                            graph,
-                            scope,
-                            install_name,
-                            version,
-                            resolved_parsed,
-                            &graph.edges[idx],
-                            &mut target_cache,
-                        ) {
-                            return true;
+                        if let Some(edge) = graph.edges.get(idx) {
+                            if check_edge(
+                                graph,
+                                scope,
+                                install_name,
+                                version,
+                                resolved_parsed,
+                                edge,
+                                &mut target_cache,
+                            ) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1221,16 +1342,18 @@ fn candidate_shadows_descendant_dep_parsed_with_cache(
     if has_edge_index {
         if let Some(relevant_edges) = rel_edges {
             for &idx in relevant_edges {
-                if check_edge(
-                    graph,
-                    scope,
-                    install_name,
-                    version,
-                    resolved_parsed,
-                    &graph.edges[idx],
-                    &mut target_cache,
-                ) {
-                    return true;
+                if let Some(edge) = graph.edges.get(idx) {
+                    if check_edge(
+                        graph,
+                        scope,
+                        install_name,
+                        version,
+                        resolved_parsed,
+                        edge,
+                        &mut target_cache,
+                    ) {
+                        return true;
+                    }
                 }
             }
             false
@@ -1304,7 +1427,13 @@ fn candidate_peer_conflict(
         // version exists. Required peers retain the existing conflict
         // diagnostics and resolution path.
         if optional {
-            return !root_provider_replaceable(graph, existing, peer_name, peer_spec);
+            return !root_provider_replaceable_cached(
+                graph,
+                existing,
+                peer_name,
+                peer_spec,
+                target_cache.as_deref_mut(),
+            );
         }
 
         // For required peers: if parent scope has a satisfying peer visible,
@@ -1362,6 +1491,16 @@ pub fn root_provider_replaceable(
     peer_name: &str,
     peer_spec: &str,
 ) -> bool {
+    root_provider_replaceable_cached(graph, existing, peer_name, peer_spec, None)
+}
+
+pub(crate) fn root_provider_replaceable_cached(
+    graph: &DependencyGraph,
+    existing: &crate::graph::Node,
+    peer_name: &str,
+    peer_spec: &str,
+    target_cache: Option<&mut SolverTargetCache>,
+) -> bool {
     if existing.location.len() != 13 + peer_name.len()
         || !existing.location.starts_with("node_modules/")
         || &existing.location[13..] != peer_name
@@ -1371,21 +1510,55 @@ pub fn root_provider_replaceable(
     let Some(version) = cached_version_rc(peer_spec) else {
         return false;
     };
-    provider_accepts_parsed_version(graph, &existing.location, &version.to_string(), Some((*version).clone()))
+    provider_accepts_parsed_version_cached(
+        graph,
+        &existing.location,
+        peer_spec.trim(),
+        Some(version.as_ref()),
+        target_cache,
+    )
 }
 
 /// Every edge into `location` accepts `version` in place of the current node,
 /// and there is at least one.
 pub fn provider_accepts_version(graph: &DependencyGraph, location: &str, version: &str) -> bool {
-    let parsed = cached_parse_version(version);
-    provider_accepts_parsed_version(graph, location, version, parsed)
+    let parsed = cached_version_rc(version);
+    provider_accepts_parsed_version_cached(graph, location, version, parsed.as_deref(), None)
 }
 
-fn provider_accepts_parsed_version(
+pub(crate) fn provider_accepts_version_cached(
     graph: &DependencyGraph,
     location: &str,
     version: &str,
-    parsed_version: Option<Version>,
+    parsed_version: Option<&Version>,
+    target_cache: Option<&mut SolverTargetCache>,
+) -> bool {
+    if parsed_version.is_some() {
+        provider_accepts_parsed_version_cached(
+            graph,
+            location,
+            version,
+            parsed_version,
+            target_cache,
+        )
+    } else {
+        let parsed = cached_version_rc(version);
+        provider_accepts_parsed_version_cached(
+            graph,
+            location,
+            version,
+            parsed.as_deref(),
+            target_cache,
+        )
+    }
+}
+
+fn provider_accepts_parsed_version_cached(
+    graph: &DependencyGraph,
+    location: &str,
+    version: &str,
+    parsed_version: Option<&Version>,
+    mut target_cache: Option<&mut SolverTargetCache>,
 ) -> bool {
     let Some(existing) = graph.nodes.get(location) else {
         return false;
@@ -1404,7 +1577,7 @@ fn provider_accepts_parsed_version(
                     curr = target.as_ref();
                 }
                 _ => {
-                    return version_entry_satisfies_target(version, parsed_version.as_ref(), curr);
+                    return version_entry_satisfies_target(version, parsed_version, curr);
                 }
             }
         }
@@ -1412,32 +1585,43 @@ fn provider_accepts_parsed_version(
     // A provider whose placing edge is not recorded yet (a late optional peer
     // activated while it is being placed) has dependents this cannot see.
     if graph.has_incoming_index() {
-        if let Some(incoming) = graph.incoming_edges_for(location) {
-            if incoming.is_empty() {
+        let Some(incoming) = graph.incoming_edges_for(location) else {
+            return false;
+        };
+        if incoming.is_empty() {
+            return false;
+        }
+        for &idx in incoming {
+            let Some(edge) = graph.edges.get(idx) else {
+                return false;
+            };
+            let ok = cached_target_with_cache(target_cache.as_deref_mut(), &edge.spec)
+                .is_some_and(|target| matches_replacement(&target));
+            if !ok {
                 return false;
             }
-            incoming.iter().all(|&idx| {
-                let edge = &graph.edges[idx];
-                cached_target_rc(&edge.spec).is_some_and(|target| matches_replacement(&target))
-            })
-        } else {
-            false
         }
+        true
     } else {
-        let mut incoming = graph
-            .edges
-            .iter()
-            .filter(|edge| edge.to_location == location)
-            .peekable();
-        incoming.peek().is_some()
-            && incoming.all(|edge| {
-                cached_target_rc(&edge.spec).is_some_and(|target| matches_replacement(&target))
-            })
+        let mut saw_any = false;
+        for edge in &graph.edges {
+            if edge.to_location != location {
+                continue;
+            }
+            saw_any = true;
+            let ok = cached_target_with_cache(target_cache.as_deref_mut(), &edge.spec)
+                .is_some_and(|target| matches_replacement(&target));
+            if !ok {
+                return false;
+            }
+        }
+        saw_any
     }
 }
 
 /// Checks if any intermediate scope between `from_scope` and `to_ancestor` has a node for `install_name`
 /// that does NOT satisfy `target`.
+#[cfg(test)]
 fn is_shadowed_by_incompatible_between(
     graph: &DependencyGraph,
     from_scope: &str,

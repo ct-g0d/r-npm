@@ -614,11 +614,34 @@ impl DependencyGraph {
     pub fn has_children(&self, location: &str) -> bool {
         if self.children_by_parent.is_empty() && !self.nodes.is_empty() {
             use std::ops::Bound::{Excluded, Included};
-            let prefix = if location.is_empty() {
-                "node_modules/".to_string()
+            let need = if location.is_empty() {
+                13
             } else {
-                format!("{location}/node_modules/")
+                location.len() + 14
             };
+            if need <= 256 {
+                let mut start_buf = [0u8; 256];
+                let mut end_buf = [0u8; 256];
+                if location.is_empty() {
+                    start_buf[..13].copy_from_slice(b"node_modules/");
+                    end_buf[..13].copy_from_slice(b"node_modules0");
+                } else {
+                    let lb = location.as_bytes();
+                    start_buf[..lb.len()].copy_from_slice(lb);
+                    start_buf[lb.len()..need].copy_from_slice(b"/node_modules/");
+                    end_buf[..lb.len()].copy_from_slice(lb);
+                    end_buf[lb.len()..need].copy_from_slice(b"/node_modules0");
+                }
+                // SAFETY: `location` and ASCII literals are valid UTF-8.
+                let start_str = unsafe { std::str::from_utf8_unchecked(&start_buf[..need]) };
+                let end_str = unsafe { std::str::from_utf8_unchecked(&end_buf[..need]) };
+                return self
+                    .nodes
+                    .range::<str, _>((Included(start_str), Excluded(end_str)))
+                    .next()
+                    .is_some();
+            }
+            let prefix = format!("{location}/node_modules/");
             let mut end = prefix.clone();
             // '/' is 0x2f; '0' is 0x30. Any key starting with prefix is < end.
             end.pop();
@@ -626,7 +649,8 @@ impl DependencyGraph {
             return self
                 .nodes
                 .range::<str, _>((Included(prefix.as_str()), Excluded(end.as_str())))
-                .any(|(child, _)| child.starts_with(prefix.as_str()));
+                .next()
+                .is_some();
         }
         self.children_by_parent
             .get(location)
@@ -1010,7 +1034,7 @@ impl DependencyGraph {
     pub fn get_outgoing_edges(&self, from_location: &str) -> Vec<&DependencyEdge> {
         if self.has_outgoing_index() {
             if let Some(indices) = self.outgoing_edges_for(from_location) {
-                indices.iter().map(|&i| &self.edges[i]).collect()
+                indices.iter().filter_map(|&i| self.edges.get(i)).collect()
             } else {
                 Vec::new()
             }
@@ -1039,6 +1063,9 @@ impl DependencyGraph {
         }
         let has_outgoing_index = self.has_outgoing_index() || self.edges.is_empty();
         let mut fallback_existing: Option<FastSet<(&str, &str)>> = None;
+        let mut target_cache: crate::hoisting::SolverTargetCache = FastMap::default();
+        let mut version_cache: FastMap<&str, Option<rnpm_core::semver::Version>> =
+            FastMap::default();
         let mut late = Vec::new();
         for (location, node) in &self.nodes {
             if node.peer_dependencies.is_empty()
@@ -1062,7 +1089,8 @@ impl DependencyGraph {
                 }
                 let already_exists = if has_outgoing_index {
                     self.outgoing_edges_for(location.as_str()).is_some_and(|idxs| {
-                        idxs.iter().any(|&i| self.edges[i].install_name == *name)
+                        idxs.iter()
+                            .any(|&i| self.edges.get(i).is_some_and(|e| e.install_name == *name))
                     })
                 } else {
                     let set = fallback_existing.get_or_insert_with(|| {
@@ -1081,26 +1109,27 @@ impl DependencyGraph {
                     if target.location == *location {
                         continue;
                     }
-                    let parsed_ver = target
-                        .parsed_version
-                        .as_ref()
-                        .map(std::borrow::Cow::Borrowed)
-                        .or_else(|| {
-                            crate::hoisting::cached_version_rc(&target.version)
-                                .map(|rc| std::borrow::Cow::Owned((*rc).clone()))
-                        });
-                    let satisfies = parsed_ver.as_ref().is_some_and(|v| {
-                        crate::hoisting::cached_target_rc(spec).is_some_and(|t| match &*t {
-                            rnpm_core::PackageTarget::Range(r) => r.satisfies(v.as_ref()),
-                            rnpm_core::PackageTarget::Version(tv) => tv == v.as_ref(),
-                            // PackageTarget::parse classifies wildcard aliases like "x"/"X"/"x.x"
-                            // as Tag, while Range::parse accepts them as >=0.0.0.
-                            rnpm_core::PackageTarget::Tag(_) => {
-                                rnpm_core::semver::Range::parse(spec)
-                                    .is_ok_and(|r| r.satisfies(v.as_ref()))
-                            }
-                            _ => false,
-                        })
+                    let parsed_ver = if let Some(ref v) = target.parsed_version {
+                        Some(v)
+                    } else {
+                        version_cache
+                            .entry(target.version.as_str())
+                            .or_insert_with(|| rnpm_core::semver::Version::parse(&target.version).ok())
+                            .as_ref()
+                    };
+                    let satisfies = parsed_ver.is_some_and(|v| {
+                        crate::hoisting::cached_target_with_cache(Some(&mut target_cache), spec)
+                            .is_some_and(|t| match &*t {
+                                rnpm_core::PackageTarget::Range(r) => r.satisfies(v),
+                                rnpm_core::PackageTarget::Version(tv) => tv == v,
+                                // PackageTarget::parse classifies wildcard aliases like "x"/"X"/"x.x"
+                                // as Tag, while Range::parse accepts them as >=0.0.0.
+                                rnpm_core::PackageTarget::Tag(_) => {
+                                    rnpm_core::semver::Range::parse(spec)
+                                        .is_ok_and(|r| r.satisfies(v))
+                                }
+                                _ => false,
+                            })
                     });
                     if satisfies {
                         late.push(DependencyEdge {

@@ -37,22 +37,24 @@ impl Hasher for FxHasher {
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
         while bytes.len() >= 8 {
-            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            let word = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
             self.add_word(word);
             bytes = &bytes[8..];
         }
         if bytes.len() >= 4 {
-            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
             self.add_word(word);
             bytes = &bytes[4..];
         }
         if bytes.len() >= 2 {
-            let word = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64;
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]) as u64;
             self.add_word(word);
             bytes = &bytes[2..];
         }
-        if !bytes.is_empty() {
-            self.add_word(bytes[0] as u64);
+        if let Some(&b) = bytes.first() {
+            self.add_word(b as u64);
         }
     }
 
@@ -107,6 +109,8 @@ pub(crate) fn hash_str_fx(s: &str) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SymId(pub u32);
 
+pub(crate) const INVALID_SYM: SymId = SymId(u32::MAX);
+
 /// Safe open-addressed string interner with zero allocations on cache hit.
 #[derive(Debug, Clone)]
 pub(crate) struct StringInterner {
@@ -136,12 +140,17 @@ impl StringInterner {
 
     #[inline]
     pub(crate) fn get(&self, id: SymId) -> &str {
-        &self.strings[id.0 as usize]
+        self.strings
+            .get(id.0 as usize)
+            .map_or("", String::as_str)
     }
 
     #[inline]
     pub(crate) fn is_all_lower(&self, id: SymId) -> bool {
-        self.all_lower[id.0 as usize]
+        self.all_lower
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     #[inline]
@@ -222,12 +231,16 @@ impl StringInterner {
 }
 
 pub(crate) const NO_ANCESTOR: u32 = u32::MAX;
+const MAX_ANCESTOR_WALK: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 struct AncestorEntry {
     parent: u32,
     name: SymId,
     spec: SymId,
+    install_name: SymId,
+    version: SymId,
+    location: SymId,
 }
 
 /// Arena-backed ancestor chain eliminating `Vec<String>` clones on every placed package.
@@ -245,13 +258,33 @@ impl AncestorArena {
 
     #[inline]
     pub(crate) fn push(&mut self, parent: u32, name: SymId) -> u32 {
-        self.push_with_spec(parent, name, name)
+        self.push_full(parent, name, name, name, INVALID_SYM, INVALID_SYM)
     }
 
     #[inline]
     pub(crate) fn push_with_spec(&mut self, parent: u32, name: SymId, spec: SymId) -> u32 {
+        self.push_full(parent, name, spec, name, INVALID_SYM, INVALID_SYM)
+    }
+
+    #[inline]
+    pub(crate) fn push_full(
+        &mut self,
+        parent: u32,
+        name: SymId,
+        spec: SymId,
+        install_name: SymId,
+        version: SymId,
+        location: SymId,
+    ) -> u32 {
         let id = self.entries.len() as u32;
-        self.entries.push(AncestorEntry { parent, name, spec });
+        self.entries.push(AncestorEntry {
+            parent,
+            name,
+            spec,
+            install_name,
+            version,
+            location,
+        });
         id
     }
 
@@ -266,14 +299,47 @@ impl AncestorArena {
 
     #[inline]
     pub(crate) fn contains_any(&self, mut head: u32, target: SymId, alias: Option<SymId>) -> bool {
-        while head != NO_ANCESTOR {
-            let e = self.entries[head as usize];
+        let mut steps = 0usize;
+        while head != NO_ANCESTOR && steps < MAX_ANCESTOR_WALK {
+            let Some(&e) = self.entries.get(head as usize) else {
+                break;
+            };
             if e.name == target || alias.is_some_and(|a| e.name == a) {
                 return true;
             }
             head = e.parent;
+            steps += 1;
         }
         false
+    }
+
+    /// Finds an ancestor entry with the exact `(install_name, pkg_name, version)` triple,
+    /// returning its recorded graph `location` `SymId` if present.
+    /// Used to break oscillating conflicting-version dependency cycles (`A@1 -> B@1 -> A@2 -> B@2 -> A@1`)
+    /// without interfering with finite non-oscillating version conflicts (`A@1 -> B@1 -> A@2`).
+    #[inline]
+    pub(crate) fn find_exact_version_ancestor(
+        &self,
+        mut head: u32,
+        install_name: SymId,
+        pkg_name: SymId,
+        version: SymId,
+    ) -> Option<SymId> {
+        if version == INVALID_SYM {
+            return None;
+        }
+        let mut steps = 0usize;
+        while head != NO_ANCESTOR && steps < MAX_ANCESTOR_WALK {
+            let Some(&e) = self.entries.get(head as usize) else {
+                break;
+            };
+            if e.version == version && e.name == pkg_name && e.install_name == install_name {
+                return Some(e.location);
+            }
+            head = e.parent;
+            steps += 1;
+        }
+        None
     }
 
     pub(crate) fn find_cycle_path(
@@ -285,13 +351,17 @@ impl AncestorArena {
     ) -> Option<Vec<String>> {
         let mut rev = Vec::new();
         let mut match_rev_idx = None;
-        while head != NO_ANCESTOR {
-            let e = self.entries[head as usize];
+        let mut steps = 0usize;
+        while head != NO_ANCESTOR && steps < MAX_ANCESTOR_WALK {
+            let Some(&e) = self.entries.get(head as usize) else {
+                break;
+            };
             if e.name == target || alias.is_some_and(|a| e.name == a) {
                 match_rev_idx = Some(rev.len());
             }
             rev.push(interner.get(e.name).to_string());
             head = e.parent;
+            steps += 1;
         }
         let idx = match_rev_idx?;
         rev.truncate(idx + 1);
@@ -302,10 +372,14 @@ impl AncestorArena {
 
     pub(crate) fn to_vec(&self, mut head: u32, interner: &StringInterner) -> Vec<String> {
         let mut out = Vec::new();
-        while head != NO_ANCESTOR {
-            let e = self.entries[head as usize];
+        let mut steps = 0usize;
+        while head != NO_ANCESTOR && steps < MAX_ANCESTOR_WALK {
+            let Some(&e) = self.entries.get(head as usize) else {
+                break;
+            };
             out.push(interner.get(e.name).to_string());
             head = e.parent;
+            steps += 1;
         }
         out.reverse();
         out
@@ -319,10 +393,14 @@ impl AncestorArena {
         out: &mut Vec<&'a str>,
     ) {
         out.clear();
-        while head != NO_ANCESTOR {
-            let e = self.entries[head as usize];
+        let mut steps = 0usize;
+        while head != NO_ANCESTOR && steps < MAX_ANCESTOR_WALK {
+            let Some(&e) = self.entries.get(head as usize) else {
+                break;
+            };
             out.push(interner.get(e.spec));
             head = e.parent;
+            steps += 1;
         }
         out.reverse();
     }

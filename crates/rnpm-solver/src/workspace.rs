@@ -10,7 +10,9 @@ use tracing::debug;
 use crate::error::SolverError;
 use crate::fast_util::{fast_map_with_capacity, FastMap};
 use crate::graph::{DependencyEdge, DependencyGraph, DependencyType, Node, NodeFlags};
-use crate::hoisting::{cached_target_rc, cached_version_rc};
+use crate::hoisting::{
+    cached_target_rc, cached_target_with_cache, cached_version_rc, SolverTargetCache,
+};
 use crate::overrides::Overrides;
 use crate::solver::{ResolverOptions, Solver};
 use crate::types::PackageMetadataProvider;
@@ -45,6 +47,17 @@ impl WorkspaceDependencyGraph {
             member_map.insert(m.name.clone(), m.clone());
         }
 
+        let mut target_cache: SolverTargetCache = fast_map_with_capacity(64);
+        let mut version_cache: FastMap<String, Option<Version>> =
+            fast_map_with_capacity(members.len().max(16));
+        for m in members {
+            if let Some(ref v) = m.version {
+                if !version_cache.contains_key(v) {
+                    version_cache.insert(v.clone(), Version::parse(v).ok());
+                }
+            }
+        }
+
         let mut prod_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut dev_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         let mut peer_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -72,7 +85,12 @@ impl WorkspaceDependencyGraph {
                     validate_workspace_protocol_constraint(member, sibling, ws_spec, dep_spec)?;
                     member_prod.insert(dep_name.clone(), dep_spec.clone());
                 } else if let Some(sibling) = member_map.get(dep_name) {
-                    if is_sibling_compatible(sibling, trimmed_spec) {
+                    if is_sibling_compatible_cached(
+                        sibling,
+                        trimmed_spec,
+                        &mut target_cache,
+                        &mut version_cache,
+                    ) {
                         member_prod.insert(dep_name.clone(), dep_spec.clone());
                     }
                 }
@@ -96,7 +114,12 @@ impl WorkspaceDependencyGraph {
                     validate_workspace_protocol_constraint(member, sibling, ws_spec, dep_spec)?;
                     member_prod.insert(dep_name.clone(), dep_spec.clone());
                 } else if let Some(sibling) = member_map.get(dep_name) {
-                    if is_sibling_compatible(sibling, trimmed_spec) {
+                    if is_sibling_compatible_cached(
+                        sibling,
+                        trimmed_spec,
+                        &mut target_cache,
+                        &mut version_cache,
+                    ) {
                         member_prod.insert(dep_name.clone(), dep_spec.clone());
                     }
                 }
@@ -127,7 +150,12 @@ impl WorkspaceDependencyGraph {
 
                     member_dev.insert(dep_name.clone(), dep_spec.clone());
                 } else if let Some(sibling) = member_map.get(dep_name) {
-                    if is_sibling_compatible(sibling, trimmed_spec) {
+                    if is_sibling_compatible_cached(
+                        sibling,
+                        trimmed_spec,
+                        &mut target_cache,
+                        &mut version_cache,
+                    ) {
                         member_dev.insert(dep_name.clone(), dep_spec.clone());
                     }
                 }
@@ -143,7 +171,12 @@ impl WorkspaceDependencyGraph {
                         member_peer.insert(dep_name.clone(), dep_spec.clone());
                     }
                 } else if let Some(sibling) = member_map.get(dep_name) {
-                    if is_sibling_compatible(sibling, trimmed_spec) {
+                    if is_sibling_compatible_cached(
+                        sibling,
+                        trimmed_spec,
+                        &mut target_cache,
+                        &mut version_cache,
+                    ) {
                         member_peer.insert(dep_name.clone(), dep_spec.clone());
                     }
                 }
@@ -427,6 +460,47 @@ fn is_sibling_compatible(sibling: &WorkspaceMember, spec: &str) -> bool {
     false
 }
 
+/// TLS-free cached sibling compatibility check for monorepo graph construction & resolution.
+fn is_sibling_compatible_cached(
+    sibling: &WorkspaceMember,
+    spec: &str,
+    target_cache: &mut SolverTargetCache,
+    version_cache: &mut FastMap<String, Option<Version>>,
+) -> bool {
+    if spec == "*" || spec == "latest" || spec.is_empty() {
+        return true;
+    }
+    let Some(ref ver_str) = sibling.version else {
+        return false;
+    };
+    let ver_opt = if let Some(cached) = version_cache.get(ver_str) {
+        cached.as_ref()
+    } else {
+        let parsed = Version::parse(ver_str).ok();
+        version_cache
+            .entry(ver_str.clone())
+            .or_insert(parsed)
+            .as_ref()
+    };
+    let Some(ver) = ver_opt else {
+        return false;
+    };
+    if let Some(target) = cached_target_with_cache(Some(target_cache), spec) {
+        match target.as_ref() {
+            rnpm_core::spec::PackageTarget::Range(range) => return range.satisfies(ver),
+            rnpm_core::spec::PackageTarget::Version(expected) => return ver == expected,
+            _ => {}
+        }
+    }
+    if let Ok(range) = Range::parse(spec) {
+        return range.satisfies(ver);
+    }
+    if let Ok(expected) = Version::parse(spec) {
+        return ver == &expected;
+    }
+    false
+}
+
 /// Performs topological sort across workspace members and detects circular dependencies.
 ///
 /// Returns members ordered with leaf packages first (dependencies before dependents).
@@ -494,7 +568,7 @@ pub fn topological_sort_with_dev_deps(
     // 2. Cycle detection strictly on production dependencies
     let mut state: Vec<u8> = vec![0; total];
     let mut stack: Vec<usize> = Vec::with_capacity(total.min(64));
-    let mut dummy_order: Vec<usize> = Vec::with_capacity(total);
+    let mut prod_order_ids: Vec<usize> = Vec::with_capacity(total);
 
     fn dfs_visit_id(
         node: usize,
@@ -533,10 +607,28 @@ pub fn topological_sort_with_dev_deps(
     }
 
     for name in members.keys() {
-        let id = name_to_id[name.as_str()];
+        let Some(&id) = name_to_id.get(name.as_str()) else {
+            continue;
+        };
         if state[id] == 0 {
-            dfs_visit_id(id, &prod_adj, &id_to_name, &mut state, &mut stack, &mut dummy_order)?;
+            dfs_visit_id(
+                id,
+                &prod_adj,
+                &id_to_name,
+                &mut state,
+                &mut stack,
+                &mut prod_order_ids,
+            )?;
         }
+    }
+
+    // Fast path: if there are no devDependencies, `prod_order_ids` is already the final order.
+    let has_any_dev_edge = dev_deps.values().any(|m| !m.is_empty());
+    if !has_any_dev_edge {
+        return Ok(prod_order_ids
+            .into_iter()
+            .map(|id| id_to_name[id].to_string())
+            .collect());
     }
 
     // 3. Construct combined graph adding dev dependencies that do not create cycles
@@ -555,6 +647,9 @@ pub fn topological_sort_with_dev_deps(
     ) -> bool {
         if from == to {
             return true;
+        }
+        if adj[from].is_empty() {
+            return false;
         }
         *gen_counter = gen_counter.wrapping_add(1);
         if *gen_counter == 0 {
@@ -580,6 +675,7 @@ pub fn topological_sort_with_dev_deps(
         false
     }
 
+    let mut added_any_dev_edge = false;
     for (u, v_map) in dev_deps {
         let Some(&u_id) = name_to_id.get(u.as_str()) else {
             continue;
@@ -605,16 +701,22 @@ pub fn topological_sort_with_dev_deps(
                 );
             } else if !combined_adj[u_id].contains(&v_id) {
                 combined_adj[u_id].push(v_id);
+                added_any_dev_edge = true;
             }
         }
     }
 
+    if !added_any_dev_edge {
+        return Ok(prod_order_ids
+            .into_iter()
+            .map(|id| id_to_name[id].to_string())
+            .collect());
+    }
+
     // Preserve deterministic lexicographical neighbor traversal matching BTreeSet.
-    if !dev_deps.is_empty() {
-        for list in &mut combined_adj {
-            if list.len() > 1 {
-                list.sort_unstable();
-            }
+    for list in &mut combined_adj {
+        if list.len() > 1 {
+            list.sort_unstable();
         }
     }
 
@@ -624,7 +726,9 @@ pub fn topological_sort_with_dev_deps(
     let mut final_order_ids: Vec<usize> = Vec::with_capacity(member_limit);
 
     for name in members.keys() {
-        let id = name_to_id[name.as_str()];
+        let Some(&id) = name_to_id.get(name.as_str()) else {
+            continue;
+        };
         if state[id] == 0 {
             dfs_visit_id(
                 id,
@@ -651,10 +755,18 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
     options: &ResolverOptions,
 ) -> Result<DependencyGraph, SolverError> {
     // 1. Index workspace members by name without cloning WorkspaceMember / Manifest structs
-    let mut member_by_name: crate::fast_util::FastMap<&str, &WorkspaceMember> =
-        crate::fast_util::fast_map_with_capacity(members.len());
+    let mut member_by_name: FastMap<&str, &WorkspaceMember> =
+        fast_map_with_capacity(members.len());
+    let mut target_cache: SolverTargetCache = fast_map_with_capacity(64);
+    let mut version_cache: FastMap<String, Option<Version>> =
+        fast_map_with_capacity(members.len().max(16));
     for m in members {
         member_by_name.insert(m.name.as_str(), m);
+        if let Some(ref v) = m.version {
+            if !version_cache.contains_key(v) {
+                version_cache.insert(v.clone(), Version::parse(v).ok());
+            }
+        }
     }
 
     let mut graph = DependencyGraph::new();
@@ -668,7 +780,13 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
         .clone()
         .unwrap_or_else(|| "1.0.0".to_string());
 
-    let root_parsed_ver = cached_version_rc(&root_version).map(|rc| (*rc).clone());
+    let root_parsed_ver = if let Some(cached) = version_cache.get(&root_version) {
+        cached.clone()
+    } else {
+        let parsed = Version::parse(&root_version).ok();
+        version_cache.insert(root_version.clone(), parsed.clone());
+        parsed
+    };
     // 2. Insert root package node at ""
     let root_node = Node {
         location: String::new(),
@@ -722,7 +840,13 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
             .version
             .clone()
             .unwrap_or_else(|| "0.0.0".to_string());
-        let mem_parsed_ver = cached_version_rc(&mem_ver).map(|rc| (*rc).clone());
+        let mem_parsed_ver = if let Some(cached) = version_cache.get(&mem_ver) {
+            cached.clone()
+        } else {
+            let parsed = Version::parse(&mem_ver).ok();
+            version_cache.insert(mem_ver.clone(), parsed.clone());
+            parsed
+        };
 
         let member_node = Node {
             location: member_loc.clone(),
@@ -814,7 +938,12 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
                 validate_workspace_protocol_constraint(member, sibling, ws_spec, dep_spec)?;
                 sibling_prod.insert(dep_name.as_str(), dep_spec.as_str());
             } else if let Some(&sibling) = member_by_name.get(dep_name.as_str()) {
-                if is_sibling_compatible(sibling, trimmed_spec) {
+                if is_sibling_compatible_cached(
+                    sibling,
+                    trimmed_spec,
+                    &mut target_cache,
+                    &mut version_cache,
+                ) {
                     sibling_prod.insert(dep_name.as_str(), dep_spec.as_str());
                 }
             }
@@ -838,7 +967,12 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
                 validate_workspace_protocol_constraint(member, sibling, ws_spec, dep_spec)?;
                 sibling_prod.insert(dep_name.as_str(), dep_spec.as_str());
             } else if let Some(&sibling) = member_by_name.get(dep_name.as_str()) {
-                if is_sibling_compatible(sibling, trimmed_spec) {
+                if is_sibling_compatible_cached(
+                    sibling,
+                    trimmed_spec,
+                    &mut target_cache,
+                    &mut version_cache,
+                ) {
                     sibling_prod.insert(dep_name.as_str(), dep_spec.as_str());
                 }
             }
@@ -875,7 +1009,12 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
                 validate_workspace_protocol_constraint(member, sibling, ws_spec, dep_spec)?;
                 sibling_dev.insert(dep_name.as_str(), dep_spec.as_str());
             } else if let Some(&sibling) = member_by_name.get(dep_name.as_str()) {
-                if is_sibling_compatible(sibling, trimmed_spec) {
+                if is_sibling_compatible_cached(
+                    sibling,
+                    trimmed_spec,
+                    &mut target_cache,
+                    &mut version_cache,
+                ) {
                     sibling_dev.insert(dep_name.as_str(), dep_spec.as_str());
                 }
             }
@@ -905,7 +1044,12 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
             {
                 false
             } else {
-                is_sibling_compatible(sibling, trimmed_spec)
+                is_sibling_compatible_cached(
+                    sibling,
+                    trimmed_spec,
+                    &mut target_cache,
+                    &mut version_cache,
+                )
             };
             if compatible
                 && !sibling_prod.contains_key(dep_name.as_str())
@@ -1006,15 +1150,6 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
     }
 
     // Enqueue member external dependencies directly into deferred workspace storage
-    let has_compatible_sibling = |sibling_name: &str, raw_spec: &str| {
-        let trimmed = raw_spec.trim();
-        if trimmed.starts_with("workspace:") {
-            return true;
-        }
-        member_by_name
-            .get(sibling_name)
-            .is_some_and(|sibling| is_sibling_compatible(sibling, trimmed))
-    };
     let mut member_deps: BTreeMap<&str, (&str, DependencyType)> = BTreeMap::new();
     for member in members {
         let member_ancestor_head = solver.intern_ancestor_chain_with_versions(&[
@@ -1023,26 +1158,41 @@ pub fn resolve_workspace_graph<P: PackageMetadataProvider>(
         ]);
         member_deps.clear();
 
+        let mut is_compat_sibling = |sibling_name: &str, raw_spec: &str| {
+            let trimmed = raw_spec.trim();
+            if trimmed.starts_with("workspace:") {
+                return true;
+            }
+            member_by_name.get(sibling_name).is_some_and(|sibling| {
+                is_sibling_compatible_cached(
+                    sibling,
+                    trimmed,
+                    &mut target_cache,
+                    &mut version_cache,
+                )
+            })
+        };
+
         if options.dev {
             for (k, v) in &member.manifest.dev_dependencies {
-                if !has_compatible_sibling(k, v) {
+                if !is_compat_sibling(k, v) {
                     member_deps.insert(k.as_str(), (v.as_str(), DependencyType::Dev));
                 }
             }
         }
         for (k, v) in &member.manifest.dependencies {
-            if !has_compatible_sibling(k, v) {
+            if !is_compat_sibling(k, v) {
                 member_deps.insert(k.as_str(), (v.as_str(), DependencyType::Prod));
             }
         }
         for (k, v) in &member.manifest.optional_dependencies {
-            if !has_compatible_sibling(k, v) {
+            if !is_compat_sibling(k, v) {
                 member_deps.insert(k.as_str(), (v.as_str(), DependencyType::Optional));
             }
         }
         if !options.legacy_peer_deps {
             for (k, v) in &member.manifest.peer_dependencies {
-                if !has_compatible_sibling(k, v) {
+                if !is_compat_sibling(k, v) {
                     let is_opt_peer = member
                         .manifest
                         .peer_dependencies_meta
