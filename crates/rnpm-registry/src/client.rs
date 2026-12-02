@@ -5,8 +5,8 @@ use crate::metadata::{
 };
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT, AGE, AUTHORIZATION, CACHE_CONTROL, CONNECTION,
-    CONTENT_LENGTH, CONTENT_TYPE, DATE, ETAG, IF_NONE_MATCH, LOCATION, RETRY_AFTER, USER_AGENT,
-    VARY,
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, DATE, ETAG, IF_NONE_MATCH, LOCATION,
+    RETRY_AFTER, USER_AGENT, VARY,
 };
 use reqwest::{Client, Method, Response, StatusCode};
 use std::borrow::Cow;
@@ -448,6 +448,62 @@ fn has_http_proxy_env_vars() -> bool {
                     .is_some_and(|s| s.eq_ignore_ascii_case("http_proxy") || s.eq_ignore_ascii_case("proxy"))
         })
     }
+}
+
+fn read_env_no_proxy() -> Option<String> {
+    #[cfg(windows)]
+    {
+        std::env::var("NO_PROXY").ok()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("NO_PROXY")
+            .ok()
+            .or_else(|| std::env::var("no_proxy").ok())
+            .or_else(|| {
+                std::env::vars()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("no_proxy"))
+                    .last()
+                    .map(|(_, v)| v)
+            })
+    }
+}
+
+fn parse_env_no_proxy_segments(config_no_proxy: Option<&str>) -> Vec<Vec<String>> {
+    let raw = config_no_proxy
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .or_else(read_env_no_proxy)
+        .unwrap_or_default();
+    raw.split(',')
+        .map(|entry| {
+            entry
+                .trim()
+                .split('.')
+                .filter(|s| !s.is_empty())
+                .rev()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|segments| !segments.is_empty())
+        .collect()
+}
+
+#[inline]
+fn is_env_proxy_bypassed(host_str: &str, no_proxy: &[Vec<String>]) -> bool {
+    // Never proxy RFC 2606 / RFC 6761 special-use reserved test domains (.invalid, .test, .example, .localhost)
+    if host_str.ends_with(".invalid")
+        || host_str.ends_with(".test")
+        || host_str.ends_with(".example")
+        || host_str.ends_with(".localhost")
+        || host_str.eq_ignore_ascii_case("localhost")
+    {
+        return true;
+    }
+    let host: Vec<&str> = host_str.split('.').rev().collect();
+    no_proxy
+        .iter()
+        .any(|entry| entry.iter().enumerate().all(|(i, s)| host.get(i) == Some(&s.as_str())))
 }
 
 #[inline]
@@ -1142,7 +1198,7 @@ pub fn calculate_retry_backoff(
     } else {
         factor
     };
-    let multiplier = factor.powi(attempt as i32);
+    let multiplier = factor.powi(attempt.min(i32::MAX as usize) as i32);
     if multiplier <= 0.0 || multiplier.is_nan() {
         return initial.min(max);
     }
@@ -1152,6 +1208,36 @@ pub fn calculate_retry_backoff(
     } else {
         Duration::from_secs_f64(delay_secs).min(max)
     }
+}
+
+static JITTER_SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+
+/// Bounded positive jitter in `[base, (base * 1.25).min(max)]`, preserving `Duration::ZERO`.
+/// Guarantees retries never sleep less than the configured `initial_retry_backoff` floor
+/// while still desynchronizing concurrent retry bursts.
+fn apply_retry_jitter(base: Duration, max: Duration) -> Duration {
+    let capped = base.min(max);
+    if capped.is_zero() {
+        return Duration::ZERO;
+    }
+    let max_nanos = max.as_nanos().min(u64::MAX as u128) as u64;
+    let base_nanos = capped.as_nanos().min(u64::MAX as u128) as u64;
+    let upper_nanos = base_nanos.saturating_add(base_nanos / 4).min(max_nanos);
+    let span = upper_nanos.saturating_sub(base_nanos);
+    if span == 0 {
+        return capped;
+    }
+    let time_mix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = JITTER_SEED
+        .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
+        .wrapping_add(time_mix);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    Duration::from_nanos(base_nanos + (x % (span + 1))).min(max)
 }
 
 impl RegistryClientConfig {
@@ -1642,50 +1728,18 @@ pub fn build_http_client(
     if env_https_proxy.is_some() || env_http_proxy.is_some() {
         // @npmcli/agent's isNoProxy: an entry matches when its dot
         // segments end the hostname's; `*` and ports mean nothing.
-        let no_proxy: Vec<Vec<String>> = config
-            .no_proxy
-            .clone()
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                std::env::vars()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("no_proxy"))
-                    .last()
-                    .map(|(_, v)| v)
-            })
-            .unwrap_or_default()
-            .split(',')
-            .map(|entry| {
-                entry
-                    .trim()
-                    .split('.')
-                    .filter(|s| !s.is_empty())
-                    .rev()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .filter(|segments| !segments.is_empty())
-            .collect();
+        let no_proxy = parse_env_no_proxy_segments(config.no_proxy.as_deref());
         let https = env_https_proxy.and_then(|u| reqwest::Url::parse(&u).ok());
         let http = env_http_proxy.and_then(|u| reqwest::Url::parse(&u).ok());
         let https_p = https.clone();
         let http_p = http.clone();
         let mut custom_proxy = reqwest::Proxy::custom(move |url| {
             let host_str = url.host_str()?;
-            // Never proxy RFC 2606 / RFC 6761 special-use reserved test domains (.invalid, .test, .example, .localhost)
-            if host_str.ends_with(".invalid")
-                || host_str.ends_with(".test")
-                || host_str.ends_with(".example")
-                || host_str.ends_with(".localhost")
-                || host_str.eq_ignore_ascii_case("localhost")
-            {
+            if is_env_proxy_bypassed(host_str, &no_proxy) {
                 return None;
             }
             let proxy = if url.scheme() == "https" { https_p.as_ref() } else { http_p.as_ref() }?;
-            let host: Vec<&str> = host_str.split('.').rev().collect();
-            let bypass = no_proxy
-                .iter()
-                .any(|entry| entry.iter().enumerate().all(|(i, s)| host.get(i) == Some(&s.as_str())));
-            (!bypass).then(|| proxy.clone())
+            Some(proxy.clone())
         });
         if let Some(https_u) = &https {
             if let (Some(u), Some(p)) = (Some(https_u.username()), https_u.password()) {
@@ -1878,6 +1932,8 @@ pub struct RegistryClient {
     http1_pool: Arc<crate::http1_pool::Http1Pool>,
     http1_max_idle_per_host: usize,
     may_use_http_proxy: bool,
+    has_env_http_proxy: bool,
+    env_http_proxy_no_proxy: Arc<OnceLock<Vec<Vec<String>>>>,
     in_flight_metadata: Arc<InFlightGroup<MetadataInFlightKey, MetadataFetchResult>>,
     in_flight_tarballs: Arc<InFlightGroup<TarballInFlightKey, BytesFetchResult>>,
     packument_cache: Arc<std::sync::RwLock<HashMap<PackumentCacheKey, CachedPackumentEntry>>>,
@@ -2066,9 +2122,11 @@ impl RegistryClient {
         // back to `reqwest`), matching `build_http_client`: `http_proxy` or `proxy` (even when
         // combined with `https_proxy`) proxies plain HTTP, while `https_proxy`-only (or env
         // `HTTPS_PROXY`-only) does not.
-        let may_use_http_proxy = config.http_proxy.is_some()
-            || config.proxy.is_some()
-            || (config.https_proxy.is_none() && has_http_proxy_env_vars());
+        let has_explicit_http_proxy = config.http_proxy.is_some() || config.proxy.is_some();
+        let has_env_http_proxy =
+            !has_explicit_http_proxy && config.https_proxy.is_none() && has_http_proxy_env_vars();
+        let may_use_http_proxy = has_explicit_http_proxy || has_env_http_proxy;
+        let env_http_proxy_no_proxy = Arc::new(OnceLock::new());
 
         Ok(Self {
             base_client,
@@ -2087,6 +2145,8 @@ impl RegistryClient {
             http1_pool: Arc::new(crate::http1_pool::Http1Pool::new()),
             http1_max_idle_per_host,
             may_use_http_proxy,
+            has_env_http_proxy,
+            env_http_proxy_no_proxy,
             in_flight_metadata: Arc::new(InFlightGroup::new()),
             in_flight_tarballs: Arc::new(InFlightGroup::new()),
             packument_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -2096,6 +2156,14 @@ impl RegistryClient {
     /// Calculate backoff duration for a given retry attempt index (0-based).
     pub fn calculate_backoff(&self, attempt: usize) -> Duration {
         self.config.calculate_backoff(attempt)
+    }
+
+    #[inline]
+    fn calculate_jittered_backoff(&self, attempt: usize) -> Duration {
+        apply_retry_jitter(
+            self.config.calculate_backoff(attempt),
+            self.config.max_retry_backoff,
+        )
     }
 
     /// Access the client configuration.
@@ -2690,11 +2758,24 @@ impl RegistryClient {
 
     #[inline]
     fn can_use_http1_pool(&self, url: &Url) -> bool {
-        !self.may_use_http_proxy
-            && !self.has_non_error_retry_status
-            && url.scheme() == "http"
-            && url.username().is_empty()
-            && url.password().is_none()
+        if self.has_non_error_retry_status
+            || url.scheme() != "http"
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return false;
+        }
+        if !self.may_use_http_proxy {
+            return true;
+        }
+        if !self.has_env_http_proxy {
+            return false;
+        }
+        let no_proxy = self
+            .env_http_proxy_no_proxy
+            .get_or_init(|| parse_env_no_proxy_segments(self.config.no_proxy.as_deref()));
+        url.host_str()
+            .is_some_and(|host| is_env_proxy_bypassed(host, no_proxy))
     }
 
     async fn execute_http1_fast(
@@ -2905,7 +2986,7 @@ impl RegistryClient {
                             let delay = if let Some(secs) = retry_after_secs {
                                 Duration::from_secs(secs)
                             } else {
-                                self.calculate_backoff(attempt)
+                                self.calculate_jittered_backoff(attempt)
                             };
                             debug!(
                                 "HTTP {} on {}, retrying in {:?} (attempt {}/{})",
@@ -2987,7 +3068,7 @@ impl RegistryClient {
                 }
                 Err(err) => {
                     if err.is_transient() && attempt < self.config.max_retries {
-                        let delay = self.calculate_backoff(attempt);
+                        let delay = self.calculate_jittered_backoff(attempt);
                         debug!(
                             "HTTP/1.1 request error {:?} for {}, retrying in {:?} (attempt {}/{})",
                             err,
@@ -3243,7 +3324,7 @@ impl RegistryClient {
                             let delay = if let Some(secs) = retry_after_secs {
                                 Duration::from_secs(secs)
                             } else {
-                                self.calculate_backoff(attempt)
+                                self.calculate_jittered_backoff(attempt)
                             };
                             debug!(
                                 "HTTP 429 Rate limited for {}, retrying in {:?} (attempt {}/{})",
@@ -3280,7 +3361,7 @@ impl RegistryClient {
                             let delay = if let Some(secs) = retry_after_secs {
                                 Duration::from_secs(secs)
                             } else {
-                                self.calculate_backoff(attempt)
+                                self.calculate_jittered_backoff(attempt)
                             };
                             debug!(
                                 "HTTP {} on {}, retrying in {:?} (attempt {}/{})",
@@ -3316,7 +3397,7 @@ impl RegistryClient {
                 Err(err) => {
                     // Check if network error is transient and retryable
                     if err.is_transient() && attempt < self.config.max_retries {
-                        let delay = self.calculate_backoff(attempt);
+                        let delay = self.calculate_jittered_backoff(attempt);
                         debug!(
                             "Request error {:?} for {}, retrying in {:?} (attempt {}/{})",
                             err,
@@ -3538,7 +3619,7 @@ impl RegistryClient {
                             let delay = if let Some(secs) = retry_after_secs {
                                 Duration::from_secs(secs)
                             } else {
-                                self.calculate_backoff(attempt)
+                                self.calculate_jittered_backoff(attempt)
                             };
                             debug!(
                                 "HTTP 429 Rate limited for {}, retrying in {:?} (attempt {}/{})",
@@ -3575,7 +3656,7 @@ impl RegistryClient {
                             let delay = if let Some(secs) = retry_after_secs {
                                 Duration::from_secs(secs)
                             } else {
-                                self.calculate_backoff(attempt)
+                                self.calculate_jittered_backoff(attempt)
                             };
                             debug!(
                                 "HTTP {} on {}, retrying in {:?} (attempt {}/{})",
@@ -3610,7 +3691,7 @@ impl RegistryClient {
                 }
                 Err(err) => {
                     if err.is_transient() && attempt < self.config.max_retries {
-                        let delay = self.calculate_backoff(attempt);
+                        let delay = self.calculate_jittered_backoff(attempt);
                         debug!(
                             "Request error {:?} for {}, retrying in {:?} (attempt {}/{})",
                             err,
@@ -3972,7 +4053,22 @@ impl RegistryClient {
         {
             MetadataFetchResult::Fresh { metadata, .. } => Ok(metadata),
             MetadataFetchResult::NotModified { etag, cache_metadata } => {
-                let cached_meta = {
+                let fast_cached = {
+                    let guard = self
+                        .packument_cache
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.get(&cache_key).and_then(|entry| {
+                        if etag.is_none() || entry.etag == etag {
+                            Some(Arc::clone(&entry.metadata))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                let cached_meta = if fast_cached.is_some() {
+                    fast_cached
+                } else {
                     let mut guard = self
                         .packument_cache
                         .write()
@@ -4216,8 +4312,9 @@ impl RegistryClient {
                     Err(err) => {
                         if clone_clonable_registry_error(&err).is_some() {
                             for dup_idx in dup_indices {
-                                let c = clone_clonable_registry_error(&err).unwrap();
-                                out.push((dup_idx, Err(c)));
+                                if let Some(c) = clone_clonable_registry_error(&err) {
+                                    out.push((dup_idx, Err(c)));
+                                }
                             }
                             out.push((first_idx, Err(err)));
                         } else {
@@ -4495,6 +4592,16 @@ impl RegistryClient {
             }
 
             let cache_metadata = packument_cache_metadata(resp.headers());
+            let mut content_encoding = crate::http1_pool::ContentEncoding::Identity;
+            for val in resp.headers().get_all(CONTENT_ENCODING) {
+                if let Ok(s) = val.to_str() {
+                    content_encoding =
+                        crate::http1_pool::merge_content_encoding(content_encoding, s);
+                } else {
+                    content_encoding = crate::http1_pool::ContentEncoding::Unsupported;
+                    break;
+                }
+            }
 
             let etag = resp
                 .headers()
@@ -4521,10 +4628,7 @@ impl RegistryClient {
                 }
             }
 
-            let initial_cap = expected_content_length
-                .map(|n| (n as usize).min(4 * 1024 * 1024))
-                .unwrap_or(0);
-            let mut bytes = Vec::with_capacity(initial_cap);
+            let mut bytes = Vec::new();
             let mut stream_err: Option<RegistryError> = None;
             loop {
                 let chunk_opt = match next_chunk_with_idle_timeout(
@@ -4543,10 +4647,11 @@ impl RegistryClient {
 
                 match chunk_opt {
                     Some(chunk) => {
-                        if bytes.len() + chunk.len() > self.config.max_metadata_size {
+                        let next_len = bytes.len().saturating_add(chunk.len());
+                        if next_len > self.config.max_metadata_size {
                             return Err(RegistryError::SizeLimitExceeded {
                                 limit: self.config.max_metadata_size as u64,
-                                actual: (bytes.len() + chunk.len()) as u64,
+                                actual: next_len as u64,
                                 message: format!(
                                     "Metadata payload for package '{package_name}' exceeds maximum metadata size"
                                 ),
@@ -4559,9 +4664,10 @@ impl RegistryClient {
                             }
                             if let Some(content_length) = expected_content_length {
                                 bytes.reserve(
-                                    (content_length as usize)
-                                        .min(self.config.max_metadata_size)
-                                        .min(MAX_CONTENT_LENGTH_PREALLOC),
+                                    content_length
+                                        .min(self.config.max_metadata_size as u64)
+                                        .min(MAX_CONTENT_LENGTH_PREALLOC as u64)
+                                        as usize,
                                 );
                             }
                         }
@@ -4576,7 +4682,7 @@ impl RegistryClient {
 
             if let Some(err) = stream_err {
                 if err.is_transient() && stream_attempt < self.config.max_retries {
-                    let delay = self.calculate_backoff(stream_attempt);
+                    let delay = self.calculate_jittered_backoff(stream_attempt);
                     debug!(
                         "Stream metadata error {:?} for {}, retrying stream in {:?} (attempt {}/{})",
                         err, url, delay, stream_attempt + 1, self.config.max_retries
@@ -4601,7 +4707,7 @@ impl RegistryClient {
                         actual: bytes.len() as u64,
                     };
                     if mismatch_err.is_transient() && stream_attempt < self.config.max_retries {
-                        let delay = self.calculate_backoff(stream_attempt);
+                        let delay = self.calculate_jittered_backoff(stream_attempt);
                         tokio::time::sleep(delay).await;
                         stream_attempt += 1;
                         continue;
@@ -4613,6 +4719,36 @@ impl RegistryClient {
                     }
                 }
             }
+
+            let bytes = match crate::http1_pool::decode_body_with_encoding(
+                bytes,
+                content_encoding,
+                self.config.max_metadata_size,
+            ) {
+                Ok(decoded) => decoded,
+                Err(err) => {
+                    if err.is_transient() && stream_attempt < self.config.max_retries {
+                        let delay = self.calculate_jittered_backoff(stream_attempt);
+                        debug!(
+                            "Metadata decompression error {:?} for {}, retrying in {:?} (attempt {}/{})",
+                            err,
+                            url,
+                            delay,
+                            stream_attempt + 1,
+                            self.config.max_retries
+                        );
+                        tokio::time::sleep(delay).await;
+                        stream_attempt += 1;
+                        continue;
+                    }
+                    if let Some(ref hk) = host_key {
+                        if err.is_transient() {
+                            self.circuit_breaker.record_failure(hk).await;
+                        }
+                    }
+                    return Err(err);
+                }
+            };
 
             let parse_mode =
                 if accept_header.contains("install-v1") || accept_header == NPM_INSTALL_ACCEPT {
@@ -4791,7 +4927,7 @@ impl RegistryClient {
                         let heavy_clone = matches!(
                             &val,
                             MetadataFetchResult::Fresh { metadata, .. }
-                                if dup_indices.len() >= 2 && metadata.versions.len() >= 16
+                                if dup_indices.len().saturating_mul(metadata.versions.len()) >= 10_000
                         );
                         if heavy_clone {
                             let cloned_items = tokio::task::spawn_blocking(move || {
@@ -4813,10 +4949,11 @@ impl RegistryClient {
                     }
                     Err(err) => {
                         if let Some(cloned) = clone_clonable_registry_error(&err) {
-                            drop(cloned);
-                            for dup_idx in dup_indices {
-                                let c = clone_clonable_registry_error(&err).unwrap();
-                                out.push((dup_idx, Err(c)));
+                            out.push((dup_indices[0], Err(cloned)));
+                            for &dup_idx in &dup_indices[1..] {
+                                if let Some(c) = clone_clonable_registry_error(&err) {
+                                    out.push((dup_idx, Err(c)));
+                                }
                             }
                         } else {
                             for dup_idx in dup_indices {
@@ -5262,10 +5399,7 @@ impl RegistryClient {
                 }
             }
 
-            let initial_cap = expected_content_length
-                .map(|n| (n as usize).min(4 * 1024 * 1024))
-                .unwrap_or(0);
-            let mut bytes = Vec::with_capacity(initial_cap);
+            let mut bytes = Vec::new();
             let mut hasher = compute_sha512.then(|| ring::digest::Context::new(&ring::digest::SHA512));
             let mut stream_err = None;
 
@@ -5286,12 +5420,11 @@ impl RegistryClient {
 
                 match chunk_opt {
                     Some(chunk) => {
-                        if (bytes.len() as u64) + (chunk.len() as u64)
-                            > max_size
-                        {
+                        let next_len = (bytes.len() as u64).saturating_add(chunk.len() as u64);
+                        if next_len > max_size {
                             stream_err = Some(RegistryError::SizeLimitExceeded {
                                 limit: max_size,
-                                actual: (bytes.len() as u64) + (chunk.len() as u64),
+                                actual: next_len,
                                 message: format!(
                                     "Tarball payload for '{tarball_url}' exceeds maximum package size"
                                 ),
@@ -5308,7 +5441,7 @@ impl RegistryClient {
                             }
                             if let Some(content_length) = expected_content_length {
                                 bytes.reserve(
-                                    (content_length as usize).min(MAX_CONTENT_LENGTH_PREALLOC),
+                                    content_length.min(MAX_CONTENT_LENGTH_PREALLOC as u64) as usize,
                                 );
                             }
                         }
@@ -5321,7 +5454,7 @@ impl RegistryClient {
             if let Some(err) = stream_err {
                 drop(permit);
                 if err.is_transient() && stream_attempt < self.config.max_retries {
-                    let delay = self.calculate_backoff(stream_attempt);
+                    let delay = self.calculate_jittered_backoff(stream_attempt);
                     debug!(
                         "Stream download error {:?} for {}, retrying stream in {:?} (attempt {}/{})",
                         err, url, delay, stream_attempt + 1, self.config.max_retries
@@ -5346,7 +5479,7 @@ impl RegistryClient {
                         actual: bytes.len() as u64,
                     };
                     if mismatch_err.is_transient() && stream_attempt < self.config.max_retries {
-                        let delay = self.calculate_backoff(stream_attempt);
+                        let delay = self.calculate_jittered_backoff(stream_attempt);
                         debug!(
                             "Tarball Content-Length mismatch for {}, retrying in {:?} (attempt {}/{})",
                             url, delay, stream_attempt + 1, self.config.max_retries
@@ -5406,8 +5539,9 @@ impl RegistryClient {
                         Err(err) => {
                             if clone_clonable_registry_error(err).is_some() {
                                 for dup_idx in dup_indices {
-                                    let c = clone_clonable_registry_error(err).unwrap();
-                                    out.push((dup_idx, Err(c)));
+                                    if let Some(c) = clone_clonable_registry_error(err) {
+                                        out.push((dup_idx, Err(c)));
+                                    }
                                 }
                             } else {
                                 for dup_idx in dup_indices {
@@ -5656,10 +5790,11 @@ impl RegistryClient {
 
                 match chunk_opt {
                     Some(chunk) => {
-                        if written + (chunk.len() as u64) > self.config.max_package_size {
+                        let next_written = written.saturating_add(chunk.len() as u64);
+                        if next_written > self.config.max_package_size {
                             stream_err = Some(RegistryError::SizeLimitExceeded {
                                 limit: self.config.max_package_size,
-                                actual: written + (chunk.len() as u64),
+                                actual: next_written,
                                 message: format!(
                                     "Tarball payload for '{tarball_url}' exceeds maximum package size"
                                 ),
@@ -5667,7 +5802,7 @@ impl RegistryClient {
                             break;
                         }
                         if let Some(mut buf) = mem_buf.take() {
-                            if buf.len() + chunk.len() <= DISK_BUFFER_THRESHOLD {
+                            if buf.len().saturating_add(chunk.len()) <= DISK_BUFFER_THRESHOLD {
                                 if buf.is_empty() {
                                     if Some(chunk.len() as u64) == expected_content_length {
                                         buf = Vec::from(chunk);
@@ -5677,9 +5812,10 @@ impl RegistryClient {
                                     }
                                     if let Some(content_length) = expected_content_length {
                                         buf.reserve(
-                                            (content_length as usize)
-                                                .min(DISK_BUFFER_THRESHOLD)
-                                                .min(MAX_CONTENT_LENGTH_PREALLOC),
+                                            content_length
+                                                .min(DISK_BUFFER_THRESHOLD as u64)
+                                                .min(MAX_CONTENT_LENGTH_PREALLOC as u64)
+                                                as usize,
                                         );
                                     }
                                 }
@@ -5744,7 +5880,7 @@ impl RegistryClient {
                 }
 
                 if err.is_transient() && stream_attempt < self.config.max_retries {
-                    let delay = self.calculate_backoff(stream_attempt);
+                    let delay = self.calculate_jittered_backoff(stream_attempt);
                     debug!(
                         "Stream download to file error {:?} for {}, retrying stream in {:?} (attempt {}/{})",
                         err, url, delay, stream_attempt + 1, self.config.max_retries
@@ -5773,7 +5909,7 @@ impl RegistryClient {
                         actual: written,
                     };
                     if mismatch_err.is_transient() && stream_attempt < self.config.max_retries {
-                        let delay = self.calculate_backoff(stream_attempt);
+                        let delay = self.calculate_jittered_backoff(stream_attempt);
                         debug!(
                             "Tarball file Content-Length mismatch for {}, retrying in {:?} (attempt {}/{})",
                             url, delay, stream_attempt + 1, self.config.max_retries
@@ -6419,7 +6555,9 @@ impl RegistryClient {
                     .await?;
                 return Ok(());
             }
-            let version = specific.unwrap();
+            let Some(version) = specific else {
+                return Ok(());
+            };
             let tarball = version_doc
                 .as_ref()
                 .and_then(|v| v.get("dist"))
@@ -7078,16 +7216,21 @@ impl RegistryClient {
         let body_text = response.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(match status {
-                StatusCode::UNAUTHORIZED if www.is_some() => RegistryError::AuthChallenge {
-                    url: target.to_string(),
-                    www_authenticate: www.unwrap(),
-                    body: body_text,
-                },
-                StatusCode::UNAUTHORIZED => RegistryError::Unauthorized {
-                    url: target.to_string(),
-                    status: 401,
-                    message: body_text,
-                },
+                StatusCode::UNAUTHORIZED => {
+                    if let Some(www_authenticate) = www {
+                        RegistryError::AuthChallenge {
+                            url: target.to_string(),
+                            www_authenticate,
+                            body: body_text,
+                        }
+                    } else {
+                        RegistryError::Unauthorized {
+                            url: target.to_string(),
+                            status: 401,
+                            message: body_text,
+                        }
+                    }
+                }
                 StatusCode::FORBIDDEN => RegistryError::Forbidden {
                     url: target.to_string(),
                     status: 403,
