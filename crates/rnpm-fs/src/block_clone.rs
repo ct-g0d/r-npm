@@ -926,7 +926,19 @@ pub fn materialize_pack_entries(
                 path: PathBuf::from(entry.path),
             });
         }
-        full_paths.push(verbatim_dest.join(entry.path));
+        #[cfg(windows)]
+        let joined = if !entry.path.contains('\\')
+            && !entry.path.starts_with("./")
+            && !entry.path.contains("/./")
+            && !entry.path.contains("//")
+        {
+            crate::tarball::join_clean_rel(&verbatim_dest, entry.path.trim_end_matches('/'))
+        } else {
+            crate::path::to_verbatim_path(&verbatim_dest.join(entry.path))
+        };
+        #[cfg(not(windows))]
+        let joined = verbatim_dest.join(entry.path);
+        full_paths.push(joined);
     }
 
     // 1. Precreate directories breadth-first

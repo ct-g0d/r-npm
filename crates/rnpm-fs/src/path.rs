@@ -47,7 +47,7 @@ fn is_clean_windows_tail_ascii(bytes: &[u8]) -> Option<bool> {
 #[cfg(windows)]
 #[inline]
 pub(crate) fn is_clean_already_verbatim(bytes: &[u8]) -> bool {
-    if !(bytes.starts_with(br"\\?\") || bytes.starts_with(br"\??\")) {
+    if !bytes.starts_with(br"\\?\") {
         return false;
     }
     is_clean_windows_tail_ascii(&bytes[4..]).is_some()
@@ -81,7 +81,7 @@ pub(crate) fn encode_verbatim_wide(path: &Path, buf: &mut Vec<u16>) {
         buf.push(0);
         return;
     }
-    if bytes.starts_with(br"\\?\") || bytes.starts_with(br"\??\") {
+    if bytes.starts_with(br"\\?\") {
         if let Some(all_ascii) = is_clean_windows_tail_ascii(&bytes[4..]) {
             if all_ascii {
                 buf.reserve(bytes.len() + 1);

@@ -456,3 +456,148 @@ fn test_readonly_link_and_atomic_recovery_long_paths() {
     assert!(!deep_v.exists());
     assert_eq!(fs::read(ext.join("safe.txt")).unwrap(), b"untouched");
 }
+
+#[test]
+fn test_dir_bucket_fallback_does_not_corrupt_sibling_prefix() {
+    use rnpm_fs::writer::{
+        determine_writer_config, materialize_files_parallel, MaterializeFile,
+    };
+    use std::sync::Arc;
+
+    let root = tempdir().unwrap();
+    let dir_a = root.path().join("dir_a");
+    let dir_b = root.path().join("dir_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    // Mix `/` and `\` separators within `dir_a`'s bucket so the first item hits
+    // the fallback `materialize_one_item` branch while subsequent siblings use the cached prefix.
+    let mut files = Vec::new();
+    let payload = Arc::new(b"clean-payload".to_vec());
+    let mixed_path = PathBuf::from(format!("{}/mixed_a.txt", dir_a.display()));
+    files.push(MaterializeFile {
+        path: mixed_path,
+        data: Arc::clone(&payload),
+        mode: 0o644,
+        package_id: None,
+    });
+    files.push(MaterializeFile {
+        path: dir_a.join("normal_a1.txt"),
+        data: Arc::clone(&payload),
+        mode: 0o644,
+        package_id: None,
+    });
+    files.push(MaterializeFile {
+        path: dir_a.join("normal_a2.txt"),
+        data: Arc::clone(&payload),
+        mode: 0o644,
+        package_id: None,
+    });
+    files.push(MaterializeFile {
+        path: dir_b.join("normal_b1.txt"),
+        data: Arc::clone(&payload),
+        mode: 0o644,
+        package_id: None,
+    });
+    files.push(MaterializeFile {
+        path: dir_b.join("normal_b2.txt"),
+        data: Arc::clone(&payload),
+        mode: 0o644,
+        package_id: None,
+    });
+
+    let cfg = determine_writer_config(root.path(), Some(2));
+    materialize_files_parallel(files, &cfg).unwrap();
+    assert_eq!(fs::read(dir_a.join("mixed_a.txt")).unwrap(), b"clean-payload");
+    assert_eq!(fs::read(dir_a.join("normal_a1.txt")).unwrap(), b"clean-payload");
+    assert_eq!(fs::read(dir_a.join("normal_a2.txt")).unwrap(), b"clean-payload");
+    assert_eq!(fs::read(dir_b.join("normal_b1.txt")).unwrap(), b"clean-payload");
+    assert_eq!(fs::read(dir_b.join("normal_b2.txt")).unwrap(), b"clean-payload");
+
+    #[cfg(windows)]
+    {
+        // Verify `\??\` paths are normalized to Win32 `\\?\` before CreateFileW.
+        let raw_file = root.path().join("nt_prefix_test.txt");
+        let raw_v = to_verbatim_path(&raw_file);
+        let nt_prefixed = PathBuf::from(
+            raw_v
+                .to_string_lossy()
+                .replacen(r"\\?\", r"\??\", 1),
+        );
+        assert!(
+            to_verbatim_path(&nt_prefixed)
+                .to_string_lossy()
+                .starts_with(r"\\?\"),
+            "to_verbatim_path must normalize \\??\\ to \\\\?\\"
+        );
+        write_file_fast(&nt_prefixed, b"nt-prefix-ok", 0o644, 1024).unwrap();
+        assert_eq!(fs::read(&raw_file).unwrap(), b"nt-prefix-ok");
+    }
+}
+
+#[test]
+fn test_extract_packages_direct_parallel_preserves_phase1_decode_error() {
+    use rnpm_fs::writer::{extract_packages_direct_parallel, BatchDirectItem};
+
+    let root = tempdir().unwrap();
+    let evil_tgz = build_tar_gz(&[("package/../../evil.js", b"evil", 0o644)]);
+    let ok_tgz = build_tar_gz(&[("package/index.js", b"ok", 0o644)]);
+
+    // Place a regular file at pkg1's destination so phase-2/3 directory/file materialization fails
+    let bad_dest_file = root.path().join("dest_is_file");
+    fs::write(&bad_dest_file, b"blocker").unwrap();
+
+    let items = vec![
+        BatchDirectItem {
+            reader: Cursor::new(evil_tgz.as_slice()),
+            destination: root.path().join("pkg_evil"),
+            package_id: "evil".to_string(),
+            limits: None,
+        },
+        BatchDirectItem {
+            reader: Cursor::new(ok_tgz.as_slice()),
+            destination: bad_dest_file,
+            package_id: "blocked".to_string(),
+            limits: None,
+        },
+    ];
+
+    let results = extract_packages_direct_parallel(items, root.path(), None);
+    assert_eq!(results.len(), 2);
+    assert!(
+        matches!(results[0], Err(FsError::PathTraversal { .. })),
+        "Phase-1 PathTraversal error must be preserved even if another package fails later, got: {:?}",
+        results[0]
+    );
+    assert!(results[1].is_err());
+    assert!(!root.path().join("pkg_evil").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_unreadable_existing_dest_does_not_skip_symlink_check() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().unwrap();
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+
+    let dest = root.path().join("unreadable_dest");
+    fs::create_dir_all(&dest).unwrap();
+    std::os::unix::fs::symlink(&outside, dest.join("sub")).unwrap();
+
+    // 0o300 (-wx------): read_dir fails with PermissionDenied, but traversal & file creation work
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o300)).unwrap();
+
+    let tgz = build_tar_gz(&[("package/sub/pwned.txt", b"escape", 0o644)]);
+    let res = extract_tar_gz(Cursor::new(&tgz), &dest, None);
+
+    // Restore permissions so tempdir cleans up
+    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o700));
+
+    assert!(
+        matches!(res, Err(FsError::EscapingSymlink { .. })),
+        "Unreadable existing dest must still enforce symlink-ancestor checks, got: {res:?}"
+    );
+    assert!(!outside.join("pwned.txt").exists());
+}

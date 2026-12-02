@@ -59,6 +59,29 @@ pub(crate) enum DestCleanupMode {
     None,
 }
 
+pub(crate) fn classify_existing_dest(dest_v: &Path, allow_clear: bool) -> (bool, DestCleanupMode) {
+    match fs::read_dir(dest_v) {
+        Ok(mut it) => {
+            if it.next().is_none() {
+                (
+                    true,
+                    if allow_clear {
+                        DestCleanupMode::ClearContents
+                    } else {
+                        DestCleanupMode::None
+                    },
+                )
+            } else {
+                (false, DestCleanupMode::None)
+            }
+        }
+        Err(e) if !allow_clear && e.kind() == io::ErrorKind::NotFound => {
+            (true, DestCleanupMode::None)
+        }
+        Err(_) => (false, DestCleanupMode::None),
+    }
+}
+
 pub(crate) fn cleanup_partial_extraction(dest_v: &Path, mode: DestCleanupMode) {
     match mode {
         DestCleanupMode::RemoveDir => {
@@ -584,32 +607,16 @@ pub fn extract_tar_gz<R: Read>(
     // without issuing a `read_dir` syscall.
     let (is_fresh_dest, cleanup_mode) = match fs::create_dir(&verbatim_dest) {
         Ok(()) => (true, DestCleanupMode::RemoveDir),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match fs::read_dir(&verbatim_dest) {
-            Ok(mut it) => {
-                if it.next().is_none() {
-                    (true, DestCleanupMode::ClearContents)
-                } else {
-                    (false, DestCleanupMode::None)
-                }
-            }
-            Err(_) => (true, DestCleanupMode::ClearContents),
-        },
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            classify_existing_dest(&verbatim_dest, true)
+        }
         Err(_) => {
             let existed_before = fs::symlink_metadata(&verbatim_dest).is_ok();
             fs::create_dir_all(&verbatim_dest)?;
             if !existed_before {
                 (true, DestCleanupMode::RemoveDir)
             } else {
-                match fs::read_dir(&verbatim_dest) {
-                    Ok(mut it) => {
-                        if it.next().is_none() {
-                            (true, DestCleanupMode::ClearContents)
-                        } else {
-                            (false, DestCleanupMode::None)
-                        }
-                    }
-                    Err(_) => (true, DestCleanupMode::ClearContents),
-                }
+                classify_existing_dest(&verbatim_dest, true)
             }
         }
     };

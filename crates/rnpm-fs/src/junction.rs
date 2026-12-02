@@ -747,8 +747,8 @@ mod win_rm {
                 return Ok(());
             }
             let err_code = unsafe { GetLastError() };
-            if err_code == ERROR_DIRECTORY && unsafe { DeleteFileW(wide.as_ptr()) } != 0 {
-                return Ok(());
+            if err_code == ERROR_DIRECTORY {
+                return remove_file_wide(wide, is_ro);
             }
             if err_code == ERROR_FILE_NOT_FOUND || err_code == ERROR_PATH_NOT_FOUND {
                 return Ok(());

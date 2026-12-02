@@ -1,9 +1,10 @@
 use crate::error::FsError;
 use crate::fast_hash::{fx_map, fx_set, FxHashMap, FxHashSet};
 use crate::tarball::{
-    cleanup_partial_extraction, fast_validate_and_strip_ascii, join_clean_rel,
-    strip_package_prefix, unlink_target_path, validate_entry_path, validate_link_target,
-    DestCleanupMode, ExtractionSummary, PathCollisionTracker, TarLimits, TrackReject, TrackedKind,
+    classify_existing_dest, cleanup_partial_extraction, fast_validate_and_strip_ascii,
+    join_clean_rel, strip_package_prefix, unlink_target_path, validate_entry_path,
+    validate_link_target, DestCleanupMode, ExtractionSummary, PathCollisionTracker, TarLimits,
+    TrackReject, TrackedKind,
 };
 use data_encoding::HEXLOWER;
 use flate2::read::GzDecoder;
@@ -355,7 +356,7 @@ fn create_dir_wide_slow(wide: &[u16], mut err: u32) -> std::io::Result<()> {
 fn create_dir_bytes_wide_buf(dir_bytes: &[u8], wide_buf: &mut Vec<u16>) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     debug_assert!(!dir_bytes.is_empty());
-    let needs_prefix = !(dir_bytes.starts_with(br"\\?\") || dir_bytes.starts_with(br"\??\"));
+    let needs_prefix = !dir_bytes.starts_with(br"\\?\");
     let prefix_len = if needs_prefix { 4 } else { 0 };
     if dir_bytes.is_ascii() {
         let total_len = prefix_len + dir_bytes.len() + 1;
@@ -405,7 +406,7 @@ fn create_dir_bytes_wide_buf(dir_bytes: &[u8], wide_buf: &mut Vec<u16>) -> std::
 fn encode_dir_bytes_wide_only(dir_bytes: &[u8], wide_buf: &mut Vec<u16>) {
     use std::os::windows::ffi::OsStrExt;
     wide_buf.clear();
-    let needs_prefix = !(dir_bytes.starts_with(br"\\?\") || dir_bytes.starts_with(br"\??\"));
+    let needs_prefix = !dir_bytes.starts_with(br"\\?\");
     if dir_bytes.is_ascii() {
         wide_buf.reserve(dir_bytes.len() + if needs_prefix { 5 } else { 1 });
         if needs_prefix {
@@ -2063,6 +2064,8 @@ fn materialize_items_slice<T: MatItem>(
         crate::pool::run_parallel(num_threads, &|| {
             let mut src_buf = Vec::with_capacity(260);
             let mut dst_buf = Vec::with_capacity(260);
+            #[cfg(windows)]
+            let mut fallback_dst_buf = Vec::new();
             let mut local_files = 0u64;
             let mut local_bytes = 0u64;
 
@@ -2157,7 +2160,7 @@ fn materialize_items_slice<T: MatItem>(
                                 config.skip_existing_matching,
                                 prealloc_thresh,
                                 &mut src_buf,
-                                &mut dst_buf,
+                                &mut fallback_dst_buf,
                                 false,
                             )
                         }
@@ -2443,46 +2446,19 @@ fn decode_tar_entries_inner<R: Read>(
         match std::fs::create_dir(&verbatim_dest) {
             Ok(()) => (true, DestCleanupMode::RemoveDir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                match std::fs::read_dir(&verbatim_dest) {
-                    Ok(mut it) => {
-                        if it.next().is_none() {
-                            (true, DestCleanupMode::ClearContents)
-                        } else {
-                            (false, DestCleanupMode::None)
-                        }
-                    }
-                    Err(_) => (true, DestCleanupMode::ClearContents),
-                }
+                classify_existing_dest(&verbatim_dest, true)
             }
             Err(_) => {
                 let existed = std::fs::symlink_metadata(&verbatim_dest).is_ok();
                 if existed {
-                    match std::fs::read_dir(&verbatim_dest) {
-                        Ok(mut it) => {
-                            if it.next().is_none() {
-                                (true, DestCleanupMode::ClearContents)
-                            } else {
-                                (false, DestCleanupMode::None)
-                            }
-                        }
-                        Err(_) => (true, DestCleanupMode::ClearContents),
-                    }
+                    classify_existing_dest(&verbatim_dest, true)
                 } else {
                     (true, DestCleanupMode::RemoveDir)
                 }
             }
         }
     } else {
-        match std::fs::read_dir(&verbatim_dest) {
-            Ok(mut it) => {
-                if it.next().is_none() {
-                    (true, DestCleanupMode::None)
-                } else {
-                    (false, DestCleanupMode::None)
-                }
-            }
-            Err(_) => (true, DestCleanupMode::None),
-        }
+        classify_existing_dest(&verbatim_dest, false)
     };
 
     match decode_tar_entries_body(
@@ -3520,8 +3496,12 @@ pub fn extract_packages_direct_parallel<R: Read + Send>(
             for decoded in decoded_results.iter().flatten() {
                 cleanup_partial_extraction(&decoded.verbatim_dest, decoded.cleanup_mode);
             }
-            return (0..num_items)
-                .map(|_| Err(FsError::Io(std::io::Error::new(e.kind(), e.to_string()))))
+            return decoded_results
+                .into_iter()
+                .map(|res| match res {
+                    Err(orig) => Err(orig),
+                    Ok(_) => Err(FsError::Io(std::io::Error::new(e.kind(), e.to_string()))),
+                })
                 .collect();
         }
     }
@@ -3553,8 +3533,12 @@ pub fn extract_packages_direct_parallel<R: Read + Send>(
             cleanup_partial_extraction(&decoded.verbatim_dest, decoded.cleanup_mode);
         }
         let err_str = e.to_string();
-        return (0..num_items)
-            .map(|_| Err(FsError::Io(std::io::Error::other(err_str.clone()))))
+        return decoded_results
+            .into_iter()
+            .map(|res| match res {
+                Err(orig) => Err(orig),
+                Ok(_) => Err(FsError::Io(std::io::Error::other(err_str.clone()))),
+            })
             .collect();
     }
     let mat_dur = t_mat.elapsed();
