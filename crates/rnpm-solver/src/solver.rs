@@ -2821,7 +2821,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                 os: None,
                 cpu: None,
                 libc: None,
-                bin: Default::default(),
+                bin: chosen_version.bin.clone(),
                 license: None,
                 engines: Default::default(),
                 extra: Default::default(),

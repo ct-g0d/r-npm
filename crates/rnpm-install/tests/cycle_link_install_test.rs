@@ -98,12 +98,16 @@ impl MockRegistry {
 
 #[tokio::test]
 async fn conflicting_version_cycle_install_and_ci_materialize_working_link() {
-    let a1_pkg = br#"{"name":"pkg-a","version":"1.0.0","dependencies":{"pkg-b":"1.0.0"}}"#;
+    let a1_pkg = br#"{"name":"pkg-a","version":"1.0.0","bin":{"a-cli":"cli.js"},"dependencies":{"pkg-b":"1.0.0"}}"#;
+    let a1_cli = b"#!/usr/bin/env node\nconsole.log('a@1');\n";
     let b1_pkg = br#"{"name":"pkg-b","version":"1.0.0","dependencies":{"pkg-a":"2.0.0"}}"#;
     let a2_pkg = br#"{"name":"pkg-a","version":"2.0.0","dependencies":{"pkg-b":"2.0.0"}}"#;
     let b2_pkg = br#"{"name":"pkg-b","version":"2.0.0","dependencies":{"pkg-a":"1.0.0"}}"#;
 
-    let a1_tgz = Arc::new(create_test_tarball(&[("package.json", a1_pkg)]));
+    let a1_tgz = Arc::new(create_test_tarball(&[
+        ("package.json", a1_pkg),
+        ("cli.js", a1_cli),
+    ]));
     let b1_tgz = Arc::new(create_test_tarball(&[("package.json", b1_pkg)]));
     let a2_tgz = Arc::new(create_test_tarball(&[("package.json", a2_pkg)]));
     let b2_tgz = Arc::new(create_test_tarball(&[("package.json", b2_pkg)]));
@@ -128,6 +132,7 @@ async fn conflicting_version_cycle_install_and_ci_materialize_working_link() {
                     "1.0.0": {
                         "name": "pkg-a",
                         "version": "1.0.0",
+                        "bin": { "a-cli": "cli.js" },
                         "dependencies": { "pkg-b": "1.0.0" },
                         "dist": {
                             "tarball": format!("{base}/pkg-a/-/pkg-a-1.0.0.tgz"),
@@ -213,6 +218,11 @@ async fn conflicting_version_cycle_install_and_ci_materialize_working_link() {
         serde_json::from_str(&std::fs::read_to_string(&link_pkg_json).expect("read linked pkg-a"))
             .unwrap();
     assert_eq!(linked_ver["version"], "1.0.0");
+    let nested_bin_dir = project_dir.join("node_modules/pkg-b/node_modules/pkg-b/node_modules/.bin");
+    #[cfg(windows)]
+    assert!(nested_bin_dir.join("a-cli.cmd").is_file());
+    #[cfg(not(windows))]
+    assert!(nested_bin_dir.join("a-cli").exists());
 
     // 2. Clean `rnpm ci` from the generated lockfile must trust and recreate the cycle-closing link.
     let mut ci_installer = Installer::new(opts).expect("create ci installer");
@@ -226,4 +236,8 @@ async fn conflicting_version_cycle_install_and_ci_materialize_working_link() {
     )
     .unwrap();
     assert_eq!(ci_linked_ver["version"], "1.0.0");
+    #[cfg(windows)]
+    assert!(nested_bin_dir.join("a-cli.cmd").is_file());
+    #[cfg(not(windows))]
+    assert!(nested_bin_dir.join("a-cli").exists());
 }
