@@ -2511,6 +2511,16 @@ pub(crate) fn execute_run_with_config(
         }
         Some(s) => s,
         None => {
+            use std::io::Write;
+            #[derive(serde::Deserialize, Default)]
+            struct RunListManifest {
+                #[serde(default)]
+                name: Option<String>,
+                #[serde(default)]
+                version: Option<String>,
+                #[serde(default)]
+                scripts: BTreeMap<String, String>,
+            }
             let manifest_path = current_dir.join("package.json");
             let raw_bytes = match std::fs::read(&manifest_path) {
                 Ok(b) => b,
@@ -2521,49 +2531,71 @@ pub(crate) fn execute_run_with_config(
                     ));
                 }
             };
-            let manifest = Manifest::from_slice(&raw_bytes)?;
-            if manifest.scripts.is_empty() {
+            let clean = raw_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw_bytes);
+            let (name, version, scripts) = match serde_json::from_slice::<RunListManifest>(clean) {
+                Ok(m) => (m.name, m.version, m.scripts),
+                Err(_) => {
+                    let m = Manifest::from_slice(&raw_bytes)?;
+                    (m.name, m.version, m.scripts)
+                }
+            };
+            if scripts.is_empty() {
                 return Ok(());
             }
 
             let mut lifecycle_scripts = Vec::new();
             let mut available_scripts = Vec::new();
 
-            for (name, cmd) in &manifest.scripts {
-                if is_lifecycle_script(name) {
-                    lifecycle_scripts.push((name, cmd));
+            for (sname, cmd) in &scripts {
+                if is_lifecycle_script(sname) {
+                    lifecycle_scripts.push((sname, cmd));
                 } else {
-                    available_scripts.push((name, cmd));
+                    available_scripts.push((sname, cmd));
                 }
             }
 
-            let pkg_id = match (&manifest.name, &manifest.version) {
-                (Some(name), Some(version)) => format!("{name}@{version}"),
-                (Some(name), None) => name.clone(),
-                (None, Some(version)) => format!("project@{version}"),
+            let pkg_id = match (&name, &version) {
+                (Some(n), Some(v)) => format!("{n}@{v}"),
+                (Some(n), None) => n.clone(),
+                (None, Some(v)) => format!("project@{v}"),
                 (None, None) => "project".to_string(),
             };
 
+            let mut out = String::with_capacity(256 + scripts.len() * 48);
             if !lifecycle_scripts.is_empty() {
-                println!("Lifecycle scripts included in {pkg_id}:");
-                for (name, cmd) in &lifecycle_scripts {
-                    println!("  {name}");
-                    println!("    {cmd}");
+                out.push_str("Lifecycle scripts included in ");
+                out.push_str(&pkg_id);
+                out.push_str(":\n");
+                for (sname, cmd) in &lifecycle_scripts {
+                    out.push_str("  ");
+                    out.push_str(sname);
+                    out.push('\n');
+                    out.push_str("    ");
+                    out.push_str(cmd);
+                    out.push('\n');
                 }
             }
 
             if !available_scripts.is_empty() {
                 if lifecycle_scripts.is_empty() {
-                    println!("Scripts available in {pkg_id} via `npm run`:");
+                    out.push_str("Scripts available in ");
+                    out.push_str(&pkg_id);
+                    out.push_str(" via `npm run`:\n");
                 } else {
-                    println!("available via `npm run`:");
+                    out.push_str("available via `npm run`:\n");
                 }
-                for (name, cmd) in &available_scripts {
-                    println!("  {name}");
-                    println!("    {cmd}");
+                for (sname, cmd) in &available_scripts {
+                    out.push_str("  ");
+                    out.push_str(sname);
+                    out.push('\n');
+                    out.push_str("    ");
+                    out.push_str(cmd);
+                    out.push('\n');
                 }
             }
 
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(out.as_bytes())?;
             return Ok(());
         }
     };
@@ -7454,10 +7486,12 @@ pub(crate) async fn run_cli_with_config(
         Commands::Dedupe {
             packages, dry_run, ..
         } => {
-            commands::dedupe::run_dedupe(packages, dry_run, current_dir).await?;
+            commands::dedupe::run_dedupe_with_config(packages, dry_run, current_dir, Some(&config))
+                .await?;
         }
         Commands::FindDupes { packages } => {
-            commands::dedupe::run_find_dupes(packages, current_dir).await?;
+            commands::dedupe::run_dedupe_with_config(packages, true, current_dir, Some(&config))
+                .await?;
         }
         Commands::Rebuild {
             packages,
@@ -8651,19 +8685,32 @@ fn execute_run_sync_with_config(
     let pre = format!("pre{script}");
     let post = format!("post{script}");
 
-    let mut base_env = None;
-    for hook in [&pre, &script, &post] {
-        if ignore_scripts && hook != &script {
-            continue;
-        }
-        let Some(cmd) = manifest.scripts.get(hook).filter(|cmd| !cmd.is_empty()) else {
-            continue;
-        };
+    let hooks_to_run: Vec<(&str, &String)> = [&pre, &script, &post]
+        .into_iter()
+        .filter_map(|hook| {
+            if ignore_scripts && hook != &script {
+                return None;
+            }
+            manifest
+                .scripts
+                .get(hook)
+                .filter(|cmd| !cmd.is_empty())
+                .map(|cmd| (hook.as_str(), cmd))
+        })
+        .collect();
+    let total_hooks = hooks_to_run.len();
+    if total_hooks == 0 {
+        return Ok(());
+    }
+
+    let mut base_env: Option<std::collections::HashMap<String, String>> = None;
+    for (idx, (hook, cmd)) in hooks_to_run.into_iter().enumerate() {
+        let is_last_hook = idx + 1 == total_hooks;
         if config.get("script-shell") == Some("true") {
             eprintln!("npm error code ENOENT\nnpm error syscall spawn true");
             std::process::exit(1);
         }
-        let full_cmd = if hook == &script && !args.is_empty() {
+        let full_cmd = if hook == script.as_str() && !args.is_empty() {
             let formatted: Vec<String> = args
                 .iter()
                 .map(|arg| {
@@ -8699,29 +8746,6 @@ fn execute_run_sync_with_config(
         );
         ctx.package_version = manifest.version.clone();
         ctx.foreground_scripts = foreground_scripts;
-
-        let mut hook_env = base_env
-            .get_or_insert_with(|| {
-                let mut init_cwd_only = std::collections::HashMap::with_capacity(1);
-                if let Ok(cwd) = std::env::current_dir() {
-                    init_cwd_only.insert("INIT_CWD".into(), cwd.to_string_lossy().into_owned());
-                }
-                rnpm_lifecycle::precompute_lifecycle_env_with_manifest(
-                    &current_dir,
-                    &current_dir,
-                    manifest.name.as_deref().unwrap_or(""),
-                    manifest.version.as_deref(),
-                    config,
-                    Some(&init_cwd_only),
-                    Some(&manifest),
-                )
-            })
-            .clone();
-        hook_env.insert("npm_lifecycle_event".into(), hook.to_string());
-        hook_env.insert("npm_lifecycle_script".into(), cmd.clone());
-        ctx.precomputed_env = Some(hook_env);
-        ctx.extra_env
-            .insert("npm_lifecycle_script".into(), cmd.clone());
 
         if let Some(shell) = config.get("script-shell") {
             let trimmed = shell.trim().trim_matches('"');
@@ -8760,6 +8784,57 @@ fn execute_run_sync_with_config(
         if strict_sandbox {
             ctx.sandbox_policy = rnpm_lifecycle::ScriptSandboxPolicy::restricted();
         }
+
+        if !rnpm_lifecycle::is_in_process_echo(
+            &full_cmd,
+            ctx.script_shell.as_deref(),
+            ctx.timeout,
+            ctx.sandbox_policy.max_execution_time,
+        ) {
+            let mut hook_env = if is_last_hook {
+                base_env.take().unwrap_or_else(|| {
+                    let mut init_cwd_only = std::collections::HashMap::with_capacity(1);
+                    if let Ok(cwd) = std::env::current_dir() {
+                        init_cwd_only
+                            .insert("INIT_CWD".into(), cwd.to_string_lossy().into_owned());
+                    }
+                    rnpm_lifecycle::precompute_lifecycle_env_with_manifest(
+                        &current_dir,
+                        &current_dir,
+                        manifest.name.as_deref().unwrap_or(""),
+                        manifest.version.as_deref(),
+                        config,
+                        Some(&init_cwd_only),
+                        Some(&manifest),
+                    )
+                })
+            } else {
+                base_env
+                    .get_or_insert_with(|| {
+                        let mut init_cwd_only = std::collections::HashMap::with_capacity(1);
+                        if let Ok(cwd) = std::env::current_dir() {
+                            init_cwd_only
+                                .insert("INIT_CWD".into(), cwd.to_string_lossy().into_owned());
+                        }
+                        rnpm_lifecycle::precompute_lifecycle_env_with_manifest(
+                            &current_dir,
+                            &current_dir,
+                            manifest.name.as_deref().unwrap_or(""),
+                            manifest.version.as_deref(),
+                            config,
+                            Some(&init_cwd_only),
+                            Some(&manifest),
+                        )
+                    })
+                    .clone()
+            };
+            hook_env.insert("npm_lifecycle_event".into(), hook.to_string());
+            hook_env.insert("npm_lifecycle_script".into(), cmd.clone());
+            ctx.precomputed_env = Some(hook_env);
+        }
+        ctx.extra_env
+            .insert("npm_lifecycle_script".into(), cmd.clone());
+
         let status = execute_lifecycle_script(&ctx)?;
         if !status.success() {
             let code = rnpm_lifecycle::extract_exit_status_code(&status);
@@ -9304,6 +9379,10 @@ fn execute_sync_command_inner(
                 workspace: workspace.clone(),
                 workspaces: *workspaces,
             };
+            if let Some(res) = commands::prune::try_run_sync_with_config(&args, current_dir, config)
+            {
+                return Some(res);
+            }
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -9313,6 +9392,64 @@ fn execute_sync_command_inner(
             };
             let res = rt.block_on(commands::prune::run_with_config(
                 args,
+                current_dir.to_path_buf(),
+                Some(config),
+            ));
+            Some(res)
+        }
+        Commands::Dedupe {
+            packages, dry_run, ..
+        } => {
+            if run_prechecks {
+                if !*dry_run {
+                    rnpm_install::trash::cleanup_leftover_trash(current_dir);
+                    init_cli_request_context("dedupe", config);
+                }
+                if let Err(e) = enforce_dev_engines_with_config(current_dir, config) {
+                    return Some(Err(e));
+                }
+            }
+            if let Some(res) =
+                commands::dedupe::try_run_sync_with_config(packages, *dry_run, current_dir, config)
+            {
+                return Some(res);
+            }
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => return Some(Err(e.into())),
+            };
+            let res = rt.block_on(commands::dedupe::run_dedupe_with_config(
+                std::mem::take(packages),
+                *dry_run,
+                current_dir.to_path_buf(),
+                Some(config),
+            ));
+            Some(res)
+        }
+        Commands::FindDupes { packages } => {
+            if run_prechecks {
+                if let Err(e) = enforce_dev_engines_with_config(current_dir, config) {
+                    return Some(Err(e));
+                }
+            }
+            if let Some(res) =
+                commands::dedupe::try_run_sync_with_config(packages, true, current_dir, config)
+            {
+                return Some(res);
+            }
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => return Some(Err(e.into())),
+            };
+            let res = rt.block_on(commands::dedupe::run_dedupe_with_config(
+                std::mem::take(packages),
+                true,
                 current_dir.to_path_buf(),
                 Some(config),
             ));
@@ -10877,6 +11014,77 @@ fn try_parse_fast_command_with_overrides(
                 overrides,
             ))
         }
+        "dedupe" | "deduplicate" | "ddp" | "find-dupes" => {
+            let is_find_dupes = cmd_name == "find-dupes";
+            let mut packages = Vec::new();
+            let mut dry_run = is_find_dupes;
+            let mut no_audit = false;
+            let mut no_fund = false;
+            for tok in rest {
+                match tok.as_str() {
+                    "--dry-run" if !is_find_dupes => dry_run = true,
+                    "--no-audit" if !is_find_dupes => {
+                        no_audit = true;
+                        overrides.insert("audit".to_string(), "false".to_string());
+                    }
+                    "--no-fund" if !is_find_dupes => {
+                        no_fund = true;
+                        overrides.insert("fund".to_string(), "false".to_string());
+                    }
+                    "--json" => {
+                        overrides.insert("json".to_string(), "true".to_string());
+                    }
+                    "-s" | "--silent" => {
+                        overrides.insert("loglevel".to_string(), "silent".to_string());
+                    }
+                    t if !t.starts_with('-') => packages.push(t.to_string()),
+                    _ => return None,
+                }
+            }
+            let command = if is_find_dupes {
+                Commands::FindDupes { packages }
+            } else {
+                Commands::Dedupe {
+                    packages,
+                    dry_run,
+                    no_audit,
+                    no_fund,
+                }
+            };
+            Some((Cli { command }, overrides))
+        }
+        "version" => {
+            let mut json = false;
+            for tok in rest {
+                match tok.as_str() {
+                    "--json" => json = true,
+                    "-s" | "--silent" => {
+                        overrides.insert("loglevel".to_string(), "silent".to_string());
+                    }
+                    _ => return None,
+                }
+            }
+            Some((
+                Cli {
+                    command: Commands::Version {
+                        newversion: None,
+                        preid: None,
+                        message: None,
+                        allow_same_version: false,
+                        no_git_tag_version: false,
+                        no_commit_hooks: false,
+                        sign_git_tag: false,
+                        force: false,
+                        ignore_scripts: false,
+                        json,
+                        workspace: Vec::new(),
+                        workspaces: false,
+                        include_workspace_root: false,
+                    },
+                },
+                overrides,
+            ))
+        }
         _ => None,
     }
 }
@@ -10951,12 +11159,25 @@ fn main() {
         raw_args_vec.push(a.to_string_lossy().into_owned());
     }
 
+    let (cli_silent_flag, cli_forced_flag) = {
+        let mut silent = false;
+        let mut forced = false;
+        for a in raw_args_vec.iter().skip(1).take_while(|a| a.as_str() != "--") {
+            if a == "-s" || a == "--silent" || a == "--loglevel=silent" {
+                silent = true;
+            } else if a == "--force" || a == "-f" || a == "--force=true" {
+                forced = true;
+            }
+        }
+        (silent, forced)
+    };
+
     let effective_args: Vec<String> = if is_npx {
         let mut new_args = vec![raw_args_vec[0].clone()];
         new_args.extend(npx::translate_npx_args(&raw_args_vec[1..]));
         new_args
     } else {
-        raw_args_vec.clone()
+        raw_args_vec
     };
 
     let needs_scoped_registry_extract = effective_args
@@ -11348,19 +11569,8 @@ fn main() {
     };
 
     // npm warns whenever force is in effect, whatever the command.
-    {
-        let mut silent = false;
-        let mut forced = false;
-        for a in raw_args_vec.iter().skip(1).take_while(|a| a.as_str() != "--") {
-            if a == "-s" || a == "--silent" || a == "--loglevel=silent" {
-                silent = true;
-            } else if a == "--force" || a == "-f" || a == "--force=true" {
-                forced = true;
-            }
-        }
-        if !silent && (forced || effective_config.get_bool("force").unwrap_or(false)) {
-            eprintln!("npm warn using --force Recommended protections disabled.");
-        }
+    if !cli_silent_flag && (cli_forced_flag || effective_config.get_bool("force").unwrap_or(false)) {
+        eprintln!("npm warn using --force Recommended protections disabled.");
     }
 
     if filtered_args.get(1).is_some_and(|s| s == "la" || s == "ll") {

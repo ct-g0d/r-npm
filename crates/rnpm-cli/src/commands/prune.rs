@@ -144,7 +144,7 @@ fn push_removed_changes(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn finish_single_pass_prune(
+fn build_single_pass_prune_report(
     current_dir: &std::path::Path,
     nm_dir: &std::path::Path,
     had_nm: bool,
@@ -153,8 +153,7 @@ async fn finish_single_pass_prune(
     manifest: &Manifest,
     lockfile: Option<&LockfileV3>,
     analysis: &rnpm_install::prune::PruneAnalysis,
-    start_time: std::time::Instant,
-) -> Result<()> {
+) -> Result<(rnpm_install::ReifyReport, Option<LockfileV3>, bool)> {
     let mut report = rnpm_install::ReifyReport::default();
     let mut final_lockfile = None;
     let dry_run = args.dry_run || config.get_bool("dry-run").unwrap_or(false);
@@ -201,6 +200,31 @@ async fn finish_single_pass_prune(
             + 1;
         final_lockfile = updated_lock;
     }
+    Ok((report, final_lockfile, dry_run))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_single_pass_prune(
+    current_dir: &std::path::Path,
+    nm_dir: &std::path::Path,
+    had_nm: bool,
+    args: &PruneCommandArgs,
+    config: &rnpm_config::Config,
+    manifest: &Manifest,
+    lockfile: Option<&LockfileV3>,
+    analysis: &rnpm_install::prune::PruneAnalysis,
+    start_time: std::time::Instant,
+) -> Result<()> {
+    let (report, final_lockfile, dry_run) = build_single_pass_prune_report(
+        current_dir,
+        nm_dir,
+        had_nm,
+        args,
+        config,
+        manifest,
+        lockfile,
+        analysis,
+    )?;
 
     crate::reify_output::finish_with_config_and_lockfile(
         current_dir,
@@ -215,12 +239,20 @@ async fn finish_single_pass_prune(
     .await
 }
 
-pub(crate) async fn run_with_config(
-    args: PruneCommandArgs,
-    current_dir: PathBuf,
-    preloaded_config: Option<&rnpm_config::Config>,
-) -> Result<()> {
-    let start_time = std::time::Instant::now();
+struct PreparedSinglePassPrune {
+    dry_run: bool,
+    nm_dir: PathBuf,
+    had_nm: bool,
+    prune_options: rnpm_install::prune::PruneOptions,
+    preloaded_manifest: Option<Manifest>,
+    single_pass: Option<(Manifest, Option<LockfileV3>, rnpm_install::prune::PruneAnalysis)>,
+}
+
+fn prepare_single_pass_prune(
+    args: &PruneCommandArgs,
+    current_dir: &std::path::Path,
+    config: &rnpm_config::Config,
+) -> Result<PreparedSinglePassPrune> {
     let (mut omit_dev, omit_optional, omit_peer) =
         crate::parse_omit_and_include_options(&args.omit, &args.include);
     if args.production {
@@ -235,24 +267,15 @@ pub(crate) async fn run_with_config(
         }
     }
 
-    let owned_config;
-    let config = match preloaded_config {
-        Some(cfg) => cfg,
-        None => {
-            owned_config = rnpm_config::Config::load(Some(&current_dir)).unwrap_or_default();
-            &owned_config
-        }
-    };
-
     let dry_run = args.dry_run || config.get_bool("dry-run").unwrap_or(false);
     let nm_dir = current_dir.join("node_modules");
     let had_nm = nm_dir.exists();
     if !dry_run {
-        rnpm_install::prune::check_lockfile_writable(&current_dir)?;
+        rnpm_install::prune::check_lockfile_writable(current_dir)?;
     }
 
     let prune_options = rnpm_install::prune::PruneOptions {
-        project_dir: current_dir.clone(),
+        project_dir: current_dir.to_path_buf(),
         omit_dev,
         omit_optional,
         omit_peer,
@@ -260,7 +283,7 @@ pub(crate) async fn run_with_config(
 
     let mut preloaded_manifest: Option<Manifest> = None;
 
-    if can_attempt_single_pass(&args, config) {
+    if can_attempt_single_pass(args, config) {
         let manifest_path = current_dir.join("package.json");
         if let Ok(manifest) = Manifest::from_file_readonly(&manifest_path) {
             let legacy_peer_deps = config.get_bool("legacy-peer-deps").unwrap_or(false);
@@ -273,7 +296,7 @@ pub(crate) async fn run_with_config(
                 && !hook_blocks;
 
             if eligible_manifest {
-                let (lock_path, _) = rnpm_install::resolve_lockfile_path(&current_dir);
+                let (lock_path, _) = rnpm_install::resolve_lockfile_path(current_dir);
                 if lock_path.is_file() {
                     if let Ok(lockfile) = LockfileV3::load_from_file_readonly(&lock_path) {
                         let has_peer_deps = !legacy_peer_deps
@@ -285,24 +308,20 @@ pub(crate) async fn run_with_config(
                         if !has_peer_deps {
                             if let Some(analysis) =
                                 rnpm_install::prune::try_single_pass_prune_analysis(
-                                    &current_dir,
+                                    current_dir,
                                     &prune_options,
                                     &manifest,
                                     &lockfile,
                                 )?
                             {
-                                return finish_single_pass_prune(
-                                    &current_dir,
-                                    &nm_dir,
+                                return Ok(PreparedSinglePassPrune {
+                                    dry_run,
+                                    nm_dir,
                                     had_nm,
-                                    &args,
-                                    config,
-                                    &manifest,
-                                    Some(&lockfile),
-                                    &analysis,
-                                    start_time,
-                                )
-                                .await;
+                                    prune_options,
+                                    preloaded_manifest: None,
+                                    single_pass: Some((manifest, Some(lockfile), analysis)),
+                                });
                             }
                         }
                     }
@@ -315,29 +334,117 @@ pub(crate) async fn run_with_config(
                     if !has_active_deps {
                         let analysis =
                             rnpm_install::prune::discover_extraneous_packages_with_inputs(
-                                &current_dir,
+                                current_dir,
                                 &prune_options,
                                 Some(&manifest),
                                 None,
                             )?;
-                        return finish_single_pass_prune(
-                            &current_dir,
-                            &nm_dir,
+                        return Ok(PreparedSinglePassPrune {
+                            dry_run,
+                            nm_dir,
                             had_nm,
-                            &args,
-                            config,
-                            &manifest,
-                            None,
-                            &analysis,
-                            start_time,
-                        )
-                        .await;
+                            prune_options,
+                            preloaded_manifest: None,
+                            single_pass: Some((manifest, None, analysis)),
+                        });
                     }
                 }
             }
             preloaded_manifest = Some(manifest);
         }
     }
+
+    Ok(PreparedSinglePassPrune {
+        dry_run,
+        nm_dir,
+        had_nm,
+        prune_options,
+        preloaded_manifest,
+        single_pass: None,
+    })
+}
+
+pub(crate) fn try_run_sync_with_config(
+    args: &PruneCommandArgs,
+    current_dir: &std::path::Path,
+    config: &rnpm_config::Config,
+) -> Option<Result<()>> {
+    let start_time = std::time::Instant::now();
+    let prepared = match prepare_single_pass_prune(args, current_dir, config) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    let (manifest, lockfile, analysis) = prepared.single_pass?;
+    let audit_enabled = config.get_bool("audit").unwrap_or(true);
+    let need_audit = audit_enabled
+        && !prepared.dry_run
+        && current_dir.join("package-lock.json").exists();
+    if need_audit {
+        return None;
+    }
+    let (report, final_lockfile, dry_run) = match build_single_pass_prune_report(
+        current_dir,
+        &prepared.nm_dir,
+        prepared.had_nm,
+        args,
+        config,
+        &manifest,
+        lockfile.as_ref(),
+        &analysis,
+    ) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    crate::reify_output::try_finish_sync_with_config_and_lockfile(
+        current_dir,
+        &report,
+        args.json,
+        dry_run,
+        args.silent,
+        start_time.elapsed(),
+        Some(config),
+        final_lockfile.as_ref().or(lockfile.as_ref()),
+    )
+}
+
+pub(crate) async fn run_with_config(
+    args: PruneCommandArgs,
+    current_dir: PathBuf,
+    preloaded_config: Option<&rnpm_config::Config>,
+) -> Result<()> {
+    let start_time = std::time::Instant::now();
+    let owned_config;
+    let config = match preloaded_config {
+        Some(cfg) => cfg,
+        None => {
+            owned_config = rnpm_config::Config::load(Some(&current_dir)).unwrap_or_default();
+            &owned_config
+        }
+    };
+
+    let prepared = prepare_single_pass_prune(&args, &current_dir, config)?;
+    if let Some((manifest, lockfile, analysis)) = prepared.single_pass {
+        return finish_single_pass_prune(
+            &current_dir,
+            &prepared.nm_dir,
+            prepared.had_nm,
+            &args,
+            config,
+            &manifest,
+            lockfile.as_ref(),
+            &analysis,
+            start_time,
+        )
+        .await;
+    }
+    let dry_run = prepared.dry_run;
+    let nm_dir = prepared.nm_dir;
+    let had_nm = prepared.had_nm;
+    let prune_options = prepared.prune_options;
+    let omit_dev = prune_options.omit_dev;
+    let omit_optional = prune_options.omit_optional;
+    let omit_peer = prune_options.omit_peer;
+    let preloaded_manifest = prepared.preloaded_manifest;
 
     let package_lock_enabled = config.get_bool("package-lock") != Some(false)
         && !config.get_bool("no-package-lock").unwrap_or(false);

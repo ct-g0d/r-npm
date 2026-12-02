@@ -516,52 +516,41 @@ fn scan_disk_inventory(
         }
 
         let parsed_entries: Vec<(String, DiskPackage, Option<String>)> =
-            if level_entries.len() <= 48 {
+            if level_entries.len() <= 64 {
                 level_entries.into_iter().map(process_entry).collect()
             } else {
                 let num_threads = std::thread::available_parallelism()
-                    .map(|n| n.get().clamp(4, 16))
-                    .unwrap_or(8)
-                    .min(level_entries.len());
-                let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                let entries_ref = &level_entries;
-                let mut slots: Vec<Option<(String, DiskPackage, Option<String>)>> =
-                    (0..entries_ref.len()).map(|_| None).collect();
-
+                    .map(|n| n.get().clamp(2, 8))
+                    .unwrap_or(4);
+                let chunk_size = level_entries.len().div_ceil(num_threads);
+                let mut out = Vec::with_capacity(level_entries.len());
                 std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(num_threads);
-                    for _ in 0..num_threads {
-                        let next_ref = &next_idx;
-                        handles.push(scope.spawn(move || {
-                            let mut local = Vec::new();
-                            loop {
-                                let idx =
-                                    next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if idx >= entries_ref.len() {
-                                    break;
-                                }
-                                let item = &entries_ref[idx];
-                                let cloned = RawDiskEntry {
-                                    location: item.location.clone(),
-                                    dir_path: item.dir_path.clone(),
-                                    fallback_name: item.fallback_name.clone(),
-                                    is_link: item.is_link,
-                                };
-                                local.push((idx, process_entry(cloned)));
-                            }
-                            local
-                        }));
-                    }
+                    let handles: Vec<_> = level_entries
+                        .chunks_mut(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                chunk
+                                    .iter_mut()
+                                    .map(|item| {
+                                        let owned = RawDiskEntry {
+                                            location: std::mem::take(&mut item.location),
+                                            dir_path: std::mem::take(&mut item.dir_path),
+                                            fallback_name: std::mem::take(&mut item.fallback_name),
+                                            is_link: item.is_link,
+                                        };
+                                        process_entry(owned)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
                     for h in handles {
-                        if let Ok(chunk) = h.join() {
-                            for (idx, val) in chunk {
-                                slots[idx] = Some(val);
-                            }
+                        if let Ok(v) = h.join() {
+                            out.extend(v);
                         }
                     }
                 });
-
-                slots.into_iter().flatten().collect()
+                out
             };
 
         result.reserve(parsed_entries.len());
@@ -758,6 +747,90 @@ pub fn build_dependency_tree(
     build_dependency_tree_with_raw(project_dir, options, true)
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlimLockPackage {
+    resolved: Option<String>,
+    integrity: Option<String>,
+    overridden: Option<bool>,
+    dev: Option<bool>,
+    #[serde(alias = "bundled")]
+    in_bundle: Option<bool>,
+    optional: Option<bool>,
+    peer: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlimLockfile {
+    #[serde(default)]
+    lockfile_version: Option<u64>,
+    #[serde(default)]
+    packages: HashMap<String, SlimLockPackage>,
+}
+
+enum InspectedLockfile {
+    Full(LockfileV3),
+    Slim(SlimLockfile),
+}
+
+struct LockfileMeta<'a> {
+    resolved: Option<&'a str>,
+    integrity: Option<&'a str>,
+    overridden: bool,
+    dev: bool,
+    in_bundle: bool,
+    optional: bool,
+    peer: bool,
+}
+
+impl InspectedLockfile {
+    fn meta_for(&self, location: &str) -> Option<LockfileMeta<'_>> {
+        match self {
+            InspectedLockfile::Full(lf) => lf.packages.get(location).map(|p| LockfileMeta {
+                resolved: p.resolved.as_deref(),
+                integrity: p.integrity.as_deref(),
+                overridden: p
+                    .extra
+                    .get("overridden")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                dev: p.is_dev(),
+                in_bundle: p.is_in_bundle(),
+                optional: p.is_optional(),
+                peer: p.is_peer(),
+            }),
+            InspectedLockfile::Slim(lf) => lf.packages.get(location).map(|p| LockfileMeta {
+                resolved: p.resolved.as_deref(),
+                integrity: p.integrity.as_deref(),
+                overridden: p.overridden == Some(true),
+                dev: p.dev == Some(true),
+                in_bundle: p.in_bundle == Some(true),
+                optional: p.optional == Some(true),
+                peer: p.peer == Some(true),
+            }),
+        }
+    }
+}
+
+fn load_inspected_lockfile(path: &Path, package_lock_only: bool) -> Option<InspectedLockfile> {
+    if package_lock_only {
+        return LockfileV3::load_from_file_readonly(path)
+            .ok()
+            .map(InspectedLockfile::Full);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let clean = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    if let Ok(slim) = serde_json::from_slice::<SlimLockfile>(clean) {
+        if slim.lockfile_version.unwrap_or(0) >= 2 && !slim.packages.is_empty() {
+            return Some(InspectedLockfile::Slim(slim));
+        }
+    }
+    LockfileV3::from_json_str(&String::from_utf8_lossy(clean))
+        .ok()
+        .map(InspectedLockfile::Full)
+}
+
 /// Builds the inspected dependency tree, optionally skipping per-package
 /// `serde_json::Value` DOM parsing when callers only need manifest metadata.
 pub fn build_dependency_tree_with_raw(
@@ -770,7 +843,14 @@ pub fn build_dependency_tree_with_raw(
         let content = std::fs::read_to_string(&manifest_path)?;
         let clean = content.strip_prefix('\u{feff}').unwrap_or(&content);
         let m = Manifest::from_str_readonly(clean).ok();
-        let j = serde_json::from_str::<Value>(clean).ok();
+        let need_raw = include_raw_json
+            || clean.contains("\"overrides\"")
+            || clean.contains("\\u");
+        let j = if need_raw {
+            serde_json::from_str::<Value>(clean).ok()
+        } else {
+            None
+        };
         let txt = include_raw_json.then(|| clean.to_string());
         (m, j, txt)
     } else {
@@ -808,14 +888,14 @@ pub fn build_dependency_tree_with_raw(
 
     let lockfile_path = project_dir.join("package-lock.json");
     let lockfile = if lockfile_path.exists() {
-        LockfileV3::load_from_file_readonly(&lockfile_path).ok()
+        load_inspected_lockfile(&lockfile_path, options.package_lock_only)
     } else {
         None
     };
 
     if options.package_lock_only {
         // Build purely from lockfile
-        if let Some(lock) = lockfile {
+        if let Some(InspectedLockfile::Full(lock)) = lockfile {
             build_tree_from_lockfile(&mut root, project_dir, &lock, options)?;
         }
         overrides::apply(&mut root);
@@ -1085,38 +1165,40 @@ pub fn build_dependency_tree_with_raw(
     }
 
     // 3. Extraneous packages on disk (packages in node_modules not reachable from root dependencies)
-    let mut extraneous_locations: Vec<String> = disk_packages
-        .keys()
-        .filter(|loc| !reachable_locations.contains(*loc))
-        // Linked-strategy store packages are reached only through links.
-        .filter(|loc| !loc.starts_with("node_modules/.store/"))
-        .cloned()
-        .collect();
-    extraneous_locations.sort();
+    if disk_packages.len() > reachable_locations.len() {
+        let mut extraneous_locations: Vec<String> = disk_packages
+            .keys()
+            .filter(|loc| !reachable_locations.contains(*loc))
+            // Linked-strategy store packages are reached only through links.
+            .filter(|loc| !loc.starts_with("node_modules/.store/"))
+            .cloned()
+            .collect();
+        extraneous_locations.sort();
 
-    for ext_loc in extraneous_locations {
-        let disk_pkg = disk_packages.get(&ext_loc).unwrap();
-        let mut node = create_node_from_disk(
-            project_dir,
-            disk_pkg,
-            lockfile.as_ref(),
-            None,
-            "dev", // or extraneous
-        );
-        node.extraneous = true;
-        let prob = format!(
-            "extraneous: {}@{} {}",
-            node.name,
-            node.version.as_deref().unwrap_or(""),
-            node.path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default()
-        );
-        node.problems.push(prob.clone());
-        root.problems.push(prob);
+        for ext_loc in extraneous_locations {
+            let disk_pkg = disk_packages.get(&ext_loc).unwrap();
+            let mut node = create_node_from_disk(
+                project_dir,
+                disk_pkg,
+                lockfile.as_ref(),
+                None,
+                "dev", // or extraneous
+            );
+            node.extraneous = true;
+            let prob = format!(
+                "extraneous: {}@{} {}",
+                node.name,
+                node.version.as_deref().unwrap_or(""),
+                node.path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
+            node.problems.push(prob.clone());
+            root.problems.push(prob);
 
-        root.dependencies.insert(node.name.clone(), node);
+            root.dependencies.insert(node.name.clone(), node);
+        }
     }
 
     // 4. Assemble hierarchical tree under root
@@ -1216,7 +1298,7 @@ fn attach_nested_dependencies(
 fn create_node_from_disk(
     _project_dir: &Path,
     disk_pkg: &DiskPackage,
-    lockfile: Option<&LockfileV3>,
+    lockfile: Option<&InspectedLockfile>,
     required: Option<String>,
     dep_type: &'static str,
 ) -> InspectedNode {
@@ -1225,13 +1307,19 @@ fn create_node_from_disk(
         None => disk_pkg.name.clone(),
     };
 
-    let lock_pkg = lockfile.and_then(|l| l.packages.get(&disk_pkg.location));
+    let lock_meta = lockfile.and_then(|l| l.meta_for(&disk_pkg.location));
 
-    let resolved = lock_pkg.and_then(|p| p.resolved.clone());
-    let integrity = lock_pkg.and_then(|p| p.integrity.clone());
-    let overridden = lock_pkg
-        .and_then(|p| p.extra.get("overridden").and_then(|v| v.as_bool()))
-        .unwrap_or(false);
+    let resolved = lock_meta
+        .as_ref()
+        .and_then(|m| m.resolved.map(str::to_string));
+    let integrity = lock_meta
+        .as_ref()
+        .and_then(|m| m.integrity.map(str::to_string));
+    let overridden = lock_meta.as_ref().is_some_and(|m| m.overridden);
+    let lock_dev = lock_meta.as_ref().is_some_and(|m| m.dev);
+    let lock_in_bundle = lock_meta.as_ref().is_some_and(|m| m.in_bundle);
+    let lock_optional = lock_meta.as_ref().is_some_and(|m| m.optional);
+    let lock_peer = lock_meta.as_ref().is_some_and(|m| m.peer);
 
     let (desc, license, homepage, repo, engines) = if let Some(meta) = &disk_pkg.long_meta {
         (
@@ -1284,12 +1372,12 @@ fn create_node_from_disk(
         integrity,
         from: Vec::new(),
         to: Vec::new(),
-        dev: dep_type == "dev" || lock_pkg.map(|p| p.is_dev()).unwrap_or(false),
-        in_bundle: lock_pkg.map(|p| p.is_in_bundle()).unwrap_or(false),
+        dev: dep_type == "dev" || lock_dev,
+        in_bundle: lock_in_bundle,
         deduped: false,
         overridden,
-        optional: dep_type == "optional" || lock_pkg.map(|p| p.is_optional()).unwrap_or(false),
-        peer: dep_type == "peer" || lock_pkg.map(|p| p.is_peer()).unwrap_or(false),
+        optional: dep_type == "optional" || lock_optional,
+        peer: dep_type == "peer" || lock_peer,
         extraneous: false,
         invalid: None,
         missing: false,

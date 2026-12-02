@@ -225,6 +225,13 @@ fn find_standalone_node_gyp_on_path() -> Option<PathBuf> {
         }
     }
 
+    if let Some(cached) = crate::probe_cache::get_cached_standalone_node_gyp() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((path_var, cached.clone(), Instant::now()));
+        }
+        return cached;
+    }
+
     let mut found = None;
     for p in std::env::split_paths(&path_var) {
         let s_lossy = p.to_string_lossy();
@@ -276,6 +283,7 @@ fn find_standalone_node_gyp_on_path() -> Option<PathBuf> {
         }
     }
 
+    crate::probe_cache::store_standalone_node_gyp(found.as_deref());
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((path_var, found.clone(), Instant::now()));
     }
@@ -311,7 +319,10 @@ fn find_standalone_node_gyp_on_path() -> Option<PathBuf> {
         static BUNDLED_NPM_NODE_GYP: std::sync::OnceLock<Option<PathBuf>> =
             std::sync::OnceLock::new();
         let bundled = BUNDLED_NPM_NODE_GYP.get_or_init(|| {
-            crate::node_executable()
+            if let Some(cached) = crate::probe_cache::get_cached_bundled_npm_node_gyp() {
+                return cached;
+            }
+            let found = crate::node_executable()
                 .and_then(|n| n.parent().map(Path::to_path_buf))
                 .map(|d| {
                     if cfg!(windows) {
@@ -327,7 +338,9 @@ fn find_standalone_node_gyp_on_path() -> Option<PathBuf> {
                         .join("bin")
                         .join("node-gyp.js")
                 })
-                .filter(|p| p.is_file())
+                .filter(|p| p.is_file());
+            crate::probe_cache::store_bundled_npm_node_gyp(found.as_deref());
+            found
         });
         if let Some(gyp) = bundled {
             debug!("Resolved node-gyp via bundled npm fallback: {}", gyp.display());
@@ -351,14 +364,18 @@ fn find_cached_standalone_node_gyp(cache_dir: &Path) -> Option<PathBuf> {
         }
     }
 
-    let current = cache_dir.join("node-gyp").join("current");
+    let root = cache_dir.join("node-gyp");
+    if !root.is_dir() {
+        return None;
+    }
+    let current = root.join("current");
     if let Err(error) = rnpm_fs::recover_dir_replacement(&current) {
         tracing::warn!(%error, "Could not recover cached node-gyp replacement");
     }
     let cached_candidates = [
         current.join("bin").join("node-gyp.js"),
         current.join("node-gyp.js"),
-        cache_dir.join("node-gyp").join("bin").join("node-gyp.js"),
+        root.join("bin").join("node-gyp.js"),
     ];
     let found = cached_candidates.into_iter().find(|c| c.is_file());
     if let Some(ref candidate) = found {

@@ -5659,3 +5659,95 @@ fn test_resolve_executable_in_env_node_respects_pathext_and_skips_non_exec() {
         resolved_cmd.display()
     );
 }
+
+#[test]
+fn test_is_in_process_echo_safety_and_parity() {
+    assert!(is_in_process_echo("echo hi", None, None, None));
+    assert!(is_in_process_echo("echo hello world", None, None, None));
+    assert!(is_in_process_echo("  echo ok:1/2", None, None, None));
+
+    // Must fall back when custom script-shell, timeout, or max_execution_time is set
+    assert!(!is_in_process_echo("echo hi", Some("pwsh"), None, None));
+    assert!(!is_in_process_echo("echo hi", Some("/bin/zsh"), None, None));
+    assert!(is_in_process_echo("echo hi", Some(""), None, None));
+    assert!(is_in_process_echo("echo hi", Some("null"), None, None));
+    assert!(!is_in_process_echo(
+        "echo hi",
+        None,
+        Some(std::time::Duration::from_secs(5)),
+        None,
+    ));
+    assert!(!is_in_process_echo(
+        "echo hi",
+        None,
+        None,
+        Some(std::time::Duration::from_secs(5)),
+    ));
+
+    // Must fall back on shell metacharacters, quotes, env expansion, and redirects
+    for cmd in [
+        "echo hi && exit 1",
+        "echo hi || echo fallback",
+        "echo hi | findstr hi",
+        "echo hi > out.txt",
+        "echo hi >> out.txt",
+        "echo hi < in.txt",
+        "echo hi; echo bye",
+        "echo %PATH%",
+        "echo $HOME",
+        "echo $(pwd)",
+        "echo `pwd`",
+        "echo \"hi\"",
+        "echo 'hi'",
+        "echo a\\nb",
+        "echo hi &",
+        "echo /?",
+        "echo   hi",
+        "echo hi   ",
+        "echo",
+        "echo ",
+    ] {
+        assert!(!is_in_process_echo(cmd, None, None, None), "unexpected fast-path for {cmd:?}");
+    }
+
+    // Windows cmd.exe special echo toggles must fall back to shell
+    if cfg!(windows) {
+        assert!(!is_in_process_echo("echo on", None, None, None));
+        assert!(!is_in_process_echo("echo OFF", None, None, None));
+    } else {
+        assert!(!is_in_process_echo("echo -n hi", None, None, None));
+        assert!(!is_in_process_echo("echo a  b", None, None, None));
+    }
+}
+
+#[test]
+fn test_execute_lifecycle_script_in_process_echo_capture_and_env() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+
+    // 1. Simple literal echo captures exact platform newline
+    let mut ctx = LifecycleContext::new(dir, dir, "echo-pkg", "noop", "echo hi");
+    ctx.capture_output = true;
+    let status = execute_lifecycle_script(&ctx).unwrap();
+    assert!(status.success());
+    let captured = ctx.captured_output.lock().unwrap().take().unwrap();
+    assert_eq!(captured.exit_code, 0);
+    assert_eq!(
+        captured.stdout,
+        if cfg!(windows) { "hi\r\n" } else { "hi\n" }
+    );
+    assert!(captured.stderr.is_empty());
+
+    // 2. Shell env expansion must fall back to the real shell and expand npm_package_name
+    let expansion_cmd = if cfg!(windows) {
+        "echo %npm_package_name%"
+    } else {
+        "echo $npm_package_name"
+    };
+    let mut ctx2 = LifecycleContext::new(dir, dir, "echo-pkg", "expand", expansion_cmd);
+    ctx2.capture_output = true;
+    let status2 = execute_lifecycle_script(&ctx2).unwrap();
+    assert!(status2.success());
+    let captured2 = ctx2.captured_output.lock().unwrap().take().unwrap();
+    assert_eq!(captured2.stdout.trim(), "echo-pkg");
+}
