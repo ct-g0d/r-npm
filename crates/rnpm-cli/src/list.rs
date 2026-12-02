@@ -102,14 +102,20 @@ fn run_list_inner(
     let mut problems = Vec::new();
     let mut seen_problems = HashSet::new();
     collect_problems(&root_node, &mut problems, &mut seen_problems);
-    root_node.problems = problems.clone();
+    if !problems.is_empty() {
+        root_node.problems = problems.clone();
+    }
 
     let has_problems = problems.iter().any(|p| !p.starts_with("extraneous:"));
 
     if options.json {
         use std::io::Write;
-        let mut buf = Vec::with_capacity(4096);
-        write_tree_json(&mut buf, &root_node, effective_depth, options.long)?;
+        let mut buf = Vec::with_capacity(if options.all { 65536 } else { 4096 });
+        if !options.long {
+            write_tree_json_short(&mut buf, &root_node, effective_depth)?;
+        } else {
+            write_tree_json(&mut buf, &root_node, effective_depth, options.long)?;
+        }
         buf.push(b'\n');
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(&buf)?;
@@ -178,7 +184,11 @@ pub(crate) fn write_tree_json<W: std::io::Write>(
     max_depth: usize,
     long: bool,
 ) -> serde_json::Result<()> {
-    let first_missing = find_first_missing(root, max_depth);
+    let first_missing = if root.problems.iter().any(|p| p.starts_with("missing:")) {
+        find_first_missing(root, max_depth)
+    } else {
+        None
+    };
     serde_json::to_writer_pretty(
         writer,
         &StreamRootJson {
@@ -188,6 +198,215 @@ pub(crate) fn write_tree_json<W: std::io::Write>(
             first_missing,
         },
     )
+}
+
+#[inline]
+fn push_indent(buf: &mut Vec<u8>, depth: usize) {
+    for _ in 0..depth {
+        buf.extend_from_slice(b"  ");
+    }
+}
+
+#[inline]
+fn push_json_str(buf: &mut Vec<u8>, s: &str) -> serde_json::Result<()> {
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        buf.push(b'"');
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(b'"');
+        Ok(())
+    } else {
+        serde_json::to_writer(buf, s)
+    }
+}
+
+#[inline]
+fn push_key_prefix(buf: &mut Vec<u8>, first: &mut bool, depth: usize, key: &str) {
+    if !*first {
+        buf.extend_from_slice(b",\n");
+    }
+    *first = false;
+    push_indent(buf, depth);
+    buf.push(b'"');
+    buf.extend_from_slice(key.as_bytes());
+    buf.extend_from_slice(b"\": ");
+}
+
+fn push_string_array(buf: &mut Vec<u8>, items: &[String], depth: usize) -> serde_json::Result<()> {
+    if items.is_empty() {
+        buf.extend_from_slice(b"[]");
+        return Ok(());
+    }
+    buf.extend_from_slice(b"[\n");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            buf.extend_from_slice(b",\n");
+        }
+        push_indent(buf, depth + 1);
+        push_json_str(buf, item)?;
+    }
+    buf.push(b'\n');
+    push_indent(buf, depth);
+    buf.push(b']');
+    Ok(())
+}
+
+fn write_sorted_deps_short(
+    buf: &mut Vec<u8>,
+    node: &InspectedNode,
+    max_depth: usize,
+    next_depth: usize,
+    indent: usize,
+    first_missing: Option<*const InspectedNode>,
+) -> serde_json::Result<()> {
+    let children = sorted_dependencies(node);
+    if children.is_empty() {
+        buf.extend_from_slice(b"{}");
+        return Ok(());
+    }
+    buf.extend_from_slice(b"{\n");
+    for (idx, (name, child)) in children.into_iter().enumerate() {
+        if idx > 0 {
+            buf.extend_from_slice(b",\n");
+        }
+        push_indent(buf, indent + 1);
+        push_json_str(buf, name)?;
+        buf.extend_from_slice(b": ");
+        write_child_json_short(
+            buf,
+            child,
+            max_depth,
+            next_depth,
+            indent + 1,
+            first_missing,
+        )?;
+    }
+    buf.push(b'\n');
+    push_indent(buf, indent);
+    buf.push(b'}');
+    Ok(())
+}
+
+fn write_child_json_short(
+    buf: &mut Vec<u8>,
+    node: &InspectedNode,
+    max_depth: usize,
+    current_depth: usize,
+    indent: usize,
+    first_missing: Option<*const InspectedNode>,
+) -> serde_json::Result<()> {
+    if node.missing {
+        if node.optional {
+            buf.extend_from_slice(b"{}");
+            return Ok(());
+        }
+        buf.extend_from_slice(b"{\n");
+        let mut first = true;
+        if first_missing.is_some_and(|first_ptr| std::ptr::eq(first_ptr, node)) {
+            push_key_prefix(buf, &mut first, indent + 1, "required");
+            push_json_str(buf, node.required.as_deref().unwrap_or("*"))?;
+        }
+        push_key_prefix(buf, &mut first, indent + 1, "missing");
+        buf.extend_from_slice(b"true");
+        if !node.problems.is_empty() {
+            push_key_prefix(buf, &mut first, indent + 1, "problems");
+            push_string_array(buf, &node.problems, indent + 1)?;
+        }
+        buf.push(b'\n');
+        push_indent(buf, indent);
+        buf.push(b'}');
+        return Ok(());
+    }
+
+    let show_children =
+        current_depth < max_depth && !node.deduped && !node.dependencies.is_empty();
+
+    buf.extend_from_slice(b"{\n");
+    let mut first = true;
+    if let Some(v) = &node.version {
+        push_key_prefix(buf, &mut first, indent + 1, "version");
+        push_json_str(buf, v)?;
+    }
+    if let Some(r) = &node.resolved {
+        push_key_prefix(buf, &mut first, indent + 1, "resolved");
+        push_json_str(buf, r)?;
+    }
+    push_key_prefix(buf, &mut first, indent + 1, "overridden");
+    buf.extend_from_slice(if node.overridden { b"true" } else { b"false" });
+    if node.extraneous {
+        push_key_prefix(buf, &mut first, indent + 1, "extraneous");
+        buf.extend_from_slice(b"true");
+    }
+    if let Some(inv) = &node.invalid {
+        push_key_prefix(buf, &mut first, indent + 1, "invalid");
+        push_json_str(buf, inv)?;
+    }
+    if node.deduped {
+        push_key_prefix(buf, &mut first, indent + 1, "deduped");
+        buf.extend_from_slice(b"true");
+    }
+    if !node.problems.is_empty() {
+        push_key_prefix(buf, &mut first, indent + 1, "problems");
+        push_string_array(buf, &node.problems, indent + 1)?;
+    }
+    if show_children {
+        push_key_prefix(buf, &mut first, indent + 1, "dependencies");
+        write_sorted_deps_short(
+            buf,
+            node,
+            max_depth,
+            current_depth + 1,
+            indent + 1,
+            first_missing,
+        )?;
+    }
+    buf.push(b'\n');
+    push_indent(buf, indent);
+    buf.push(b'}');
+    Ok(())
+}
+
+pub(crate) fn write_tree_json_short(
+    buf: &mut Vec<u8>,
+    root: &InspectedNode,
+    max_depth: usize,
+) -> serde_json::Result<()> {
+    let first_missing = if root.problems.iter().any(|p| p.starts_with("missing:")) {
+        find_first_missing(root, max_depth)
+    } else {
+        None
+    };
+
+    buf.extend_from_slice(b"{\n");
+    let mut first = true;
+    if let Some(v) = &root.version {
+        push_key_prefix(buf, &mut first, 1, "version");
+        push_json_str(buf, v)?;
+    }
+    push_key_prefix(buf, &mut first, 1, "name");
+    push_json_str(buf, &root.name)?;
+    if !root.problems.is_empty() {
+        push_key_prefix(buf, &mut first, 1, "problems");
+        push_string_array(buf, &root.problems, 1)?;
+    }
+    push_key_prefix(buf, &mut first, 1, "dependencies");
+    write_sorted_deps_short(buf, root, max_depth, 0, 1, first_missing)?;
+    if root.problems.iter().any(|p| !p.starts_with("extraneous:")) {
+        push_key_prefix(buf, &mut first, 1, "error");
+        buf.extend_from_slice(b"{\n");
+        push_indent(buf, 2);
+        buf.extend_from_slice(b"\"code\": \"ELSPROBLEMS\",\n");
+        push_indent(buf, 2);
+        buf.extend_from_slice(b"\"summary\": ");
+        let summary = root.problems.join("\n");
+        push_json_str(buf, &summary)?;
+        buf.extend_from_slice(b",\n");
+        push_indent(buf, 2);
+        buf.extend_from_slice(b"\"detail\": \"\"\n");
+        push_indent(buf, 1);
+        buf.push(b'}');
+    }
+    buf.extend_from_slice(b"\n}");
+    Ok(())
 }
 
 struct StreamRootJson<'a> {
@@ -2024,5 +2243,57 @@ mod tests {
                 true
             );
         }
+    }
+
+    #[test]
+    fn test_write_tree_json_short_matches_streaming_json() {
+        let tmp = tempdir().unwrap();
+        let root_dir = tmp.path();
+        std::fs::write(
+            root_dir.join("package.json"),
+            r#"{"name":"app\"1","version":"1.0.0","dependencies":{"a":"^1.0.0","missing-req":"^2.0.0"},"optionalDependencies":{"missing-opt":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let a_dir = root_dir.join("node_modules").join("a");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::write(
+            a_dir.join("package.json"),
+            r#"{"name":"a","version":"1.2.3","dependencies":{"b":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let b_dir = root_dir.join("node_modules").join("b");
+        std::fs::create_dir_all(&b_dir).unwrap();
+        std::fs::write(
+            b_dir.join("package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        let ext_dir = root_dir.join("node_modules").join("extra");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("package.json"),
+            r#"{"name":"extra","version":"0.1.0"}"#,
+        )
+        .unwrap();
+
+        let mut tree = crate::inspect_tree::build_dependency_tree_with_raw(
+            root_dir,
+            &TreeOptions::default(),
+            false,
+        )
+        .unwrap();
+        let mut problems = Vec::new();
+        let mut seen = HashSet::new();
+        collect_problems(&tree, &mut problems, &mut seen);
+        tree.problems = problems;
+
+        let mut expected = Vec::new();
+        write_tree_json(&mut expected, &tree, usize::MAX, false).unwrap();
+        let mut actual = Vec::new();
+        write_tree_json_short(&mut actual, &tree, usize::MAX).unwrap();
+        assert_eq!(
+            String::from_utf8(actual).unwrap(),
+            String::from_utf8(expected).unwrap()
+        );
     }
 }

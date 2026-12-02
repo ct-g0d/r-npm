@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 pub mod error;
 pub mod node_gyp;
 pub mod policy;
+mod probe_cache;
 pub mod sandbox;
 
 pub use error::LifecycleError;
@@ -1409,6 +1410,9 @@ pub const NPM_VERSION: &str = "11.20.0";
 pub fn node_executable() -> Option<PathBuf> {
     static NODE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     NODE.get_or_init(|| {
+        if let Some(cached) = probe_cache::get_cached_node_executable() {
+            return Some(cached);
+        }
         let exts: Vec<String> = if cfg!(windows) {
             let filtered: Vec<String> = std::env::var("PATHEXT")
                 .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
@@ -1430,7 +1434,7 @@ pub fn node_executable() -> Option<PathBuf> {
         } else {
             vec![String::new()]
         };
-        std::env::split_paths(&std::env::var_os("PATH")?)
+        let found = std::env::split_paths(&std::env::var_os("PATH")?)
             .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| exts.iter().map(move |e| dir.join(format!("node{e}"))))
             .find(|p| p.is_file())
@@ -1443,7 +1447,9 @@ pub fn node_executable() -> Option<PathBuf> {
                         PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
                     })
                     .unwrap_or(p)
-            })
+            });
+        probe_cache::store_node_executable(found.as_deref());
+        found
     })
     .clone()
 }
@@ -1805,7 +1811,11 @@ mod pe_version {
 /// Returns the trimmed `node --version` output for `path`, avoiding a subprocess
 /// spawn on Windows when reading an official `node.exe`, or empty string on failure.
 pub fn node_version_for(path: &Path) -> String {
+    if let Some(version) = probe_cache::get_cached_node_version(path) {
+        return version;
+    }
     if let Some(version) = read_official_node_pe_version(path) {
+        probe_cache::store_node_version(path, &version);
         return version;
     }
     let mut cmd = std::process::Command::new(path);
@@ -1815,11 +1825,16 @@ pub fn node_version_for(path: &Path) -> String {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(process_guard::CREATE_NO_WINDOW);
     }
-    cmd.output()
+    let version = cmd
+        .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !version.is_empty() {
+        probe_cache::store_node_version(path, &version);
+    }
+    version
 }
 
 /// Version string of the `node` on PATH (`v26.13.0`), or `unknown`.
@@ -2372,21 +2387,28 @@ fn bytes_contain_subslice(hay: &[u8], needle: &[u8]) -> bool {
     hay.len() >= needle.len() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
-fn flatten_pkg_script_fields_from_bytes(bytes: &[u8], env: &mut HashMap<String, String>) {
+fn flatten_pkg_script_fields_from_bytes(
+    bytes: &[u8],
+    env: &mut HashMap<String, String>,
+    skip_name_version: bool,
+) {
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let maybe_has_fields = bytes_contain_subslice(bytes, b"\"config\"")
         || bytes_contain_subslice(bytes, b"\"engines\"")
         || bytes_contain_subslice(bytes, b"\"bin\"")
-        || bytes_contain_subslice(bytes, b"\"name\"")
-        || bytes_contain_subslice(bytes, b"\"version\"")
-        || bytes_contain_subslice(bytes, b"\\u");
+        || bytes_contain_subslice(bytes, b"\\u")
+        || (!skip_name_version
+            && (bytes_contain_subslice(bytes, b"\"name\"")
+                || bytes_contain_subslice(bytes, b"\"version\"")));
     if !maybe_has_fields {
         return;
     }
     if let Ok(package) = serde_json::from_slice::<serde_json::Value>(bytes) {
-        for key in ["name", "version"] {
-            if let Some(value) = package.get(key).filter(|value| value.is_string()) {
-                flatten_pkg_script_env(&format!("npm_package_{key}"), value, env);
+        if !skip_name_version {
+            for key in ["name", "version"] {
+                if let Some(value) = package.get(key).filter(|value| value.is_string()) {
+                    flatten_pkg_script_env(&format!("npm_package_{key}"), value, env);
+                }
             }
         }
         for key in ["config", "engines", "bin"] {
@@ -2621,12 +2643,31 @@ impl ScriptBaseEnv {
         let inherited = std::env::var_os("PATH")
             .or_else(|| std::env::var_os("Path"))
             .unwrap_or_default();
-        let inherited_paths: Vec<PathBuf> = std::env::split_paths(&inherited).collect();
-        let inherited_tail_no_gyp =
-            std::env::join_paths(inherited_paths.iter()).unwrap_or_default();
+        let inherited_tail_no_gyp = inherited;
+        let sep_char = if cfg!(windows) { ';' } else { ':' };
         let inherited_tail_with_gyp = gyp_bin.as_ref().and_then(|g| {
-            std::env::join_paths(std::iter::once(g).chain(inherited_paths.iter())).ok()
+            let gs = g.as_os_str();
+            let simple = gs
+                .to_str()
+                .is_some_and(|s| !s.contains(sep_char) && !s.contains('"'));
+            if simple {
+                let mut combined = std::ffi::OsString::with_capacity(
+                    gs.len() + 1 + inherited_tail_no_gyp.len(),
+                );
+                combined.push(gs);
+                if !inherited_tail_no_gyp.is_empty() {
+                    let mut sep_buf = [0u8; 4];
+                    combined.push(sep_char.encode_utf8(&mut sep_buf));
+                    combined.push(&inherited_tail_no_gyp);
+                }
+                Some(combined)
+            } else {
+                let inherited_paths: Vec<PathBuf> =
+                    std::env::split_paths(&inherited_tail_no_gyp).collect();
+                std::env::join_paths(std::iter::once(g).chain(inherited_paths.iter())).ok()
+            }
         });
+        probe_cache::flush_if_dirty();
 
         Self {
             env,
@@ -2651,7 +2692,58 @@ impl ScriptBaseEnv {
         node_gyp: Option<&Path>,
         manifest: Option<&rnpm_core::Manifest>,
     ) -> HashMap<String, String> {
-        let mut env = self.env.clone();
+        self.populate_package_env(
+            self.env.clone(),
+            package_dir,
+            package_name,
+            package_version,
+            event,
+            script_cmd,
+            extra_env,
+            node_gyp,
+            manifest,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn into_package_env_with_manifest(
+        mut self,
+        package_dir: &Path,
+        package_name: &str,
+        package_version: Option<&str>,
+        event: &str,
+        script_cmd: &str,
+        extra_env: Option<&HashMap<String, String>>,
+        node_gyp: Option<&Path>,
+        manifest: Option<&rnpm_core::Manifest>,
+    ) -> HashMap<String, String> {
+        let env = std::mem::take(&mut self.env);
+        self.populate_package_env(
+            env,
+            package_dir,
+            package_name,
+            package_version,
+            event,
+            script_cmd,
+            extra_env,
+            node_gyp,
+            manifest,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn populate_package_env(
+        &self,
+        mut env: HashMap<String, String>,
+        package_dir: &Path,
+        package_name: &str,
+        package_version: Option<&str>,
+        event: &str,
+        script_cmd: &str,
+        extra_env: Option<&HashMap<String, String>>,
+        node_gyp: Option<&Path>,
+        manifest: Option<&rnpm_core::Manifest>,
+    ) -> HashMap<String, String> {
 
         if let Some(extra) = extra_env {
             for (k, v) in extra {
@@ -2698,10 +2790,11 @@ impl ScriptBaseEnv {
         // Reuse raw-field JSON flattening whenever raw package.json text or the
         // file on disk is available so arrays/booleans/nulls in `engines`, `bin`,
         // and `config` flatten identically to single-package script execution.
+        let skip_name_version = manifest.is_some();
         if let Some(raw_bytes) = manifest.and_then(|m| m.raw_text.as_deref().map(str::as_bytes)) {
-            flatten_pkg_script_fields_from_bytes(raw_bytes, &mut env);
+            flatten_pkg_script_fields_from_bytes(raw_bytes, &mut env, skip_name_version);
         } else if let Ok(bytes) = std::fs::read(&pkg_json) {
-            flatten_pkg_script_fields_from_bytes(&bytes, &mut env);
+            flatten_pkg_script_fields_from_bytes(&bytes, &mut env, skip_name_version);
         } else if let Some(m) = manifest {
             if let Some(config_val) = m.extra.get("config") {
                 flatten_pkg_script_env("npm_package_config", config_val, &mut env);
@@ -2887,7 +2980,7 @@ pub fn precompute_lifecycle_env_with_manifest(
     manifest: Option<&rnpm_core::Manifest>,
 ) -> HashMap<String, String> {
     let base = ScriptBaseEnv::build(project_root, config, None, None, None);
-    base.build_package_env_with_manifest(
+    base.into_package_env_with_manifest(
         package_dir,
         package_name,
         package_version,
@@ -3051,6 +3144,14 @@ fn resolve_executable_in_env(
     package_dir: &Path,
     env: &HashMap<String, String>,
 ) -> Option<PathBuf> {
+    const ERROR_PATH_NOT_FOUND: i32 = 3;
+    let is_file_or_dir_missing = |p: &Path| -> (bool, bool) {
+        match std::fs::metadata(p) {
+            Ok(m) => (m.is_file(), false),
+            Err(e) => (false, e.raw_os_error() == Some(ERROR_PATH_NOT_FOUND)),
+        }
+    };
+
     let pathext_str = find_env_case_insensitive(env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
     let exts: Vec<&str> = pathext_str
         .split(';')
@@ -3068,14 +3169,22 @@ fn resolve_executable_in_env(
     let probe_dir = |dir: &Path, stem: &str| -> Option<PathBuf> {
         if has_known_ext {
             let p = dir.join(stem);
-            if p.is_file() {
+            let (found, dir_missing) = is_file_or_dir_missing(&p);
+            if found {
                 return Some(p);
+            }
+            if dir_missing {
+                return None;
             }
         }
         for ext in &exts {
             let candidate = dir.join(format!("{stem}{ext}"));
-            if candidate.is_file() {
+            let (found, dir_missing) = is_file_or_dir_missing(&candidate);
+            if found {
                 return Some(candidate);
+            }
+            if dir_missing {
+                return None;
             }
         }
         None
@@ -3100,8 +3209,12 @@ fn resolve_executable_in_env(
         }
         for ext in &exts {
             let candidate = PathBuf::from(format!("{}{ext}", full.to_string_lossy()));
-            if candidate.is_file() {
+            let (found, dir_missing) = is_file_or_dir_missing(&candidate);
+            if found {
                 return Some(candidate);
+            }
+            if dir_missing {
+                return None;
             }
         }
         return None;
@@ -3110,14 +3223,43 @@ fn resolve_executable_in_env(
     let is_node_lookup = prog.eq_ignore_ascii_case("node") || prog.eq_ignore_ascii_case("node.exe");
     let cached_node = is_node_lookup.then(node_executable).flatten();
 
-    if let Some(ref node_path) = cached_node {
-        if node_path.parent().is_some_and(|p| p == base_dir.as_ref()) {
-            return Some(node_path.clone());
+    let probe_node_dir = |dir: &Path| -> Option<PathBuf> {
+        if prog.eq_ignore_ascii_case("node.exe") {
+            let p = dir.join("node.exe");
+            return p.is_file().then_some(p);
         }
-    }
-    if let Some(found) = probe_dir(&base_dir, prog) {
+        for ext in &exts {
+            if ext.eq_ignore_ascii_case(".exe")
+                || ext.eq_ignore_ascii_case(".cmd")
+                || ext.eq_ignore_ascii_case(".bat")
+                || ext.eq_ignore_ascii_case(".com")
+            {
+                let candidate = dir.join(format!("{prog}{ext}"));
+                let (found, dir_missing) = is_file_or_dir_missing(&candidate);
+                if found {
+                    return Some(candidate);
+                }
+                if dir_missing {
+                    return None;
+                }
+            }
+        }
+        None
+    };
+
+    if is_node_lookup {
+        if let Some(ref node_path) = cached_node {
+            if node_path.parent().is_some_and(|p| p == base_dir.as_ref()) {
+                return Some(node_path.clone());
+            }
+        }
+        if let Some(found) = probe_node_dir(&base_dir) {
+            return Some(found);
+        }
+    } else if let Some(found) = probe_dir(&base_dir, prog) {
         return Some(found);
     }
+
     let path_str = find_env_case_insensitive(env, "PATH")?;
     for dir in std::env::split_paths(path_str) {
         if dir.as_os_str().is_empty() {
@@ -3128,38 +3270,22 @@ fn resolve_executable_in_env(
         } else {
             base_dir.join(dir)
         };
-        if let Some(ref node_path) = cached_node {
-            if let Some(node_parent) = node_path.parent() {
-                if search_dir
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&node_parent.to_string_lossy())
-                    && !search_dir.join("node.cmd").is_file()
-                    && !search_dir.join("node.bat").is_file()
-                    && !search_dir.join("node.com").is_file()
-                {
-                    return Some(node_path.clone());
-                }
-            }
-            // Avoid probing non-executable PATHEXT extensions (.VBS/.JS/.MSC/etc.) across
-            // every PATH directory when resolving `node` or `node.exe`.
-            if prog.eq_ignore_ascii_case("node.exe") {
-                let p = search_dir.join("node.exe");
-                if p.is_file() {
-                    return Some(p);
-                }
-                continue;
-            }
-            for ext in &exts {
-                if ext.eq_ignore_ascii_case(".exe")
-                    || ext.eq_ignore_ascii_case(".cmd")
-                    || ext.eq_ignore_ascii_case(".bat")
-                    || ext.eq_ignore_ascii_case(".com")
-                {
-                    let candidate = search_dir.join(format!("{prog}{ext}"));
-                    if candidate.is_file() {
-                        return Some(candidate);
+        if is_node_lookup {
+            if let Some(ref node_path) = cached_node {
+                if let Some(node_parent) = node_path.parent() {
+                    if search_dir
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&node_parent.to_string_lossy())
+                        && !search_dir.join("node.cmd").is_file()
+                        && !search_dir.join("node.bat").is_file()
+                        && !search_dir.join("node.com").is_file()
+                    {
+                        return Some(node_path.clone());
                     }
                 }
+            }
+            if let Some(found) = probe_node_dir(&search_dir) {
+                return Some(found);
             }
             continue;
         }
@@ -3467,6 +3593,135 @@ fn load_config_for_context(ctx: &LifecycleContext) -> rnpm_config::Config {
     config
 }
 
+fn collect_precomputed_env_overrides<'a>(
+    precomputed: &HashMap<String, String>,
+    ctx: &'a LifecycleContext,
+) -> HashMap<&'a str, String> {
+    let mut overrides = HashMap::with_capacity(4 + ctx.extra_env.len());
+    let cmd = match ctx.event.as_str() {
+        "preinstall" | "install" | "postinstall" => "install",
+        "prepack" | "postpack" => "pack",
+        "prepublish" | "publish" | "postpublish" | "prepublishOnly" => "publish",
+        "test" | "pretest" | "posttest" => "test",
+        "start" | "prestart" | "poststart" => "start",
+        "restart" | "prerestart" | "postrestart" => "restart",
+        "stop" | "prestop" | "poststop" => "stop",
+        _ => "run",
+    };
+    overrides.insert("npm_command", cmd.to_string());
+    overrides.insert("npm_lifecycle_event", ctx.event.clone());
+    let has_precomputed_script = precomputed
+        .get("npm_lifecycle_script")
+        .is_some_and(|s| !s.is_empty());
+    if !has_precomputed_script {
+        overrides.insert("npm_lifecycle_script", ctx.script_cmd.clone());
+    }
+    for (k, v) in &ctx.extra_env {
+        if !k.eq_ignore_ascii_case("path") && !is_sensitive_credential_key(k) {
+            overrides.insert(k.as_str(), v.clone());
+        }
+    }
+    if let Some(ref gyp) = ctx.node_gyp {
+        overrides.insert(
+            "npm_config_node_gyp",
+            gyp.to_string_lossy().to_string(),
+        );
+    }
+    overrides
+}
+
+fn success_exit_status() -> ExitStatus {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(0)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(0)
+    }
+}
+
+/// Returns `true` if `script_cmd` can be executed directly in-process as a
+/// literal `echo` without spawning a shell or building child environment maps.
+pub fn is_in_process_echo(
+    script_cmd: &str,
+    script_shell: Option<&str>,
+    timeout: Option<std::time::Duration>,
+    max_execution_time: Option<std::time::Duration>,
+) -> bool {
+    if script_shell.is_some_and(|s| {
+        let trimmed = s.trim().trim_matches('"');
+        !trimmed.is_empty() && trimmed != "null" && s != "null"
+    }) || timeout.is_some()
+        || max_execution_time.is_some()
+    {
+        return false;
+    }
+    let trimmed = script_cmd.trim_start_matches([' ', '\t']);
+    let starts_with_echo = if cfg!(windows) {
+        trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("echo ")
+    } else {
+        trimmed.starts_with("echo ")
+    };
+    if !starts_with_echo {
+        return false;
+    }
+    let arg = &trimmed[5..];
+    if arg.is_empty()
+        || arg.starts_with([' ', '\t'])
+        || arg.ends_with([' ', '\t', '\r', '\n'])
+        || arg.starts_with("/?")
+        || (cfg!(windows) && (arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("off")))
+        || (cfg!(not(windows)) && (arg.starts_with('-') || arg.contains("  ")))
+    {
+        return false;
+    }
+    arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b' ' | b'.' | b'_' | b'-' | b'/' | b':' | b'@' | b'+' | b',' | b'='
+            )
+    })
+}
+
+fn try_execute_simple_echo(ctx: &LifecycleContext) -> Option<Result<ExitStatus>> {
+    if !is_in_process_echo(
+        &ctx.script_cmd,
+        configured_script_shell(ctx),
+        ctx.timeout,
+        ctx.sandbox_policy.max_execution_time,
+    ) || !ctx.package_dir.is_dir()
+    {
+        return None;
+    }
+    let arg = &ctx.script_cmd.trim_start_matches([' ', '\t'])[5..];
+
+    let line = if cfg!(windows) {
+        format!("{arg}\r\n")
+    } else {
+        format!("{arg}\n")
+    };
+    if ctx.capture_output && !ctx.foreground_scripts {
+        *ctx.captured_output.lock().unwrap() = Some(ScriptOutput {
+            exit_code: 0,
+            stdout: line,
+            stderr: String::new(),
+        });
+    } else {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        if let Err(err) = stdout.write_all(line.as_bytes()).and_then(|_| stdout.flush()) {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Some(Err(err.into()));
+            }
+        }
+    }
+    Some(Ok(success_exit_status()))
+}
+
 pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
     info!(
         "Running lifecycle script '{}' for package {} in {}",
@@ -3480,30 +3735,73 @@ pub fn execute_lifecycle_script(ctx: &LifecycleContext) -> Result<ExitStatus> {
         .check_execution_allowed(&ctx.package_name, &ctx.script_cmd)
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    let mut env = build_process_env(ctx);
-
-    if ctx.script_cmd.contains("node-gyp") {
-        let config = load_config_for_context(ctx);
-        let gyp_path = ensure_node_gyp(
-            &ctx.project_root,
-            &ctx.package_dir,
-            &config,
-            ctx.node_gyp.as_deref(),
-            ctx.offline,
-            &ctx.package_name,
-        )
-        .map_err(|e| anyhow::anyhow!(e))?;
-        env.insert(
-            "npm_config_node_gyp".to_string(),
-            gyp_path.to_string_lossy().to_string(),
-        );
+    if let Some(res) = try_execute_simple_echo(ctx) {
+        return res;
     }
 
-    let mut cmd = create_shell_command_with_env(ctx, &env);
+    let mut cmd = if let Some(ref precomputed) = ctx.precomputed_env {
+        if !ctx.script_cmd.contains("node-gyp") {
+            let overrides = collect_precomputed_env_overrides(precomputed, ctx);
+            let mut c = create_shell_command_with_env(ctx, precomputed);
+            c.current_dir(&ctx.package_dir);
+            c.env_clear();
+            c.envs(
+                precomputed
+                    .iter()
+                    .filter(|(k, _)| {
+                        !overrides.contains_key(k.as_str()) && !is_sensitive_credential_key(k)
+                    })
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            );
+            c.envs(overrides.iter().map(|(k, v)| (*k, v.as_str())));
+            c
+        } else {
+            let mut env = build_process_env(ctx);
+            let config = load_config_for_context(ctx);
+            let gyp_path = ensure_node_gyp(
+                &ctx.project_root,
+                &ctx.package_dir,
+                &config,
+                ctx.node_gyp.as_deref(),
+                ctx.offline,
+                &ctx.package_name,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            env.insert(
+                "npm_config_node_gyp".to_string(),
+                gyp_path.to_string_lossy().to_string(),
+            );
+            let mut c = create_shell_command_with_env(ctx, &env);
+            c.current_dir(&ctx.package_dir);
+            c.env_clear();
+            c.envs(env);
+            c
+        }
+    } else {
+        let mut env = build_process_env(ctx);
+        if ctx.script_cmd.contains("node-gyp") {
+            let config = load_config_for_context(ctx);
+            let gyp_path = ensure_node_gyp(
+                &ctx.project_root,
+                &ctx.package_dir,
+                &config,
+                ctx.node_gyp.as_deref(),
+                ctx.offline,
+                &ctx.package_name,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            env.insert(
+                "npm_config_node_gyp".to_string(),
+                gyp_path.to_string_lossy().to_string(),
+            );
+        }
+        let mut c = create_shell_command_with_env(ctx, &env);
+        c.current_dir(&ctx.package_dir);
+        c.env_clear();
+        c.envs(env);
+        c
+    };
 
-    cmd.current_dir(&ctx.package_dir);
-    cmd.env_clear();
-    cmd.envs(env);
     cmd.stdin(std::process::Stdio::inherit());
 
     if ctx.capture_output && !ctx.foreground_scripts {

@@ -729,6 +729,9 @@ impl<'de> Deserialize<'de> for ParsedLockfile {
 /// Parse a lockfile JSON string of any version (1, 2, or 3) and migrate to v3.
 pub fn parse_and_migrate(json_str: &str) -> Result<LockfileV3, LockfileError> {
     let json_str = json_str.strip_prefix('\u{feff}').unwrap_or(json_str);
+    if let Some(lockfile) = crate::fast_parse::try_parse_and_migrate_fast(json_str) {
+        return Ok(lockfile);
+    }
     let parsed: ParsedLockfile = serde_json::from_str(json_str)?;
     match parsed.lockfile_version {
         3 => {

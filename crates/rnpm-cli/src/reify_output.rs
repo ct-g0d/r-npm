@@ -412,6 +412,72 @@ pub(crate) async fn finish_with_config(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn try_finish_sync_with_config_and_lockfile(
+    project_dir: &Path,
+    report: &ReifyReport,
+    json: bool,
+    dry_run: bool,
+    silent: bool,
+    elapsed: std::time::Duration,
+    preloaded_config: Option<&rnpm_config::Config>,
+    preloaded_lockfile: Option<&rnpm_lockfile::LockfileV3>,
+) -> Option<anyhow::Result<()>> {
+    let owned_config;
+    let config = match preloaded_config {
+        Some(cfg) => cfg,
+        None => {
+            owned_config = rnpm_config::Config::load(Some(project_dir)).unwrap_or_default();
+            &owned_config
+        }
+    };
+    let audit_enabled = config.get_bool("audit").unwrap_or(true);
+    let fund_enabled = config.get_bool("fund").unwrap_or(true);
+    let mut opts = ReifyOutputOptions::from_config_loaded(config, json, dry_run, fund_enabled);
+    opts.silent |= silent;
+    let need_audit = audit_enabled && !opts.dry_run && project_dir.join("package-lock.json").exists();
+    if need_audit {
+        return None;
+    }
+    let owned_lock = if preloaded_lockfile.is_none() && !opts.dry_run && fund_enabled {
+        let (lock_path, _) = rnpm_install::resolve_lockfile_path(project_dir);
+        if lock_path.exists() {
+            rnpm_lockfile::load_and_migrate_readonly(&lock_path).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effective_lock = preloaded_lockfile.or(owned_lock.as_ref());
+    let need_fund = fund_enabled && !opts.dry_run;
+    let funding = if !need_fund {
+        0
+    } else if let Some(c) = effective_lock.and_then(|lf| {
+        let c = lf
+            .packages
+            .iter()
+            .filter(|(k, p)| !k.is_empty() && p.extra.contains_key("funding"))
+            .count();
+        (c > 0).then_some(c)
+    }) {
+        c
+    } else if effective_lock.is_some() {
+        crate::audit::count_funding_packages_in_node_modules(project_dir)
+    } else {
+        crate::audit::count_funding_packages_with_lockfile(project_dir, None)
+    };
+    Some(print_with_lockfile(
+        project_dir,
+        report,
+        None,
+        funding,
+        &opts,
+        elapsed,
+        effective_lock,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_with_config_and_lockfile(
     project_dir: &Path,
     report: &ReifyReport,
@@ -430,6 +496,18 @@ pub(crate) async fn finish_with_config_and_lockfile(
             &owned_config
         }
     };
+    if let Some(res) = try_finish_sync_with_config_and_lockfile(
+        project_dir,
+        report,
+        json,
+        dry_run,
+        silent,
+        elapsed,
+        Some(config),
+        preloaded_lockfile,
+    ) {
+        return res;
+    }
     let audit_enabled = config.get_bool("audit").unwrap_or(true);
     let fund_enabled = config.get_bool("fund").unwrap_or(true);
     let mut opts = ReifyOutputOptions::from_config_loaded(config, json, dry_run, fund_enabled);

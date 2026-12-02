@@ -583,7 +583,13 @@ pub fn extract_tar_gz<R: Read>(
             }
         }
     };
-    let clean_dest = clean(&verbatim_dest);
+    let clean_dest = if crate::path::is_clean_already_verbatim(
+        verbatim_dest.as_os_str().as_encoded_bytes(),
+    ) {
+        verbatim_dest.clone()
+    } else {
+        clean(&verbatim_dest)
+    };
 
     let mut created_dirs: FxHashSet<PathBuf> = fx_set(16);
     created_dirs.insert(clean_dest.clone());
@@ -2019,7 +2025,13 @@ pub fn validate_link_target(
     let verbatim_dest = crate::path::to_verbatim_path(destination);
     let full_target = verbatim_dest.join(&cleaned);
     let clean_full = clean(&full_target);
-    let clean_dest = clean(&verbatim_dest);
+    let clean_dest = if crate::path::is_clean_already_verbatim(
+        verbatim_dest.as_os_str().as_encoded_bytes(),
+    ) {
+        verbatim_dest.clone()
+    } else {
+        clean(&verbatim_dest)
+    };
 
     if !clean_full.starts_with(&clean_dest) {
         return Err(FsError::EscapingSymlink {
