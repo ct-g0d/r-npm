@@ -2707,6 +2707,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
         // Guard against oscillating non-peer conflicting version cycles
         // (e.g. A@1.0.0 -> B@1.0.0 -> A@2.0.0 -> B@2.0.0 -> A@1.0.0) and excessive nesting depth.
         let mut version_sym = NO_SYM;
+        let mut cycle_reuse_loc: Option<String> = None;
         if let PlacementDecision::PlaceNew(ref target_loc) = placement {
             if target_loc.contains("/node_modules/") {
                 let v_sym = self.strings.intern(&chosen_version.version);
@@ -2726,7 +2727,7 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                             "Breaking conflicting-version dependency cycle for '{}@{}': reusing ancestor at '{}'",
                             pkg_name, chosen_version.version, anc_loc
                         );
-                        placement = PlacementDecision::Reuse(anc_loc.to_string());
+                        cycle_reuse_loc = Some(anc_loc.to_string());
                     } else {
                         let install_name = self.strings.get(install_name_sym);
                         let fallback = self
@@ -2747,16 +2748,11 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                                 "Breaking conflicting-version dependency cycle for '{}@{}': reusing existing node at '{}'",
                                 pkg_name, chosen_version.version, existing_loc
                             );
-                            placement = PlacementDecision::Reuse(existing_loc);
-                        } else {
-                            debug!(
-                                "Breaking conflicting-version dependency cycle for '{}@{}' at '{}'",
-                                pkg_name, chosen_version.version, target_loc
-                            );
-                            return Ok(());
+                            cycle_reuse_loc = Some(existing_loc);
                         }
                     }
-                } else {
+                }
+                if cycle_reuse_loc.is_none() {
                     let target_depth = target_loc
                         .matches("node_modules")
                         .count()
@@ -2771,6 +2767,9 @@ impl<'a, P: PackageMetadataProvider> Solver<'a, P> {
                     }
                 }
             }
+        }
+        if let Some(reuse_loc) = cycle_reuse_loc {
+            placement = PlacementDecision::Reuse(reuse_loc);
         }
 
         let parent_skipped = self
