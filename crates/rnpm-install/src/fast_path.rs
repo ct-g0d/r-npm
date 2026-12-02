@@ -819,10 +819,10 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
         HashSet::new()
     };
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let disk_packages_lower_cell: std::cell::OnceCell<HashMap<String, String>> =
         std::cell::OnceCell::new();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let get_disk_packages_lower = || {
         disk_packages_lower_cell.get_or_init(|| {
             disk_packages
@@ -832,10 +832,10 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
         })
     };
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let normalized_lockfile_keys_lower_cell: std::cell::OnceCell<HashSet<String>> =
         std::cell::OnceCell::new();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let get_normalized_lockfile_keys_lower = || {
         normalized_lockfile_keys_lower_cell.get_or_init(|| {
             if has_backslash_keys {
@@ -859,7 +859,7 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
         } else {
             lockfile.packages.contains_key(key)
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let is_known = is_known
             || get_normalized_lockfile_keys_lower().contains(&key.to_ascii_lowercase());
 
@@ -878,7 +878,7 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
             .or_else(|| lockfile.packages.get(&dep_key.replace('/', "\\")));
 
         let on_disk = disk_packages.contains_key(dep_key);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let on_disk = on_disk || get_disk_packages_lower().contains_key(&dep_key.to_ascii_lowercase());
 
         let Some(pkg_info) = pkg_info else {
@@ -932,7 +932,7 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
 
     let mut checks: Vec<PackageDiskCheck> = Vec::with_capacity(lockfile.packages.len());
     let mut present_packages: HashSet<String> = HashSet::with_capacity(lockfile.packages.len());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let mut present_packages_lower: HashSet<String> = HashSet::with_capacity(lockfile.packages.len());
 
     // Verify every package folder listed in lockfile:
@@ -991,7 +991,7 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
 
         if !is_nested {
             let disk_pkg = disk_packages.get(normalized_key.as_ref());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let disk_pkg = disk_pkg.or_else(|| {
                 get_disk_packages_lower().get(&normalized_key.to_ascii_lowercase()).and_then(|k| disk_packages.get(k))
             });
@@ -1015,7 +1015,7 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
                 }
 
                 present_packages.insert(normalized_key.to_string());
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 present_packages_lower.insert(normalized_key.to_ascii_lowercase());
 
                 checks.push(PackageDiskCheck {
@@ -1055,7 +1055,7 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
                 };
 
                 present_packages.insert(normalized_key.to_string());
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 present_packages_lower.insert(normalized_key.to_ascii_lowercase());
 
                 checks.push(PackageDiskCheck {
@@ -1186,7 +1186,7 @@ pub(crate) fn validate_hidden_lockfile_loaded_with_root(
             }
 
             let exists_pkg = present_packages.contains(normalized.as_ref());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let exists_pkg = exists_pkg || present_packages_lower.contains(&normalized.to_ascii_lowercase());
             if !exists_pkg {
                 continue;
@@ -1670,6 +1670,40 @@ pub(crate) fn remove_fast_path_stamp(project_dir: &Path, options: &InstallOption
         options.config_override.as_ref(),
     );
     let _ = std::fs::remove_file(stamp_path);
+}
+
+pub(crate) fn fast_path_stamp_is_fresh(project_dir: &Path, options: &InstallOptions) -> bool {
+    if !is_pre_installer_eligible(options) {
+        return false;
+    }
+    let (stamp_path, _) = resolve_fast_noop_stamp_path_inner(
+        project_dir,
+        options.cache_dir.as_deref(),
+        options.config_override.as_ref(),
+    );
+    let Ok(stamp_meta) = std::fs::symlink_metadata(&stamp_path) else {
+        return false;
+    };
+    if !stamp_meta.is_file() || stamp_meta.len() == 0 {
+        return false;
+    }
+    let Ok(stamp_mtime) = stamp_meta.modified() else {
+        return false;
+    };
+    let hidden_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+    let Ok(hidden_mtime) = std::fs::symlink_metadata(&hidden_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    if stamp_mtime < hidden_mtime {
+        return false;
+    }
+    let pkg_path = project_dir.join("package.json");
+    if let Ok(pkg_mtime) = std::fs::symlink_metadata(&pkg_path).and_then(|m| m.modified()) {
+        if stamp_mtime < pkg_mtime {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3142,6 +3176,9 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
     let Some((nm_dir_mtime_secs, nm_dir_mtime_nanos)) = system_time_to_pair_opt(nm_mtime) else {
         return Ok(());
     };
+    let Ok(hidden_bytes) = std::fs::read(&hidden_path) else {
+        return Ok(());
+    };
     let Ok(hidden_meta) = std::fs::symlink_metadata(&hidden_path) else {
         return Ok(());
     };
@@ -3151,13 +3188,15 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
     if nm_mtime > hidden_mtime {
         return Ok(());
     }
-    let Some(hidden_lock_stamp) = file_stamp_from_path(&hidden_path) else {
+    let Some(hidden_lock_stamp) = file_stamp_from_bytes(&hidden_meta, &hidden_bytes) else {
         return Ok(());
     };
     let mtime_ceiling = hidden_mtime;
 
     // Scan node_modules on disk and match against hidden lockfile entries.
-    let mut disk_top_dirs: HashMap<String, (PathBuf, bool)> = HashMap::new();
+    // Capture directory mtime from `entry.metadata()` so top-level packages avoid a second stat.
+    type CachedTopDirInfo = (PathBuf, bool, Option<(u64, u32, SystemTime)>);
+    let mut disk_top_dirs: HashMap<String, CachedTopDirInfo> = HashMap::new();
     let mut scope_dirs: Vec<(String, u64, u32, u32)> = Vec::new();
     let Ok(nm_entries) = std::fs::read_dir(&node_modules) else {
         return Ok(());
@@ -3212,14 +3251,37 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
                 if !(sub_ft.is_dir() || sub_sym) {
                     continue;
                 }
+                let mtime_pair = if !sub_sym {
+                    sub.metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|mt| system_time_to_pair_opt(mt).map(|(s, ns)| (s, ns, mt)))
+                } else {
+                    None
+                };
                 sub_count = sub_count.saturating_add(1);
                 top_level_count = top_level_count.saturating_add(1);
-                disk_top_dirs.insert(format!("{name_str}/{sub_str}"), (sub.path(), sub_sym));
+                disk_top_dirs.insert(
+                    format!("{name_str}/{sub_str}"),
+                    (sub.path(), sub_sym, mtime_pair),
+                );
             }
             scope_dirs.push((name_str.to_string(), secs, nanos, sub_count));
         } else if ft.is_dir() || is_symlink {
+            let mtime_pair = if !is_symlink {
+                entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mt| system_time_to_pair_opt(mt).map(|(s, ns)| (s, ns, mt)))
+            } else {
+                None
+            };
             top_level_count = top_level_count.saturating_add(1);
-            disk_top_dirs.insert(name_str.to_string(), (entry.path(), is_symlink));
+            disk_top_dirs.insert(
+                name_str.to_string(),
+                (entry.path(), is_symlink, mtime_pair),
+            );
         }
     }
     scope_dirs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3230,6 +3292,7 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
         norm_key: String,
         disk_rel_name: Option<String>,
         is_sym: Option<bool>,
+        dir_mtime_cached: Option<(u64, u32, SystemTime)>,
         is_link: bool,
     }
 
@@ -3285,14 +3348,14 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
                 .strip_prefix("node_modules/")
                 .unwrap_or(normalized_key.as_ref());
             let found = disk_top_dirs.get(rel_name).map(|v| (rel_name.to_string(), v));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             let found = found.or_else(|| {
                 disk_top_dirs
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(rel_name))
                     .map(|(k, v)| (k.clone(), v))
             });
-            let Some((disk_rel_name, (pkg_path, is_sym))) = found else {
+            let Some((disk_rel_name, (pkg_path, is_sym, dir_mtime_cached))) = found else {
                 return Ok(());
             };
             if is_link && !*is_sym {
@@ -3304,6 +3367,7 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
                 norm_key: normalized_key.into_owned(),
                 disk_rel_name: Some(disk_rel_name),
                 is_sym: Some(*is_sym),
+                dir_mtime_cached: *dir_mtime_cached,
                 is_link,
             });
         } else {
@@ -3315,6 +3379,7 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
                 norm_key: norm_owned,
                 disk_rel_name: None,
                 is_sym: None,
+                dir_mtime_cached: None,
                 is_link,
             });
         }
@@ -3324,22 +3389,27 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
         item: &PendingPkgStat,
         mtime_ceiling: SystemTime,
     ) -> Option<(u64, u32, bool)> {
-        let dir_meta = std::fs::symlink_metadata(&item.pkg_path).ok()?;
-        let actual_is_sym = match item.is_sym {
-            Some(s) => s,
-            None => rnpm_fs::is_reparse_or_symlink_meta(&dir_meta),
-        };
+        let ((dir_secs, dir_nanos, dir_mtime), actual_is_sym) =
+            if let (Some(false), Some(cached)) = (item.is_sym, item.dir_mtime_cached) {
+                (cached, false)
+            } else {
+                let dir_meta = std::fs::symlink_metadata(&item.pkg_path).ok()?;
+                let is_sym = item
+                    .is_sym
+                    .unwrap_or_else(|| rnpm_fs::is_reparse_or_symlink_meta(&dir_meta));
+                let dir_mtime = dir_meta.modified().ok()?;
+                let (s, ns) = system_time_to_pair_opt(dir_mtime)?;
+                ((s, ns, dir_mtime), is_sym)
+            };
         if item.is_link && !actual_is_sym {
             return None;
         }
         if (actual_is_sym || item.is_link) && !item.pkg_path.exists() {
             return None;
         }
-        let dir_mtime = dir_meta.modified().ok()?;
         if dir_mtime > mtime_ceiling {
             return None;
         }
-        let (dir_secs, dir_nanos) = system_time_to_pair_opt(dir_mtime)?;
         let pj_meta = std::fs::metadata(item.pkg_path.join("package.json")).ok()?;
         if !pj_meta.is_file() || pj_meta.len() == 0 {
             return None;
@@ -3762,6 +3832,7 @@ pub(crate) fn write_fast_path_stamp_with_inputs(
 
 fn verify_stamp_filesystem_and_inputs(
     project_dir: &Path,
+    canonical_project_dir: &str,
     stamp: &FastPathStamp,
     ignore_scripts: bool,
     silent: bool,
@@ -3770,7 +3841,7 @@ fn verify_stamp_filesystem_and_inputs(
     if stamp.rnpm_version != env!("CARGO_PKG_VERSION")
         || stamp.host_os != std::env::consts::OS
         || stamp.host_arch != std::env::consts::ARCH
-        || stamp.canonical_project_dir != canonical_project_dir_key(project_dir)
+        || stamp.canonical_project_dir != canonical_project_dir
     {
         return None;
     }
@@ -3931,6 +4002,8 @@ fn verify_stamp_filesystem_and_inputs(
     let mut matched_scopes = 0usize;
     let mut top_count: u32 = 0;
     let mut seen_symlinks = 0usize;
+    let mut top_pkg_stats: HashMap<String, (u64, u32, bool, SystemTime)> =
+        HashMap::with_capacity(stamp.top_level_count as usize);
     for entry in nm_entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -3978,6 +4051,16 @@ fn verify_stamp_filesystem_and_inputs(
                     }
                     seen_symlinks += 1;
                 }
+                if !sub_sym {
+                    if let Some((s, ns, mt)) = sub
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|mt| system_time_to_pair_opt(mt).map(|(s, ns)| (s, ns, mt)))
+                    {
+                        top_pkg_stats.insert(rel, (s, ns, false, mt));
+                    }
+                }
             }
             if sub_count != exp_count {
                 return None;
@@ -3989,6 +4072,16 @@ fn verify_stamp_filesystem_and_inputs(
                     return None;
                 }
                 seen_symlinks += 1;
+            }
+            if !is_sym {
+                if let Some((s, ns, mt)) = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|mt| system_time_to_pair_opt(mt).map(|(s, ns)| (s, ns, mt)))
+                {
+                    top_pkg_stats.insert(name_str.into_owned(), (s, ns, false, mt));
+                }
             }
         }
     }
@@ -4034,27 +4127,46 @@ fn verify_stamp_filesystem_and_inputs(
         project_dir: &Path,
         pkg: &InstalledPkgStamp,
         hidden_mtime: SystemTime,
+        top_pkg_stats: &HashMap<String, (u64, u32, bool, SystemTime)>,
     ) -> bool {
         let pkg_dir = project_dir.join(&pkg.rel_path);
-        let Ok(meta) = std::fs::symlink_metadata(&pkg_dir) else {
-            return false;
+        let cached = if !pkg.must_be_symlink {
+            pkg.rel_path
+                .strip_prefix("node_modules/")
+                .filter(|rest| !rest.contains("/node_modules/"))
+                .and_then(|rest| top_pkg_stats.get(rest))
+        } else {
+            None
         };
-        let is_sym = rnpm_fs::is_reparse_or_symlink_meta(&meta);
-        if pkg.must_be_symlink {
-            if !is_sym || !pkg_dir.exists() {
+        if let Some(&(secs, nanos, is_sym, mtime)) = cached {
+            if is_sym
+                || secs != pkg.dir_mtime_secs
+                || nanos != pkg.dir_mtime_nanos
+                || mtime > hidden_mtime
+            {
                 return false;
             }
-        } else if !meta.is_dir() || is_sym {
-            return false;
-        }
-        let Ok(mtime) = meta.modified() else {
-            return false;
-        };
-        let Some((secs, nanos)) = system_time_to_pair_opt(mtime) else {
-            return false;
-        };
-        if secs != pkg.dir_mtime_secs || nanos != pkg.dir_mtime_nanos || mtime > hidden_mtime {
-            return false;
+        } else {
+            let Ok(meta) = std::fs::symlink_metadata(&pkg_dir) else {
+                return false;
+            };
+            let is_sym = rnpm_fs::is_reparse_or_symlink_meta(&meta);
+            if pkg.must_be_symlink {
+                if !is_sym || !pkg_dir.exists() {
+                    return false;
+                }
+            } else if !meta.is_dir() || is_sym {
+                return false;
+            }
+            let Ok(mtime) = meta.modified() else {
+                return false;
+            };
+            let Some((secs, nanos)) = system_time_to_pair_opt(mtime) else {
+                return false;
+            };
+            if secs != pkg.dir_mtime_secs || nanos != pkg.dir_mtime_nanos || mtime > hidden_mtime {
+                return false;
+            }
         }
         let Ok(pj_meta) = std::fs::metadata(pkg_dir.join("package.json")) else {
             return false;
@@ -4067,6 +4179,7 @@ fn verify_stamp_filesystem_and_inputs(
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
         let pkgs = &stamp.installed_packages[..];
+        let stats_ref = &top_pkg_stats;
         rnpm_fs::run_parallel(workers, &|| {
             while !failed.load(std::sync::atomic::Ordering::Relaxed) {
                 let start = next_idx.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
@@ -4075,7 +4188,7 @@ fn verify_stamp_filesystem_and_inputs(
                 }
                 let end = (start + 4).min(pkgs.len());
                 for pkg in &pkgs[start..end] {
-                    if !verify_one_installed_pkg(project_dir, pkg, hidden_mtime) {
+                    if !verify_one_installed_pkg(project_dir, pkg, hidden_mtime, stats_ref) {
                         failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
                     }
@@ -4087,7 +4200,7 @@ fn verify_stamp_filesystem_and_inputs(
         }
     } else {
         for pkg in &stamp.installed_packages {
-            if !verify_one_installed_pkg(project_dir, pkg, hidden_mtime) {
+            if !verify_one_installed_pkg(project_dir, pkg, hidden_mtime, &top_pkg_stats) {
                 return None;
             }
         }
@@ -4172,7 +4285,8 @@ fn verify_stamp_filesystem_and_inputs(
 pub fn try_pre_config_hot_noop_sync(
     query: &PreConfigNoopQuery<'_>,
 ) -> Result<Option<PreConfigHotNoopHit>> {
-    let stamp_path = resolve_fast_noop_stamp_path(query.project_dir, query.cache_dir);
+    let (stamp_path, canonical_dir_key) =
+        resolve_fast_noop_stamp_path_inner(query.project_dir, query.cache_dir, None);
     let Ok(stamp_bytes) = std::fs::read(&stamp_path) else {
         return Ok(None);
     };
@@ -4214,6 +4328,7 @@ pub fn try_pre_config_hot_noop_sync(
     let effective_silent = query.silent || stamp.default_silent;
     if verify_stamp_filesystem_and_inputs(
         query.project_dir,
+        &canonical_dir_key,
         &stamp,
         effective_ignore,
         effective_silent,
@@ -4252,32 +4367,67 @@ pub fn try_pre_installer_hot_noop_sync(
     let project_dir = &options.project_dir;
 
     let mut normalized_opts;
-    let effective_opts: &InstallOptions = if options.config_override.is_some() {
-        options
-    } else {
-        normalized_opts = options.clone();
-        let cfg = if normalized_opts.force_non_root_policy {
-            Config::load(None).unwrap_or_default()
-        } else {
-            Config::load(Some(project_dir)).unwrap_or_default()
-        };
-        normalized_opts.config_override = Some(cfg.clone());
-        if crate::normalize_install_options_with_config(&mut normalized_opts, &cfg).is_err() {
-            debug!("Pre-installer fast path miss: normalize options failed");
+    let effective_opts: &InstallOptions;
+    let (stamp_path, canonical_dir_key, stamp_bytes) = if options.config_override.is_some() {
+        effective_opts = options;
+        let (path, key) = resolve_fast_noop_stamp_path_inner(
+            project_dir,
+            options.cache_dir.as_deref(),
+            options.config_override.as_ref(),
+        );
+        let Ok(bytes) = std::fs::read(&path) else {
+            debug!("Pre-installer fast path miss: stamp unreadable");
             return Ok(None);
+        };
+        (path, key, bytes)
+    } else {
+        // Probe the stamp path first so cold/missing projects avoid calling `Config::load`.
+        let (pre_path, pre_key) =
+            resolve_fast_noop_stamp_path_inner(project_dir, options.cache_dir.as_deref(), None);
+        if let Ok(bytes) = std::fs::read(&pre_path) {
+            normalized_opts = options.clone();
+            let cfg = if normalized_opts.force_non_root_policy {
+                Config::load(None).unwrap_or_default()
+            } else {
+                Config::load(Some(project_dir)).unwrap_or_default()
+            };
+            normalized_opts.config_override = Some(cfg.clone());
+            if crate::normalize_install_options_with_config(&mut normalized_opts, &cfg).is_err() {
+                debug!("Pre-installer fast path miss: normalize options failed");
+                return Ok(None);
+            }
+            effective_opts = &normalized_opts;
+            (pre_path, pre_key, bytes)
+        } else {
+            normalized_opts = options.clone();
+            let cfg = if normalized_opts.force_non_root_policy {
+                Config::load(None).unwrap_or_default()
+            } else {
+                Config::load(Some(project_dir)).unwrap_or_default()
+            };
+            normalized_opts.config_override = Some(cfg.clone());
+            if crate::normalize_install_options_with_config(&mut normalized_opts, &cfg).is_err() {
+                debug!("Pre-installer fast path miss: normalize options failed");
+                return Ok(None);
+            }
+            effective_opts = &normalized_opts;
+            let (cfg_path, cfg_key) = resolve_fast_noop_stamp_path_inner(
+                project_dir,
+                effective_opts.cache_dir.as_deref(),
+                effective_opts.config_override.as_ref(),
+            );
+            if cfg_path == pre_path {
+                debug!("Pre-installer fast path miss: stamp unreadable");
+                return Ok(None);
+            }
+            let Ok(bytes) = std::fs::read(&cfg_path) else {
+                debug!("Pre-installer fast path miss: stamp unreadable");
+                return Ok(None);
+            };
+            (cfg_path, cfg_key, bytes)
         }
-        &normalized_opts
     };
-
-    let (stamp_path, _) = resolve_fast_noop_stamp_path_inner(
-        project_dir,
-        effective_opts.cache_dir.as_deref(),
-        effective_opts.config_override.as_ref(),
-    );
-    let Ok(stamp_bytes) = std::fs::read(&stamp_path) else {
-        debug!("Pre-installer fast path miss: stamp unreadable");
-        return Ok(None);
-    };
+    let _ = &stamp_path;
     let Some(stamp) = FastPathStamp::decode_and_verify(&stamp_bytes) else {
         debug!("Pre-installer fast path miss: stamp decode/checksum failed");
         return Ok(None);
@@ -4290,6 +4440,7 @@ pub fn try_pre_installer_hot_noop_sync(
 
     let Some((lockfile_version_num, _)) = verify_stamp_filesystem_and_inputs(
         project_dir,
+        &canonical_dir_key,
         &stamp,
         effective_opts.ignore_scripts,
         effective_opts.silent,

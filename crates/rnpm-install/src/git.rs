@@ -388,7 +388,13 @@ impl GitFetcher {
             }
 
             matching_tags.sort_by(|a, b| a.0.cmp(&b.0));
-            let (_, best_tag) = matching_tags.last().unwrap();
+            let Some((_, best_tag)) = matching_tags.last() else {
+                return Err(anyhow!(
+                    "No matching git tag found for semver range '{}' in '{}'",
+                    range_str,
+                    rnpm_config::scrub_credentials(clone_url)
+                ));
+            };
             let tag_ref = format!("refs/tags/{best_tag}^{{commit}}");
             let (ok, sha, stderr) =
                 run_git_cmd(&["--git-dir", &remote_dir_str, "rev-parse", &tag_ref], None).await?;

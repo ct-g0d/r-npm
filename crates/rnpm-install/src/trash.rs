@@ -7,13 +7,58 @@
 //! - Spawns a background thread to asynchronously remove the directory off the
 //!   critical path (~0ms critical path latency).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TRASH_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_HANDLES: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+static ACTIVE_TRASH_PATHS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+struct ActiveTrashPathGuard(PathBuf);
+
+impl ActiveTrashPathGuard {
+    fn register(path: PathBuf) -> Self {
+        if let Ok(mut set) = ACTIVE_TRASH_PATHS.lock() {
+            set.insert(path.clone());
+        }
+        Self(path)
+    }
+}
+
+impl Drop for ActiveTrashPathGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = ACTIVE_TRASH_PATHS.lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
+fn is_active_trash_path(path: &Path) -> bool {
+    ACTIVE_TRASH_PATHS
+        .lock()
+        .is_ok_and(|set| set.contains(path))
+}
+
+fn unlink_reparse_or_symlink(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if rnpm_fs::remove_junction(path).is_ok()
+            || std::fs::remove_dir(path).is_ok()
+            || std::fs::remove_file(path).is_ok()
+        {
+            return Ok(());
+        }
+        std::fs::remove_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_file(path)
+    }
+}
 
 /// Generates a unique UUID-style identifier for trash directories.
 pub fn generate_trash_id() -> String {
@@ -132,14 +177,22 @@ pub fn cleanup_leftover_trash(project_dir: &Path) {
     }
 }
 
+fn remove_stale_trash_entry(path: &Path) {
+    if is_active_trash_path(path) {
+        return;
+    }
+    if !spawn_detached_worker(path) {
+        let _ = rnpm_fs::remove_dir_all_safe(path);
+    }
+}
+
 fn clean_trash_in_dir(parent: &Path) {
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let name_str = file_name.to_string_lossy();
             if name_str.starts_with(".rnpm-trash") {
-                let path = entry.path();
-                let _ = rnpm_fs::remove_dir_all_safe(&path);
+                remove_stale_trash_entry(&entry.path());
             } else if name_str.starts_with('@')
                 && entry.file_type().is_ok_and(|t| t.is_dir())
             {
@@ -147,8 +200,33 @@ fn clean_trash_in_dir(parent: &Path) {
                     for scoped_entry in scoped_entries.flatten() {
                         let s_name = scoped_entry.file_name();
                         if s_name.to_string_lossy().starts_with(".rnpm-trash") {
-                            let _ = rnpm_fs::remove_dir_all_safe(&scoped_entry.path());
+                            remove_stale_trash_entry(&scoped_entry.path());
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Removes interrupted `.store` staging temporary directories (`.*.tmp-*`) left behind by
+/// crashed isolated extractions, checking both top-level `store_dir` and `@scope` directories.
+pub fn cleanup_leftover_store_staging(store_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(store_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') && name_str.contains(".tmp-") {
+            let _ = rnpm_fs::remove_dir_all_safe(&entry.path());
+        } else if name_str.starts_with('@') && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if let Ok(sub_entries) = std::fs::read_dir(entry.path()) {
+                for sub_entry in sub_entries.flatten() {
+                    let s_name = sub_entry.file_name();
+                    let s_str = s_name.to_string_lossy();
+                    if s_str.starts_with('.') && s_str.contains(".tmp-") {
+                        let _ = rnpm_fs::remove_dir_all_safe(&sub_entry.path());
                     }
                 }
             }
@@ -165,12 +243,12 @@ pub fn fast_trash_delete(
     target: &Path,
     trash_parent: &Path,
 ) -> std::io::Result<Option<TrashHandle>> {
-    if !target.exists() && !rnpm_fs::is_junction(target).unwrap_or(false) {
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
         return Ok(None);
-    }
+    };
 
-    if rnpm_fs::is_junction(target).unwrap_or(false) {
-        let _ = rnpm_fs::remove_junction(target);
+    if rnpm_fs::is_reparse_or_symlink_meta(&meta) || rnpm_fs::is_junction(target).unwrap_or(false) {
+        unlink_reparse_or_symlink(target)?;
         return Ok(None);
     }
 
@@ -193,7 +271,7 @@ pub fn fast_trash_delete(
                         trash_path.display()
                     );
                     let remove_res = rnpm_fs::remove_dir_all_safe(target);
-                    if target.exists() || rnpm_fs::is_junction(target).unwrap_or(false) {
+                    if std::fs::symlink_metadata(target).is_ok() {
                         return Err(match remove_res {
                             Err(e) => std::io::Error::new(
                                 std::io::ErrorKind::PermissionDenied,
@@ -216,7 +294,9 @@ pub fn fast_trash_delete(
     // Only fall back to background deletion thread if detached worker spawn fails.
     if !spawn_detached_worker(&trash_path) {
         let trash_to_delete = trash_path.clone();
+        let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
         let thread_handle = std::thread::spawn(move || {
+            let _guard = active_guard;
             let _ = rnpm_fs::remove_dir_all_safe(&trash_to_delete);
         });
 
@@ -234,12 +314,12 @@ pub fn fast_trash_delete_with_handle(
     target: &Path,
     trash_parent: &Path,
 ) -> std::io::Result<Option<TrashHandle>> {
-    if !target.exists() && !rnpm_fs::is_junction(target).unwrap_or(false) {
+    let Ok(meta) = std::fs::symlink_metadata(target) else {
         return Ok(None);
-    }
+    };
 
-    if rnpm_fs::is_junction(target).unwrap_or(false) {
-        let _ = rnpm_fs::remove_junction(target);
+    if rnpm_fs::is_reparse_or_symlink_meta(&meta) || rnpm_fs::is_junction(target).unwrap_or(false) {
+        unlink_reparse_or_symlink(target)?;
         return Ok(None);
     }
 
@@ -249,7 +329,9 @@ pub fn fast_trash_delete_with_handle(
     std::fs::rename(target, &trash_path)?;
 
     let trash_to_delete = trash_path.clone();
+    let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
     let thread_handle = std::thread::spawn(move || {
+        let _guard = active_guard;
         let _ = rnpm_fs::remove_dir_all_safe(&trash_to_delete);
     });
 
@@ -264,12 +346,12 @@ pub fn fast_trash_delete_with_handle(
 ///
 /// This moves the directory wipe off the critical path, immediately freeing the original path.
 pub fn fast_trash_wipe_dir(dir: &Path) -> std::io::Result<Option<TrashHandle>> {
-    if !dir.exists() && !rnpm_fs::is_junction(dir).unwrap_or(false) {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return Ok(None);
-    }
+    };
 
-    if rnpm_fs::is_junction(dir).unwrap_or(false) {
-        let _ = rnpm_fs::remove_junction(dir);
+    if rnpm_fs::is_reparse_or_symlink_meta(&meta) || rnpm_fs::is_junction(dir).unwrap_or(false) {
+        unlink_reparse_or_symlink(dir)?;
         return Ok(None);
     }
 
@@ -291,7 +373,7 @@ pub fn fast_trash_wipe_dir(dir: &Path) -> std::io::Result<Option<TrashHandle>> {
                         trash_path.display()
                     );
                     let remove_res = rnpm_fs::remove_dir_all_safe(dir);
-                    if dir.exists() || rnpm_fs::is_junction(dir).unwrap_or(false) {
+                    if std::fs::symlink_metadata(dir).is_ok() {
                         return Err(match remove_res {
                             Err(e) => std::io::Error::new(
                                 std::io::ErrorKind::PermissionDenied,
@@ -314,7 +396,9 @@ pub fn fast_trash_wipe_dir(dir: &Path) -> std::io::Result<Option<TrashHandle>> {
     // Only fall back to background deletion thread if detached worker spawn fails.
     if !spawn_detached_worker(&trash_path) {
         let trash_to_delete = trash_path.clone();
+        let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
         let thread_handle = std::thread::spawn(move || {
+            let _guard = active_guard;
             let _ = rnpm_fs::remove_dir_all_safe(&trash_to_delete);
         });
 
@@ -491,6 +575,31 @@ mod tests {
         assert!(
             !stale2.exists(),
             "Stale trash in node_modules should be removed"
+        );
+    }
+
+    #[test]
+    fn test_cleanup_leftover_trash_skips_active_in_process_paths() {
+        let tmp = tempdir().unwrap();
+        let project_dir = tmp.path();
+
+        let active_dir = project_dir.join(".rnpm-trash-active-test");
+        let stale_dir = project_dir.join(".rnpm-trash-stale-test");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(active_dir.join("keep.txt"), b"active").unwrap();
+        std::fs::write(stale_dir.join("drop.txt"), b"stale").unwrap();
+
+        let _guard = ActiveTrashPathGuard::register(active_dir.clone());
+        cleanup_leftover_trash(project_dir);
+
+        assert!(
+            active_dir.join("keep.txt").exists(),
+            "Active in-process trash directory must not be touched by leftover cleanup"
+        );
+        assert!(
+            !stale_dir.exists(),
+            "Stale trash directory should still be cleaned up"
         );
     }
 }

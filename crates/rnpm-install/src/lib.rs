@@ -695,7 +695,7 @@ impl Drop for FileRollbackGuard {
             match orig {
                 Some(bytes) => {
                     if std::fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
-                        let _ = std::fs::write(&path, bytes);
+                        let _ = rnpm_core::atomic_write_file(&path, &bytes);
                     }
                 }
                 None => {
@@ -1010,7 +1010,7 @@ fn package_metadata_from_lockfile(name: &str, lf: &LockfileV3) -> Option<Package
         return None;
     }
 
-    let latest_ver = top_ver.or_else(|| versions.keys().last().cloned()).unwrap();
+    let latest_ver = top_ver.or_else(|| versions.keys().last().cloned())?;
     let mut dist_tags = BTreeMap::new();
     dist_tags.insert("latest".to_string(), latest_ver);
     Some(PackageMetadata {
@@ -1277,12 +1277,15 @@ pub fn is_packument_fresh(
     if offline || prefer_offline {
         return true;
     }
-    let headers = entry
+    let Some(headers) = entry
         .metadata
         .as_ref()
-        .and_then(|m| m.pointer("/response/headers"));
+        .and_then(|m| m.pointer("/response/headers"))
+    else {
+        return false;
+    };
     let Some(control) = headers
-        .and_then(|h| h.get("cache-control"))
+        .get("cache-control")
         .and_then(|v| v.as_str())
     else {
         return false;
@@ -1304,7 +1307,6 @@ pub fn is_packument_fresh(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let headers = headers.unwrap();
     let age = headers
         .get("age")
         .and_then(|v| v.as_str())
@@ -4572,7 +4574,11 @@ impl Installer {
             );
         }
 
-        if !self.options.dry_run && !self.options.package_lock_only && !self.options.is_global {
+        if !self.options.dry_run
+            && !self.options.package_lock_only
+            && !self.options.is_global
+            && !fast_path::fast_path_stamp_is_fresh(&self.options.project_dir, &self.options)
+        {
             let _ = fast_path::write_fast_path_stamp(
                 &self.options.project_dir,
                 &self.options,
@@ -4619,6 +4625,15 @@ impl Installer {
             ));
         }
 
+        let root_pkg_bytes_opt = if !self.options.is_global {
+            std::fs::read(&manifest_path).ok()
+        } else {
+            None
+        };
+        let root_manifest_ro_opt = root_pkg_bytes_opt
+            .as_deref()
+            .and_then(|b| Manifest::from_slice_readonly(b).ok());
+
         let mut known_hidden_invalid = false;
         // Fast path check when nothing changed (Milestone M2, fixes Bug B7)
         if self.options.packages.is_empty()
@@ -4638,14 +4653,21 @@ impl Installer {
             } else if let Some(stored_raw) = self.read_cached_project_fingerprint() {
                 let (stored_fingerprint, cached_funding, cached_script_locs) =
                     parse_stored_fingerprint(&stored_raw);
-                if let Ok(current_fingerprint) =
-                    compute_project_fingerprint(&self.options.project_dir, &self.options)
-                {
+                let preloaded_root = root_pkg_bytes_opt.as_deref().zip(root_manifest_ro_opt.as_ref());
+                if let Ok(current_fingerprint) = fast_path::compute_project_fingerprint_with_inputs(
+                    &self.options.project_dir,
+                    &self.options,
+                    preloaded_root,
+                    None,
+                ) {
                     if current_fingerprint == stored_fingerprint {
-                        if let Some((actual, root_manifest)) = crate::fast_path::validate_hidden_lockfile_loaded(
-                            &self.options.project_dir,
-                            Some(&self.options),
-                        ) {
+                        if let Some((actual, root_manifest)) =
+                            crate::fast_path::validate_hidden_lockfile_loaded_with_root(
+                                &self.options.project_dir,
+                                Some(&self.options),
+                                preloaded_root,
+                            )
+                        {
                             info!("Fast path hit: inputs unchanged and hidden lockfile valid");
                             let lockfile_path = project_lockfile_path(&self.options.project_dir);
                             drop(_plan_span);
@@ -4709,11 +4731,15 @@ impl Installer {
                                 && !self.options.package_lock_only
                                 && !self.options.is_global
                                 && peer_warnings.is_empty()
+                                && !fast_path::fast_path_stamp_is_fresh(
+                                    &self.options.project_dir,
+                                    &self.options,
+                                )
                             {
                                 let _ = fast_path::write_fast_path_stamp(
                                     &self.options.project_dir,
                                     &self.options,
-                                    None,
+                                    root_pkg_bytes_opt.as_deref().zip(root_manifest_ro_opt.as_ref()),
                                     Some(&actual),
                                     cached_funding,
                                     None,
@@ -4750,38 +4776,20 @@ impl Installer {
             crate::trash::cleanup_leftover_trash(&self.options.project_dir);
         }
 
-        let mut manifest = if manifest_path.exists() && !self.options.is_global {
-            Manifest::from_file(&manifest_path).context("Failed to parse project package.json")?
-        } else if self.options.is_global {
-            let mut m = if manifest_path.exists() {
-                Manifest::from_file(&manifest_path).unwrap_or_else(|_| Manifest {
-                    name: Some("global-packages".to_string()),
-                    version: Some("1.0.0".to_string()),
-                    ..Default::default()
-                })
-            } else {
-                Manifest {
-                    name: Some("global-packages".to_string()),
-                    version: Some("1.0.0".to_string()),
-                    ..Default::default()
-                }
-            };
-            let global_nm = rnpm_config::find_global_node_modules(&self.options.project_dir);
-            for (pkg_name, ver) in scan_global_packages(&global_nm) {
-                m.dependencies.entry(pkg_name).or_insert(ver);
-            }
-            m
+        let readonly_manifest_opt: Option<Manifest> = if !self.options.is_global {
+            Some(match root_manifest_ro_opt.clone() {
+                Some(m) => m,
+                None => Manifest::from_file_readonly(&manifest_path)
+                    .context("Failed to parse project package.json")?,
+            })
         } else {
-            return Err(anyhow!(
-                "package.json not found in {}",
-                self.options.project_dir.display()
-            ));
+            None
         };
 
-        let workspace_discovery = if !self.options.is_global {
+        let workspace_discovery = if let Some(ref ro_manifest) = readonly_manifest_opt {
             Some(discover_workspaces_from_manifest(
                 &self.options.project_dir,
-                &manifest,
+                ro_manifest,
             ))
         } else {
             None
@@ -4795,8 +4803,9 @@ impl Installer {
         // npm-package-arg rejects unknown spec protocols (yarn/pnpm's
         // `workspace:`, `patch:`, `link:`...) while loading the root and
         // workspace edges, before anything is resolved.
-        if !self.options.is_global {
-            let manifests = std::iter::once(&manifest).chain(discovered_members.iter().map(|m| &m.manifest));
+        if let Some(ref ro_manifest) = readonly_manifest_opt {
+            let manifests =
+                std::iter::once(ro_manifest).chain(discovered_members.iter().map(|m| &m.manifest));
             for m in manifests {
                 // Node#loadDeps: one edge per name, later types replacing
                 // earlier ones (peer, unless legacy, then prod, optional, dev).
@@ -4830,42 +4839,54 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             && self.options.workspace.is_empty()
             && self.options.package_lock_enabled()
         {
-            let (lockfile_path, _) = resolve_lockfile_path(&self.options.project_dir);
-            if lockfile_path.exists() {
-                // An old lock is always rebuilt and rewritten, as npm does.
-                if let Some(lockfile_str) = std::fs::read_to_string(&lockfile_path)
-                    .ok()
-                    .filter(|s| !legacy_lock::is_old_lockfile(s))
-                {
-                    if let Ok(existing_lockfile) = rnpm_lockfile::parse_and_migrate(&lockfile_str) {
-                        if existing_lockfile.matches_manifest_ext_with_workspaces(
-                            &manifest,
-                            !self.options.omit_dev,
-                            false,
-                            Some(discovered_members),
-                        ) {
-                            info!(
-                                "Lockfile matches manifest: taking lockfile reification fast path"
-                            );
-                            match self
-                                .run_ci_internal_with_preloaded(
-                                    false,
-                                    Some((lockfile_str, existing_lockfile)),
-                                    Some(manifest.clone()),
-                                    workspace_discovery.as_ref().and_then(|r| r.as_ref().ok()).cloned(),
-                                )
-                                .await
-                            {
-                                Ok(summary) => return Ok(summary),
-                                Err(err) => {
-                                    let err_msg = err.to_string();
-                                    if err_msg.contains("ELOCKFILE_DRIFT")
-                                        || (err_msg.contains("EUSAGE")
-                                            && err_msg.contains("Missing:"))
-                                    {
-                                        warn!("Lockfile drift or missing entries detected during fast path; falling back to full solver: {err_msg}");
-                                    } else {
-                                        return Err(err);
+            if let Some(ref ro_manifest) = readonly_manifest_opt {
+                let (lockfile_path, _) = resolve_lockfile_path(&self.options.project_dir);
+                if lockfile_path.exists() {
+                    // An old lock is always rebuilt and rewritten, as npm does.
+                    if let Some(lockfile_str) = std::fs::read_to_string(&lockfile_path)
+                        .ok()
+                        .filter(|s| !legacy_lock::is_old_lockfile(s))
+                    {
+                        let parsed_lockfile =
+                            if let Ok(lf) = LockfileV3::from_json_str_readonly(&lockfile_str) {
+                                if lf.lockfile_version == 3 && !lf.packages.is_empty() {
+                                    Ok(lf)
+                                } else {
+                                    rnpm_lockfile::parse_and_migrate(&lockfile_str)
+                                }
+                            } else {
+                                rnpm_lockfile::parse_and_migrate(&lockfile_str)
+                            };
+                        if let Ok(existing_lockfile) = parsed_lockfile {
+                            if existing_lockfile.matches_manifest_ext_with_workspaces(
+                                ro_manifest,
+                                !self.options.omit_dev,
+                                false,
+                                Some(discovered_members),
+                            ) {
+                                info!(
+                                    "Lockfile matches manifest: taking lockfile reification fast path"
+                                );
+                                match self
+                                    .run_ci_internal_with_preloaded(
+                                        false,
+                                        Some((lockfile_str, existing_lockfile)),
+                                        Some(ro_manifest.clone()),
+                                        workspace_discovery.as_ref().and_then(|r| r.as_ref().ok()).cloned(),
+                                    )
+                                    .await
+                                {
+                                    Ok(summary) => return Ok(summary),
+                                    Err(err) => {
+                                        let err_msg = err.to_string();
+                                        if err_msg.contains("ELOCKFILE_DRIFT")
+                                            || (err_msg.contains("EUSAGE")
+                                                && err_msg.contains("Missing:"))
+                                        {
+                                            warn!("Lockfile drift or missing entries detected during fast path; falling back to full solver: {err_msg}");
+                                        } else {
+                                            return Err(err);
+                                        }
                                     }
                                 }
                             }
@@ -4874,6 +4895,40 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 }
             }
         }
+
+        // Only allocate DOM-preserving Manifest when fast paths miss and we enter the solver path.
+        let mut manifest = if !self.options.is_global {
+            if let Some(ref bytes) = root_pkg_bytes_opt {
+                Manifest::from_slice(bytes).context("Failed to parse project package.json")?
+            } else if manifest_path.exists() {
+                Manifest::from_file(&manifest_path)
+                    .context("Failed to parse project package.json")?
+            } else {
+                return Err(anyhow!(
+                    "package.json not found in {}",
+                    self.options.project_dir.display()
+                ));
+            }
+        } else {
+            let mut m = if manifest_path.exists() {
+                Manifest::from_file(&manifest_path).unwrap_or_else(|_| Manifest {
+                    name: Some("global-packages".to_string()),
+                    version: Some("1.0.0".to_string()),
+                    ..Default::default()
+                })
+            } else {
+                Manifest {
+                    name: Some("global-packages".to_string()),
+                    version: Some("1.0.0".to_string()),
+                    ..Default::default()
+                }
+            };
+            let global_nm = rnpm_config::find_global_node_modules(&self.options.project_dir);
+            for (pkg_name, ver) in scan_global_packages(&global_nm) {
+                m.dependencies.entry(pkg_name).or_insert(ver);
+            }
+            m
+        };
 
         // 0. Discover workspace members (if any)
         let mut workspace_members = match workspace_discovery {
@@ -5757,14 +5812,30 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         };
 
         // npm reify-output: diff the actual tree on disk against the ideal tree.
+        let mut validated_hidden: Option<LockfileV3> =
+            if !self.options.is_global && !self.options.force && !known_hidden_invalid {
+                let preloaded_root = root_pkg_bytes_opt.as_deref().zip(root_manifest_ro_opt.as_ref());
+                crate::fast_path::validate_hidden_lockfile_loaded_with_root(
+                    &self.options.project_dir,
+                    Some(&self.options),
+                    preloaded_root,
+                )
+                .map(|(h, _)| h)
+            } else {
+                None
+            };
         let mut reify_report = (!self.options.is_global).then(|| {
-            let hidden_valid =
-                validate_hidden_lockfile(&self.options.project_dir, Some(&self.options));
-            let actual = reify_report::load_actual(
-                &self.options.project_dir,
-                hidden_valid && !self.options.force,
-                existing_lockfile_for_merge.as_ref().map(|l| &l.packages),
-            );
+            let actual_owned;
+            let actual = if let Some(ref hidden) = validated_hidden {
+                &hidden.packages
+            } else {
+                actual_owned = reify_report::load_actual(
+                    &self.options.project_dir,
+                    false,
+                    existing_lockfile_for_merge.as_ref().map(|l| &l.packages),
+                );
+                &actual_owned
+            };
             let rank = reify_report::placement_rank(
                 &lockfile.packages,
                 existing_lockfile_for_merge.as_ref().map(|l| &l.packages),
@@ -5772,7 +5843,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             reify_report_for(
                 &self.options,
                 &lockfile,
-                &actual,
+                actual,
                 reify_locations.as_ref(),
                 Some(&rank),
             )
@@ -5875,102 +5946,102 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         // reify_isolated reconciles that tree itself.
         let actual_lockfile_opt = if !self.options.force
             && self.options.install_strategy != InstallStrategy::Linked
-            && !(known_hidden_invalid && loc_base_dir == self.options.project_dir)
-            && validate_hidden_lockfile(&loc_base_dir, Some(&self.options))
         {
-            LockfileV3::load_from_file_readonly(&loc_base_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH)).ok()
+            if loc_base_dir == self.options.project_dir && !self.options.is_global {
+                validated_hidden.take()
+            } else if !(known_hidden_invalid && loc_base_dir == self.options.project_dir) {
+                crate::fast_path::validate_hidden_lockfile_loaded_with_root(
+                    &loc_base_dir,
+                    Some(&self.options),
+                    None,
+                )
+                .map(|(h, _)| h)
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        let tree_diff_opt = actual_lockfile_opt
+        let tree_diff_opt: Option<Arc<TreeDiff>> = actual_lockfile_opt
             .as_ref()
-            .map(|actual| diff_trees(&lockfile, actual));
+            .map(|actual| Arc::new(diff_trees(&lockfile, actual)));
 
-        // Fast trash deletion for removed packages from previous lockfile if hidden lockfile was missing
-        if actual_lockfile_opt.is_none() {
-            if let Some(ref old_lock) = existing_lockfile_for_merge {
-                for rel_path in old_lock.packages.keys() {
-                    if !lockfile.packages.contains_key(rel_path) {
-                        if !is_node_modules_package_path(rel_path) {
-                            continue;
-                        }
-                        let target_path = loc_base_dir.join(rel_path);
-                        let clean_target = path_clean::clean(&target_path);
-                        let clean_nm = path_clean::clean(&node_modules_dir);
-                        if clean_target.starts_with(&clean_nm)
-                            && (target_path.exists()
-                                || rnpm_fs::is_junction(&target_path).unwrap_or(false))
-                        {
-                            let pkg_manifest_path = target_path.join("package.json");
-                            if let Ok(pkg_m) = Manifest::from_file_readonly(&pkg_manifest_path) {
-                                let bin_dir = find_enclosing_bin_dir(
-                                    &target_path,
-                                    &root_bin_dir,
-                                    &node_modules_dir,
-                                );
-                                for (bin_name, _) in pkg_m.bin_entries() {
-                                    let _ = std::fs::remove_file(bin_dir.join(&bin_name));
-                                    let _ = std::fs::remove_file(
-                                        bin_dir.join(format!("{bin_name}.cmd")),
-                                    );
-                                    let _ = std::fs::remove_file(
-                                        bin_dir.join(format!("{bin_name}.ps1")),
-                                    );
-                                }
-                                clean_empty_bin_dir_at(&bin_dir);
-                            }
-                            let _ = fast_trash_delete(&target_path, &node_modules_dir);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fast trash deletion for removed packages off the critical path
+        // Defer destructive package removals and replacement cleanups until required
+        // replacement fetches / integrity checks succeed.
+        let mut deferred_removals: Vec<(String, bool)> = Vec::new();
+        let mut deferred_replaces: HashSet<String> = HashSet::new();
         if let Some(ref diff) = tree_diff_opt {
-            for (rel_path, _pkg) in diff.removes() {
-                if !is_node_modules_package_path(rel_path) {
+            for (rel_path, _) in diff.removes() {
+                if is_node_modules_package_path(rel_path) {
+                    deferred_removals.push(((*rel_path).to_string(), true));
+                }
+            }
+            for (rel_path, _, _) in diff.replaces() {
+                if is_node_modules_package_path(rel_path) {
+                    deferred_replaces.insert((*rel_path).to_string());
+                }
+            }
+        } else if let Some(ref old_lock) = existing_lockfile_for_merge {
+            for rel_path in old_lock.packages.keys() {
+                if !lockfile.packages.contains_key(rel_path)
+                    && is_node_modules_package_path(rel_path)
+                {
+                    deferred_removals.push((rel_path.clone(), false));
+                }
+            }
+        }
+        deferred_removals.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+        let apply_deferred_removals = |removals: &[(String, bool)]| -> Result<()> {
+            for (rel_path, strict_err) in removals {
+                let Some(target_path) =
+                    validate_safe_nm_removal_path(&loc_base_dir, rel_path, true)
+                else {
+                    warn!("Skipping unsafe package removal path '{rel_path}'");
+                    continue;
+                };
+                if std::fs::symlink_metadata(&target_path).is_err()
+                    && !rnpm_fs::is_junction(&target_path).unwrap_or(false)
+                {
                     continue;
                 }
-                let target_path = loc_base_dir.join(rel_path);
-                let clean_target = path_clean::clean(&target_path);
-                let clean_nm = path_clean::clean(&node_modules_dir);
-                if !clean_target.starts_with(&clean_nm) {
-                    continue;
-                }
-                if target_path.exists() || rnpm_fs::is_junction(&target_path).unwrap_or(false) {
-                    let pkg_manifest_path = target_path.join("package.json");
-                    if let Ok(pkg_m) = Manifest::from_file_readonly(&pkg_manifest_path) {
-                        let bin_dir =
-                            find_enclosing_bin_dir(&target_path, &root_bin_dir, &node_modules_dir);
+                let pkg_bin_dir =
+                    find_enclosing_bin_dir(&target_path, &root_bin_dir, &node_modules_dir);
+                if validate_safe_bin_dir(&loc_base_dir, &pkg_bin_dir) {
+                    if let Ok(pkg_m) = Manifest::from_file_readonly(target_path.join("package.json"))
+                    {
                         for (bin_name, _) in pkg_m.bin_entries() {
-                            let _ = std::fs::remove_file(bin_dir.join(&bin_name));
-                            let _ = std::fs::remove_file(bin_dir.join(format!("{bin_name}.cmd")));
-                            let _ = std::fs::remove_file(bin_dir.join(format!("{bin_name}.ps1")));
+                            if !is_safe_bin_filename(&bin_name) {
+                                continue;
+                            }
+                            let _ = std::fs::remove_file(pkg_bin_dir.join(&bin_name));
+                            let _ = std::fs::remove_file(pkg_bin_dir.join(format!("{bin_name}.cmd")));
+                            let _ = std::fs::remove_file(pkg_bin_dir.join(format!("{bin_name}.ps1")));
                         }
-                        clean_empty_bin_dir_at(&bin_dir);
+                        clean_empty_bin_dir_at(&pkg_bin_dir);
                     }
-                    fast_trash_delete(&target_path, &node_modules_dir).with_context(|| {
-                        format!(
-                            "Failed to remove package directory {}",
-                            target_path.display()
-                        )
+                }
+                let del_res = fast_trash_delete(&target_path, &node_modules_dir);
+                if *strict_err {
+                    del_res.with_context(|| {
+                        format!("Failed to remove package directory {}", target_path.display())
                     })?;
-                    if let Some(parent) = target_path.parent() {
-                        if let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) {
-                            if parent_name.starts_with('@') && parent.is_dir() {
-                                if let Ok(mut entries) = std::fs::read_dir(parent) {
-                                    if entries.next().is_none() {
-                                        let _ = std::fs::remove_dir(parent);
-                                    }
+                }
+                if let Some(parent) = target_path.parent() {
+                    if let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) {
+                        if parent_name.starts_with('@') && parent.is_dir() {
+                            if let Ok(mut entries) = std::fs::read_dir(parent) {
+                                if entries.next().is_none() {
+                                    let _ = std::fs::remove_dir(parent);
                                 }
                             }
                         }
                     }
                 }
             }
-        }
+            Ok(())
+        };
 
         if self.options.install_strategy == InstallStrategy::Linked {
             let lockfile_path = project_lockfile_path(&self.options.project_dir);
@@ -5992,6 +6063,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 self.reify_isolated(&lockfile, existing_lockfile_for_merge.as_deref()),
             )
             .await?;
+            apply_deferred_removals(&deferred_removals)?;
             if write_public_lock {
                 lockfile
                     .save_to_file_version_formatted_option(
@@ -6021,22 +6093,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let mut cache_hits = 0;
         let mut cache_misses = 0;
         let mut packages_installed = 0;
-
-        // Milestone M3: Clean up stale files in replaced packages, preserving unchanged nested node_modules
-        if let Some(ref diff) = tree_diff_opt {
-            for (rel_path, _, _) in diff.replaces() {
-                if !is_node_modules_package_path(rel_path) {
-                    continue;
-                }
-                let target_path = loc_base_dir.join(rel_path);
-                let clean_target = path_clean::clean(&target_path);
-                let clean_nm = path_clean::clean(&node_modules_dir);
-                if !clean_target.starts_with(&clean_nm) {
-                    continue;
-                }
-                clean_stale_package_dir(&target_path, rel_path, Some(diff));
-            }
-        }
 
         let mut extraction_guard =
             ExtractionCleanupGuard::with_nm_existed(&node_modules_dir, nm_existed_before);
@@ -6142,9 +6198,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             debug!("Skipping unchanged package: {}", loc);
                             continue;
                         }
-                    } else if action.is_replace() {
-                        let dest_dir = loc_base_dir.join(loc);
-                        clean_stale_package_dir(&dest_dir, loc, Some(diff));
                     }
                 }
             }
@@ -6165,6 +6218,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
 
             if node.flags.link {
+                deferred_replaces.remove(loc);
                 let link_target = loc_base_dir.join(loc);
                 if let Some(res) = node
                     .resolved
@@ -6257,6 +6311,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         }
                     };
 
+                    if deferred_replaces.remove(loc) {
+                        clean_stale_package_dir(&dest_dir, loc, tree_diff_opt.as_deref());
+                    }
                     extraction_guard.track_if_new(&dest_dir);
                     let mat_opts = self.options.git_materialize_options();
                     if let Err(e) = crate::git::materialize_git_dependency_with_options(
@@ -6297,8 +6354,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     continue;
                 }
 
-                if res.starts_with("file:") {
-                    let rel_file = res.strip_prefix("file:").unwrap();
+                if let Some(rel_file) = res.strip_prefix("file:") {
                     let clean_rel = rel_file.trim_start_matches("./").trim_start_matches(".\\");
                     let abs_file = path_clean::clean(self.options.project_dir.join(clean_rel));
                     if abs_file.is_file() {
@@ -6337,7 +6393,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             );
                         }
 
-                        if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
+                        if deferred_replaces.remove(loc) {
+                            clean_stale_package_dir(&dest_dir, loc, tree_diff_opt.as_deref());
+                        } else if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
                             let _ = rnpm_fs::remove_junction(&dest_dir);
                         }
                         extraction_guard.track_if_new(&dest_dir);
@@ -6416,7 +6474,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     } else if is_directory_dependency(&abs_file)
                         && installs_as_copy(self.options.install_links, &link_target_rel(rel_file))
                     {
-                        if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
+                        if deferred_replaces.remove(loc) {
+                            clean_stale_package_dir(&dest_dir, loc, tree_diff_opt.as_deref());
+                        } else if rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
                             let _ = rnpm_fs::remove_junction(&dest_dir);
                         }
                         if dest_dir.exists() {
@@ -6432,6 +6492,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         );
                         continue;
                     } else if is_directory_dependency(&abs_file) {
+                        deferred_replaces.remove(loc);
                         if dest_dir.exists() || rnpm_fs::is_junction(&dest_dir).unwrap_or(false) {
                             let _ = rnpm_fs::remove_junction(&dest_dir);
                             if dest_dir.exists()
@@ -6610,229 +6671,124 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         }
 
         let had_existing_packs = had_existing_packs_early;
-        let all_have_integrity = had_existing_packs
-            && !packages_to_download.is_empty()
-            && packages_to_download
-                .iter()
-                .all(|(_, node)| node.integrity.as_ref().is_some_and(|i| !i.is_empty()));
-
         let mut used_fast_materialize = false;
         let mut in_memory_manifests: HashMap<String, Manifest> = HashMap::new();
         let mut checked_funding_pkgs: HashMap<String, bool> = HashMap::new();
         let mut no_script_locations: HashSet<String> = HashSet::new();
-        for (loc, _) in &packages_to_download {
-            extraction_guard.track_if_new(&loc_base_dir.join(loc));
-        }
-        if all_have_integrity {
-            let t_mat = std::time::Instant::now();
-            let block_cloning = self.pack_store().is_block_cloning_eligible(&loc_base_dir);
+        let mut warm_packs_keepalive: Vec<(String, PathBuf, Arc<rnpm_cache::PackagePack>)> =
+            Vec::new();
+        let mut all_pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut deferred_pack_tasks = AbortTasksOnDrop::new();
+        let run_pack_cancel = deferred_pack_tasks.cancel_flag();
 
+        let block_cloning = self.pack_store().is_block_cloning_eligible(&loc_base_dir);
+        let mut warm_hits: Vec<(usize, String, PathBuf, Arc<rnpm_cache::PackagePack>)> = Vec::new();
+        let mut missing_downloads: Vec<(String, _)> = Vec::new();
+
+        if had_existing_packs && !packages_to_download.is_empty() {
             let total_pkgs = packages_to_download.len();
-            let num_workers = 16.min(total_pkgs);
+            let num_workers = 16.min(total_pkgs).max(1);
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let load_failed = std::sync::atomic::AtomicBool::new(false);
             let pack_store = self.pack_store_arc();
+            let maint_batch = self
+                .pack_store()
+                .acquire_maintenance_shared()
+                .map_err(|e| anyhow!("Failed to acquire shared pack store lease: {e}"))?;
+            let maint_lease = maint_batch.shared_lease();
 
-            type LoadedPackRow = (usize, String, PathBuf, Arc<rnpm_cache::PackagePack>);
-            let mut loaded_packs = Vec::with_capacity(total_pkgs);
-            let load_success = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(num_workers);
-                for _ in 0..num_workers {
-                    handles.push(scope.spawn(|| -> Result<Vec<LoadedPackRow>, ()> {
-                            let mut local = Vec::new();
-                            while !load_failed.load(std::sync::atomic::Ordering::Relaxed) {
-                                let idx =
-                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if idx >= total_pkgs {
-                                    break;
-                                }
-                                let (loc, node) = &packages_to_download[idx];
-                                let Some(integrity_str) = node.integrity.as_deref() else {
-                                    load_failed
-                                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                                    return Err(());
-                                };
-                                let pkg_target = loc_base_dir.join(loc);
-                                match pack_store
-                                    .get_package_pack_uncached(integrity_str, block_cloning)
-                                {
-                                    Ok(Some(pack)) => {
-                                        local.push((idx, loc.clone(), pkg_target, pack));
-                                    }
-                                    _ => {
-                                        load_failed
-                                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                                        return Err(());
-                                    }
-                                }
+            type ProbeRow = (usize, String, PathBuf, Arc<rnpm_cache::PackagePack>);
+            let warm_chunks: std::sync::Mutex<Vec<Vec<ProbeRow>>> =
+                std::sync::Mutex::new(Vec::with_capacity(num_workers));
+            let miss_chunks: std::sync::Mutex<Vec<Vec<usize>>> =
+                std::sync::Mutex::new(Vec::with_capacity(num_workers));
+
+            rnpm_fs::run_parallel(num_workers, &|| {
+                let mut local_warm = Vec::new();
+                let mut local_miss = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= total_pkgs {
+                        break;
+                    }
+                    let (loc, node) = &packages_to_download[idx];
+                    let Some(integrity_str) = node.integrity.as_deref().filter(|s| !s.is_empty())
+                    else {
+                        local_miss.push(idx);
+                        continue;
+                    };
+                    match pack_store.get_package_pack_uncached_with_lease(
+                        integrity_str,
+                        block_cloning,
+                        maint_lease,
+                    ) {
+                        Ok(Some(pack)) => {
+                            let slices_ok = pack
+                                .index
+                                .files
+                                .iter()
+                                .all(|entry| pack.get_entry_slice(entry).is_some());
+                            if slices_ok {
+                                local_warm.push((
+                                    idx,
+                                    loc.clone(),
+                                    loc_base_dir.join(loc),
+                                    pack,
+                                ));
+                            } else {
+                                let _ = pack_store.purge_with_lease(integrity_str, maint_lease);
+                                local_miss.push(idx);
                             }
-                            Ok(local)
-                        }));
-                }
-
-                let mut all_results = Vec::with_capacity(total_pkgs);
-                let mut any_err = false;
-                for handle in handles {
-                    match handle.join() {
-                        Ok(Ok(items)) => all_results.extend(items),
-                        _ => any_err = true,
+                        }
+                        Ok(None) => {
+                            local_miss.push(idx);
+                        }
+                        Err(e) => {
+                            if e.is_pack_corruption() {
+                                let _ = pack_store.purge_with_lease(integrity_str, maint_lease);
+                            }
+                            local_miss.push(idx);
+                        }
                     }
                 }
-                if any_err || all_results.len() != total_pkgs {
-                    false
-                } else {
-                    all_results.sort_by_key(|(idx, _, _, _)| *idx);
-                    for (_, loc, pkg_target, pack) in all_results {
-                        loaded_packs.push((loc, pkg_target, pack));
-                    }
-                    true
+                if !local_warm.is_empty() {
+                    warm_chunks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(local_warm);
+                }
+                if !local_miss.is_empty() {
+                    miss_chunks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(local_miss);
                 }
             });
 
-            if load_success {
-                let mut all_dirs = std::collections::BTreeSet::new();
-                all_dirs.insert(node_modules_dir.clone());
+            warm_hits = warm_chunks
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .into_iter()
+                .flatten()
+                .collect();
+            warm_hits.sort_unstable_by_key(|(idx, ..)| *idx);
 
-                for (loc, _) in &packages_to_download {
-                    let pkg_target = loc_base_dir.join(loc);
-                    if !(nm_clean_slate && loc.starts_with("node_modules/"))
-                        && rnpm_fs::is_junction(&pkg_target).unwrap_or(false)
-                    {
-                        let _ = rnpm_fs::remove_junction(&pkg_target);
-                    }
-                    all_dirs.insert(pkg_target.clone());
-                    if let Some(parent) = pkg_target.parent() {
-                        all_dirs.insert(parent.to_path_buf());
-                    }
-                }
-
-                let mut all_file_refs = Vec::with_capacity(16384);
-                let mut all_symlinks = Vec::new();
-                let mut files_valid = true;
-                for (loc, pkg_target, pack) in &loaded_packs {
-                    let mut last_parent: Option<PathBuf> = None;
-                    for entry in &pack.index.files {
-                        let clean_entry: std::borrow::Cow<'_, str> =
-                            if cfg!(windows) && entry.path.contains('/') {
-                                std::borrow::Cow::Owned(entry.path.replace('/', "\\"))
-                            } else {
-                                std::borrow::Cow::Borrowed(entry.path.as_str())
-                            };
-                        let full_path = pkg_target.join(clean_entry.as_ref());
-                        if entry.path.contains('/') {
-                            if let Some(parent) = full_path.parent() {
-                                if last_parent.as_deref() != Some(parent) {
-                                    let p = parent.to_path_buf();
-                                    all_dirs.insert(p.clone());
-                                    last_parent = Some(p);
-                                }
-                            }
-                        }
-                        if let Some(slice) = pack.get_entry_slice(entry) {
-                            let source_path = if block_cloning && entry.cas_verified {
-                                entry.cas_path.as_deref()
-                            } else {
-                                None
-                            };
-                            all_file_refs.push(rnpm_fs::MaterializeFileRef {
-                                path: full_path,
-                                data: slice,
-                                mode: entry.mode,
-                                package_id: Some(loc.as_str()),
-                                source_path,
-                                expected_sha256: entry.sha256.as_deref(),
-                                source_verified: block_cloning && entry.cas_verified,
-                            });
-                        } else {
-                            files_valid = false;
-                            break;
-                        }
-                    }
-                    for (link_rel, target_rel) in &pack.index.symlinks {
-                        all_symlinks.push((pkg_target.join(link_rel), pkg_target.join(target_rel)));
-                    }
-                }
-
-                if files_valid {
-                    let dir_refs: Vec<&Path> = all_dirs.iter().map(|p| p.as_path()).collect();
-                    if precreate_directories(dir_refs).is_ok()
-                        && materialize_warm_files(all_file_refs, &writer_cfg).is_ok()
-                    {
-                        rnpm_fs::materialize_package_links(&all_symlinks)
-                            .context("Failed to materialize cached package links")?;
-
-                        // Collect lifecycle scripts and cache in-memory manifests
-                        for (idx, (loc, pkg_target, pack)) in loaded_packs.iter().enumerate() {
-                            let node = &packages_to_download[idx].1;
-                            if let Some(slice) = pack.get_file_slice("package.json") {
-                                if is_top_level_nm_pkg(loc) {
-                                    checked_funding_pkgs
-                                        .insert(loc.clone(), bytes_has_funding_field(slice));
-                                }
-                                let has_gyp = pack
-                                    .index
-                                    .files
-                                    .iter()
-                                    .any(|e| e.path.eq_ignore_ascii_case("binding.gyp"))
-                                    || pack
-                                        .index
-                                        .symlinks
-                                        .iter()
-                                        .any(|s| s.0.eq_ignore_ascii_case("binding.gyp"));
-                                if let Ok(pkg_manifest) = Manifest::from_slice_readonly(slice) {
-                                    if !pkg_manifest.engines.is_empty()
-                                        || !slice.windows(9).any(|w| w == b"\"engines\"")
-                                    {
-                                        in_memory_manifests
-                                            .insert(loc.clone(), pkg_manifest.clone());
-                                    }
-                                    let pkg_is_registry = !node.flags.link
-                                        && node
-                                            .resolved
-                                            .as_deref()
-                                            .is_none_or(policy::is_registry_tarball);
-                                    let has_install_script =
-                                        pkg_manifest.scripts.contains_key("preinstall")
-                                            || pkg_manifest.scripts.contains_key("install")
-                                            || pkg_manifest.scripts.contains_key("postinstall");
-                                    if !has_gyp
-                                        && !manifest_has_warnable_scripts(
-                                            &pkg_manifest,
-                                            pkg_is_registry,
-                                        )
-                                    {
-                                        no_script_locations.insert(loc.clone());
-                                    }
-                                    if has_install_script {
-                                        lifecycle_nodes.push(LifecyclePackageNode {
-                                            package_path: loc.clone(),
-                                            disk_path: pkg_target.clone(),
-                                            manifest: pkg_manifest,
-                                            source: PackageSource::Registry,
-                                            dependencies: node
-                                                .dependencies
-                                                .keys()
-                                                .cloned()
-                                                .collect(),
-                                            optional: node.flags.optional,
-                                        });
-                                    }
-                                }
-                            }
-                            packages_installed += 1;
-                            cache_hits += 1;
-                            collector.record_cache_hit();
-                        }
-                        collector.record_phase(Phase::Materialize, t_mat.elapsed());
-                        used_fast_materialize = true;
-                    }
-                }
+            let mut missing_indices: Vec<usize> = miss_chunks
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .into_iter()
+                .flatten()
+                .collect();
+            missing_indices.sort_unstable();
+            missing_downloads.reserve(missing_indices.len());
+            for idx in missing_indices {
+                missing_downloads.push(packages_to_download[idx].clone());
             }
+        } else if !packages_to_download.is_empty() {
+            missing_downloads = packages_to_download.clone();
         }
 
-        let mut deferred_pack_tasks = AbortTasksOnDrop::new();
-        let run_pack_cancel = deferred_pack_tasks.cancel_flag();
-        if !used_fast_materialize {
+        let mut handled_case_removals: HashSet<String> = HashSet::new();
+        if !missing_downloads.is_empty() {
             let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
             // Pre-create only `node_modules`, `.bin`, and unique parent directories (e.g. `@scope`)
             // before spawning downloads so HTTP tarball fetches begin immediately instead of
@@ -6840,7 +6796,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let mut dirs_to_precreate = Vec::with_capacity(16);
             dirs_to_precreate.push(rnpm_fs::to_verbatim_path(&node_modules_dir));
             dirs_to_precreate.push(rnpm_fs::to_verbatim_path(&root_bin_dir));
-            for (loc, node) in &packages_to_download {
+            for (loc, node) in &missing_downloads {
                 if node.flags.optional {
                     continue;
                 }
@@ -6857,7 +6813,11 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let dir_refs: Vec<&Path> = dirs_to_precreate.iter().map(PathBuf::as_path).collect();
             let _ = precreate_directories(dir_refs);
 
-            let mut init_dirs = HashSet::with_capacity(dirs_to_precreate.len() + packages_to_download.len());
+            for (loc, _) in &missing_downloads {
+                extraction_guard.track_if_new(&loc_base_dir.join(loc));
+            }
+            let mut init_dirs =
+                HashSet::with_capacity(dirs_to_precreate.len() + missing_downloads.len());
             init_dirs.extend(dirs_to_precreate);
             let seen_dirs = Arc::new(std::sync::RwLock::new(init_dirs));
 
@@ -6886,7 +6846,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             .then(|| pack_sender.as_ref().cloned())
             .flatten();
 
-            for (loc, node) in &packages_to_download {
+            for (loc, node) in &missing_downloads {
                 // Optional packages write directly so a write failure stays
                 // theirs to skip rather than failing the whole install.
                 let file_sender = if node.flags.optional {
@@ -6909,6 +6869,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 let registry_client = self.registry_client().clone();
                 let project_dir = loc_base_dir.clone();
                 let project_dir_v = loc_base_dir_v.clone();
+                let nm_dir_for_worker = node_modules_dir.clone();
+                let bin_dir_for_worker = root_bin_dir.clone();
                 let worker_unlocked_packages = unlocked_packages.clone();
                 let offline = self.options.offline;
                 let worker_collector = collector.clone();
@@ -6921,6 +6883,19 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     .resolved
                     .as_deref()
                     .is_none_or(policy::is_registry_tarball);
+                let is_replace = deferred_replaces.remove(&loc);
+                let worker_tree_diff = tree_diff_opt.clone();
+                let colliding_removal = if cfg!(any(windows, target_os = "macos")) {
+                    deferred_removals
+                        .iter()
+                        .find(|(rem, _)| rem != &loc && rem.eq_ignore_ascii_case(&loc))
+                        .map(|(rem, _)| {
+                            handled_case_removals.insert(rem.clone());
+                            rem.clone()
+                        })
+                } else {
+                    None
+                };
                 let cleanup_token = extraction_guard.worker_token();
 
                 join_set.spawn(async move {
@@ -6930,11 +6905,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         .map_err(|e| anyhow!("{e}"))?;
 
                     let dest_dir = project_dir.join(&loc);
-                    if !(nm_clean_slate && loc.starts_with("node_modules/"))
-                        && rnpm_fs::is_junction(&dest_dir).unwrap_or(false)
-                    {
-                        let _ = rnpm_fs::remove_junction(&dest_dir);
-                    }
 
                     // Warm Pack Store fast path: if package pack already exists, materialize without downloading/parsing.
                     if let Some(ref integ_str) = node.integrity {
@@ -6950,12 +6920,25 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             let loc_clone = loc.clone();
                             let warm_sender = warm_file_sender.clone();
                             let mat_cleanup_token = Arc::clone(&cleanup_token);
+                            let mat_tree_diff = worker_tree_diff.clone();
                             let mat_res: std::result::Result<_, CacheError> = tokio::task::spawn_blocking(move || {
                                 let _hold_cleanup = mat_cleanup_token;
                                 let _mat_span =
                                     tracing::info_span!("materialize-pack", package = %loc_clone)
                                         .entered();
                                 if let Ok(Some(pack)) = ps_clone.get_package_pack(&integ_clone) {
+                                    if is_replace {
+                                        clean_stale_package_dir(
+                                            &dest_dir_clone,
+                                            &loc_clone,
+                                            mat_tree_diff.as_deref(),
+                                        );
+                                    } else if !(nm_clean_slate
+                                        && loc_clone.starts_with("node_modules/"))
+                                        && rnpm_fs::is_junction(&dest_dir_clone).unwrap_or(false)
+                                    {
+                                        let _ = rnpm_fs::remove_junction(&dest_dir_clone);
+                                    }
                                     let in_mem = pack.get_file_slice("package.json").and_then(|s| {
                                         Manifest::from_slice_readonly(s)
                                             .ok()
@@ -7133,10 +7116,37 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                                         .await
                                         .map_err(|e| anyhow!("{e}"))?;
                                     let pf_cleanup_token = Arc::clone(&cleanup_token);
+                                    let pf_dest_dir = dest_dir.clone();
+                                    let pf_tree_diff = worker_tree_diff.clone();
+                                    let pf_colliding = colliding_removal.clone();
+                                    let pf_proj_dir = project_dir.clone();
+                                    let pf_nm_dir = nm_dir_for_worker.clone();
+                                    let pf_bin_dir = bin_dir_for_worker.clone();
                                     tokio::task::spawn_blocking(move || {
                                         let _hold_cleanup = pf_cleanup_token;
                                         let _hold_cpu = _cpu_permit;
                                         let t_mat = std::time::Instant::now();
+                                        if let Some(ref rem_loc) = pf_colliding {
+                                            remove_validated_nm_package(
+                                                &pf_proj_dir,
+                                                &pf_nm_dir,
+                                                &pf_bin_dir,
+                                                rem_loc,
+                                                true,
+                                            );
+                                        }
+                                        if is_replace {
+                                            clean_stale_package_dir(
+                                                &pf_dest_dir,
+                                                &loc_for_mat,
+                                                pf_tree_diff.as_deref(),
+                                            );
+                                        } else if !(nm_clean_slate
+                                            && loc_for_mat.starts_with("node_modules/"))
+                                            && rnpm_fs::is_junction(&pf_dest_dir).unwrap_or(false)
+                                        {
+                                            let _ = rnpm_fs::remove_junction(&pf_dest_dir);
+                                        }
                                         let mut dir_buf: Vec<u16> = Vec::with_capacity(260);
                                         rnpm_fs::writer::create_dir_fast_buf(
                                             &pkg_target,
@@ -7470,6 +7480,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         let decode_collector = worker_collector.clone();
                         let root_v = project_dir_v.clone();
                         let decode_cleanup_token = Arc::clone(&cleanup_token);
+                        let decode_dest_dir = dest_dir.clone();
+                        let decode_tree_diff = worker_tree_diff.clone();
+                        let decode_colliding = colliding_removal.clone();
+                        let decode_proj_dir = project_dir.clone();
+                        let decode_nm_dir = nm_dir_for_worker.clone();
+                        let decode_bin_dir = bin_dir_for_worker.clone();
 
                         tokio::task::spawn_blocking(move || {
                             let _hold_cleanup = decode_cleanup_token;
@@ -7482,6 +7498,28 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                             )
                             .map_err(|e| anyhow!("{e}"))?;
                             decode_collector.record_phase(Phase::Inflate, t_inf.elapsed());
+
+                            if let Some(ref rem_loc) = decode_colliding {
+                                remove_validated_nm_package(
+                                    &decode_proj_dir,
+                                    &decode_nm_dir,
+                                    &decode_bin_dir,
+                                    rem_loc,
+                                    true,
+                                );
+                            }
+                            if is_replace {
+                                clean_stale_package_dir(
+                                    &decode_dest_dir,
+                                    &loc_for_decode,
+                                    decode_tree_diff.as_deref(),
+                                );
+                            } else if !(nm_clean_slate
+                                && loc_for_decode.starts_with("node_modules/"))
+                                && rnpm_fs::is_junction(&decode_dest_dir).unwrap_or(false)
+                            {
+                                let _ = rnpm_fs::remove_junction(&decode_dest_dir);
+                            }
 
                             let mut dir_buf: Vec<u16> = Vec::with_capacity(260);
                             rnpm_fs::writer::create_dir_fast_buf(&pkg_target, &mut dir_buf)
@@ -7731,7 +7769,6 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             }
 
             let mut all_pack_tasks = Vec::new();
-            let mut all_pending_symlinks = Vec::new();
             let mut first_err: Option<anyhow::Error> = None;
 
             while let Some(join_res) = join_set.join_next().await {
@@ -7803,7 +7840,314 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             if let Some(e) = first_err {
                 return Err(e);
             }
+        }
 
+        // All required downloads / verifications have succeeded: commit deferred removals now
+        // before materializing warm hits (safe for case-insensitive renames and atomic rollback).
+        if handled_case_removals.is_empty() {
+            apply_deferred_removals(&deferred_removals)?;
+        } else {
+            let remaining_removals: Vec<(String, bool)> = deferred_removals
+                .into_iter()
+                .filter(|(rel, _)| !handled_case_removals.contains(rel))
+                .collect();
+            apply_deferred_removals(&remaining_removals)?;
+        }
+
+        if !warm_hits.is_empty() {
+            let t_mat = std::time::Instant::now();
+            let mut parent_dirs = std::collections::BTreeSet::new();
+            parent_dirs.insert(node_modules_dir.clone());
+            for (_, loc, pkg_target, _) in &warm_hits {
+                if deferred_replaces.remove(loc.as_str()) {
+                    clean_stale_package_dir(pkg_target, loc, tree_diff_opt.as_deref());
+                } else if !(nm_clean_slate && loc.starts_with("node_modules/"))
+                    && (rnpm_fs::is_junction(pkg_target).unwrap_or(false)
+                        || std::fs::symlink_metadata(pkg_target)
+                            .is_ok_and(|m| rnpm_fs::is_reparse_or_symlink_meta(&m)))
+                {
+                    let _ = rnpm_fs::remove_junction(pkg_target);
+                }
+                extraction_guard.track_if_new(pkg_target);
+                if let Some(parent) = pkg_target.parent() {
+                    parent_dirs.insert(parent.to_path_buf());
+                }
+            }
+
+            if !block_cloning {
+                let dir_refs: Vec<&Path> = parent_dirs.iter().map(PathBuf::as_path).collect();
+                precreate_directories(dir_refs)
+                    .map_err(|e| anyhow!("Failed to precreate warm directories: {e}"))?;
+
+                let loc_base_dir_v = rnpm_fs::to_verbatim_path(&loc_base_dir);
+                let workers = (warm_hits.len() / 8).clamp(2, 16).min(warm_hits.len().max(1));
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let warm_slice = &warm_hits[..];
+                let first_write_err: std::sync::Mutex<Option<String>> =
+                    std::sync::Mutex::new(None);
+                let symlink_chunks: std::sync::Mutex<Vec<Vec<(PathBuf, PathBuf)>>> =
+                    std::sync::Mutex::new(Vec::with_capacity(workers));
+
+                rnpm_fs::run_parallel(workers, &|| {
+                    let mut wide_buf: Vec<u16> = Vec::with_capacity(260);
+                    let mut dir_buf: Vec<u16> = Vec::with_capacity(260);
+                    let mut local_links = Vec::new();
+                    loop {
+                        if first_write_err
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some()
+                        {
+                            break;
+                        }
+                        let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pos >= warm_slice.len() {
+                            break;
+                        }
+                        let (_, loc, pkg_target, pack) = &warm_slice[pos];
+                        let loc_clean: std::borrow::Cow<'_, str> =
+                            if cfg!(windows) && loc.contains('/') {
+                                std::borrow::Cow::Owned(loc.replace('/', "\\"))
+                            } else {
+                                std::borrow::Cow::Borrowed(loc.as_str())
+                            };
+                        let pkg_target_v = loc_base_dir_v.join(loc_clean.as_ref());
+                        if let Err(e) =
+                            rnpm_fs::writer::create_dir_fast_buf(&pkg_target_v, &mut dir_buf)
+                        {
+                            let mut err_guard =
+                                first_write_err.lock().unwrap_or_else(|e| e.into_inner());
+                            if err_guard.is_none() {
+                                *err_guard = Some(format!(
+                                    "Failed to create warm directory '{}': {e}",
+                                    pkg_target_v.display()
+                                ));
+                            }
+                            break;
+                        }
+                        let mut last_parent: Option<PathBuf> = None;
+                        for entry in &pack.index.files {
+                            let clean_entry: std::borrow::Cow<'_, str> =
+                                if cfg!(windows) && entry.path.contains('/') {
+                                    std::borrow::Cow::Owned(entry.path.replace('/', "\\"))
+                                } else {
+                                    std::borrow::Cow::Borrowed(entry.path.as_str())
+                                };
+                            let full_path = pkg_target_v.join(clean_entry.as_ref());
+                            if entry.path.contains('/') {
+                                if let Some(parent) = full_path.parent() {
+                                    if last_parent.as_deref() != Some(parent) {
+                                        if let Err(e) =
+                                            rnpm_fs::writer::create_dir_fast_buf(parent, &mut dir_buf)
+                                        {
+                                            let mut err_guard = first_write_err
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if err_guard.is_none() {
+                                                *err_guard = Some(format!(
+                                                    "Failed to create warm subdirectory '{}': {e}",
+                                                    parent.display()
+                                                ));
+                                            }
+                                            return;
+                                        }
+                                        last_parent = Some(parent.to_path_buf());
+                                    }
+                                }
+                            }
+                            let Some(slice) = pack.get_entry_slice(entry) else {
+                                let mut err_guard =
+                                    first_write_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if err_guard.is_none() {
+                                    *err_guard = Some(format!(
+                                        "Corrupt warm pack slice for {loc}/{}",
+                                        entry.path
+                                    ));
+                                }
+                                return;
+                            };
+                            if let Err(e) = rnpm_fs::writer::write_file_fast_buf(
+                                &full_path,
+                                slice,
+                                entry.mode,
+                                64 * 1024,
+                                &mut wide_buf,
+                                false,
+                            ) {
+                                let mut err_guard =
+                                    first_write_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if err_guard.is_none() {
+                                    *err_guard = Some(format!(
+                                        "Failed to write warm file '{}': {e}",
+                                        full_path.display()
+                                    ));
+                                }
+                                return;
+                            }
+                        }
+                        for (link_rel, target_rel) in &pack.index.symlinks {
+                            let clean_link: std::borrow::Cow<'_, str> =
+                                if cfg!(windows) && link_rel.contains('/') {
+                                    std::borrow::Cow::Owned(link_rel.replace('/', "\\"))
+                                } else {
+                                    std::borrow::Cow::Borrowed(link_rel.as_str())
+                                };
+                            let clean_target: std::borrow::Cow<'_, str> =
+                                if cfg!(windows) && target_rel.contains('/') {
+                                    std::borrow::Cow::Owned(target_rel.replace('/', "\\"))
+                                } else {
+                                    std::borrow::Cow::Borrowed(target_rel.as_str())
+                                };
+                            local_links.push((
+                                pkg_target.join(clean_link.as_ref()),
+                                pkg_target.join(clean_target.as_ref()),
+                            ));
+                        }
+                    }
+                    if !local_links.is_empty() {
+                        symlink_chunks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(local_links);
+                    }
+                });
+
+                if let Some(msg) = first_write_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(anyhow!("{msg}"));
+                }
+                for chunk in symlink_chunks.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    all_pending_symlinks.extend(chunk);
+                }
+            } else {
+                let mut all_dirs = parent_dirs;
+                let mut all_file_refs = Vec::with_capacity(warm_hits.len() * 16);
+                for (_, loc, pkg_target, pack) in &warm_hits {
+                    all_dirs.insert(pkg_target.clone());
+                    let mut last_parent: Option<PathBuf> = None;
+                    for entry in &pack.index.files {
+                        let clean_entry: std::borrow::Cow<'_, str> =
+                            if cfg!(windows) && entry.path.contains('/') {
+                                std::borrow::Cow::Owned(entry.path.replace('/', "\\"))
+                            } else {
+                                std::borrow::Cow::Borrowed(entry.path.as_str())
+                            };
+                        let full_path = pkg_target.join(clean_entry.as_ref());
+                        if entry.path.contains('/') {
+                            if let Some(parent) = full_path.parent() {
+                                if last_parent.as_deref() != Some(parent) {
+                                    let p = parent.to_path_buf();
+                                    all_dirs.insert(p.clone());
+                                    last_parent = Some(p);
+                                }
+                            }
+                        }
+                        let Some(slice) = pack.get_entry_slice(entry) else {
+                            return Err(anyhow!("Corrupt warm pack slice for {loc}/{}", entry.path));
+                        };
+                        let source_path = if entry.cas_verified {
+                            entry.cas_path.as_deref()
+                        } else {
+                            None
+                        };
+                        all_file_refs.push(rnpm_fs::MaterializeFileRef {
+                            path: full_path,
+                            data: slice,
+                            mode: entry.mode,
+                            package_id: Some(loc.as_str()),
+                            source_path,
+                            expected_sha256: entry.sha256.as_deref(),
+                            source_verified: entry.cas_verified,
+                        });
+                    }
+                    for (link_rel, target_rel) in &pack.index.symlinks {
+                        let clean_link: std::borrow::Cow<'_, str> =
+                            if cfg!(windows) && link_rel.contains('/') {
+                                std::borrow::Cow::Owned(link_rel.replace('/', "\\"))
+                            } else {
+                                std::borrow::Cow::Borrowed(link_rel.as_str())
+                            };
+                        let clean_target: std::borrow::Cow<'_, str> =
+                            if cfg!(windows) && target_rel.contains('/') {
+                                std::borrow::Cow::Owned(target_rel.replace('/', "\\"))
+                            } else {
+                                std::borrow::Cow::Borrowed(target_rel.as_str())
+                            };
+                        all_pending_symlinks.push((
+                            pkg_target.join(clean_link.as_ref()),
+                            pkg_target.join(clean_target.as_ref()),
+                        ));
+                    }
+                }
+                let dir_refs: Vec<&Path> = all_dirs.iter().map(PathBuf::as_path).collect();
+                precreate_directories(dir_refs)
+                    .map_err(|e| anyhow!("Failed to precreate warm directories: {e}"))?;
+                materialize_warm_files(all_file_refs, &writer_cfg)
+                    .map_err(|e| anyhow!("Failed to materialize warm package files: {e}"))?;
+            }
+
+            for (idx, loc, pkg_target, pack) in &warm_hits {
+                let node = &packages_to_download[*idx].1;
+                if let Some(slice) = pack.get_file_slice("package.json") {
+                    if is_top_level_nm_pkg(loc) {
+                        checked_funding_pkgs
+                            .insert(loc.clone(), bytes_has_funding_field(slice));
+                    }
+                    let has_gyp = pack
+                        .index
+                        .files
+                        .iter()
+                        .any(|e| e.path.eq_ignore_ascii_case("binding.gyp"))
+                        || pack
+                            .index
+                            .symlinks
+                            .iter()
+                            .any(|s| s.0.eq_ignore_ascii_case("binding.gyp"));
+                    if let Ok(pkg_manifest) = Manifest::from_slice_readonly(slice) {
+                        if !pkg_manifest.engines.is_empty()
+                            || !slice.windows(9).any(|w| w == b"\"engines\"")
+                        {
+                            in_memory_manifests.insert(loc.clone(), pkg_manifest.clone());
+                        }
+                        let pkg_is_registry = !node.flags.link
+                            && node
+                                .resolved
+                                .as_deref()
+                                .is_none_or(policy::is_registry_tarball);
+                        let has_install_script = pkg_manifest.scripts.contains_key("preinstall")
+                            || pkg_manifest.scripts.contains_key("install")
+                            || pkg_manifest.scripts.contains_key("postinstall");
+                        if !has_gyp
+                            && !manifest_has_warnable_scripts(&pkg_manifest, pkg_is_registry)
+                        {
+                            no_script_locations.insert(loc.clone());
+                        }
+                        if has_install_script {
+                            lifecycle_nodes.push(LifecyclePackageNode {
+                                package_path: loc.clone(),
+                                disk_path: pkg_target.clone(),
+                                manifest: pkg_manifest,
+                                source: PackageSource::Registry,
+                                dependencies: node.dependencies.keys().cloned().collect(),
+                                optional: node.flags.optional,
+                            });
+                        }
+                    }
+                }
+                packages_installed += 1;
+                cache_hits += 1;
+                collector.record_cache_hit();
+            }
+            collector.record_phase(Phase::Materialize, t_mat.elapsed());
+            warm_packs_keepalive = warm_hits
+                .into_iter()
+                .map(|(_, loc, pkg_target, pack)| (loc, pkg_target, pack))
+                .collect();
+            if missing_downloads.is_empty() {
+                used_fast_materialize = true;
+            }
+        }
+
+        if !all_pending_symlinks.is_empty() {
             rnpm_fs::materialize_package_links(&all_pending_symlinks)
                 .context("Failed to materialize package links")?;
         }
@@ -7895,7 +8239,32 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 }
             }
 
-            link_tree_bins(
+            let warm_pack_map: HashMap<&str, &rnpm_cache::PackagePack> = warm_packs_keepalive
+                .iter()
+                .map(|(loc, _, pack)| (loc.as_str(), pack.as_ref()))
+                .collect();
+            let mut bin_headers: HashMap<(String, String), &[u8]> =
+                HashMap::with_capacity(if warm_pack_map.is_empty() { 0 } else { known_bins.len() * 2 });
+            if !warm_pack_map.is_empty() {
+                for (loc, entries) in &known_bins {
+                    if let Some(pack) = warm_pack_map.get(loc.as_str()) {
+                        for (_, script_rel) in entries {
+                            let norm_rel = crate::link::norm_bin_rel(script_rel);
+                            if let Some(slice) = pack
+                                .get_file_slice(&norm_rel)
+                                .or_else(|| pack.get_file_slice(script_rel))
+                            {
+                                bin_headers.insert(
+                                    (loc.clone(), norm_rel),
+                                    &slice[..slice.len().min(512)],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            link_tree_bins_with_headers(
                 tree_packages,
                 Some(&known_bins),
                 &loc_base_dir,
@@ -7904,6 +8273,7 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 false,
                 Some(&collector),
                 self.options.force,
+                (!bin_headers.is_empty()).then_some(&bin_headers),
             )?;
         } else {
             remove_all_bin_dirs(&node_modules_dir);
@@ -8548,9 +8918,12 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         collector.record_phase(Phase::Metadata, metadata_start.elapsed());
 
         // npm ci removes node_modules first, so every placed node is added.
+        let mut prevalidated_hidden: Option<LockfileV3> = None;
         let mut reify_report = (!self.options.is_global).then(|| {
+            let actual_owned;
             let actual = if from_scratch && !self.options.dry_run {
-                BTreeMap::new()
+                actual_owned = BTreeMap::new();
+                &actual_owned
             } else {
                 let nm_path = self.options.project_dir.join("node_modules");
                 let nm_is_link = !self.options.dry_run
@@ -8560,23 +8933,26 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 if nm_is_link
                     || (!nm_path.exists() && !rnpm_fs::is_junction(&nm_path).unwrap_or(false))
                 {
-                    BTreeMap::new()
+                    actual_owned = BTreeMap::new();
+                    &actual_owned
                 } else if let Some((hidden, _)) =
                     crate::fast_path::validate_hidden_lockfile_loaded(
                         &self.options.project_dir,
                         Some(&self.options),
                     )
                 {
-                    hidden.packages
+                    prevalidated_hidden = Some(hidden);
+                    &prevalidated_hidden.as_ref().expect("just assigned").packages
                 } else {
-                    reify_report::load_actual(
+                    actual_owned = reify_report::load_actual(
                         &self.options.project_dir,
                         false,
                         Some(&lockfile.packages),
-                    )
+                    );
+                    &actual_owned
                 }
             };
-            reify_report_for(&self.options, &lockfile, &actual, None, None)
+            reify_report_for(&self.options, &lockfile, actual, None, None)
         });
         if let Some(report) = &mut reify_report {
             if !self.options.legacy_peer_deps
@@ -8679,24 +9055,28 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         } else if self.options.install_strategy != InstallStrategy::Linked
             && !nm_initially_absent
         {
-            let hidden_path = self.options.project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
-            let hidden_mtime_ok = std::fs::symlink_metadata(&hidden_path)
-                .ok()
-                .and_then(|hm| hm.modified().ok())
-                .is_some_and(|hm| {
-                    std::fs::symlink_metadata(&node_modules_dir)
-                        .ok()
-                        .and_then(|nm| nm.modified().ok())
-                        .is_none_or(|nm| nm <= hm)
-                });
-            let loaded_hidden_for_inc = if hidden_mtime_ok {
-                LockfileV3::load_from_file_readonly(&hidden_path)
-                    .ok()
-                    .filter(|hidden| {
-                        hidden_lockfile_covers_top_level_disk_dirs(&node_modules_dir, hidden)
-                    })
+            let loaded_hidden_for_inc = if let Some(hidden) = prevalidated_hidden.take() {
+                Some(hidden)
             } else {
-                None
+                let hidden_path = self.options.project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+                let hidden_mtime_ok = std::fs::symlink_metadata(&hidden_path)
+                    .ok()
+                    .and_then(|hm| hm.modified().ok())
+                    .is_some_and(|hm| {
+                        std::fs::symlink_metadata(&node_modules_dir)
+                            .ok()
+                            .and_then(|nm| nm.modified().ok())
+                            .is_none_or(|nm| nm <= hm)
+                    });
+                if hidden_mtime_ok {
+                    LockfileV3::load_from_file_readonly(&hidden_path)
+                        .ok()
+                        .filter(|hidden| {
+                            hidden_lockfile_covers_top_level_disk_dirs(&node_modules_dir, hidden)
+                        })
+                } else {
+                    None
+                }
             };
             let hidden_matches_disk = loaded_hidden_for_inc.is_some();
             // Do not backfill `resolved`/`integrity` from `lockfile.packages` when the
@@ -10021,8 +10401,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                 join_set.spawn(async move {
                     let _active_permit = Arc::clone(&active_sem).acquire_owned().await.map_err(|e| anyhow!("{e}"))?;
 
-                    let (bytes, was_hit, to_cache) = if resolved_url.starts_with("file:") {
-                        let file_path = resolved_url.strip_prefix("file:").unwrap().trim();
+                    let (bytes, was_hit, to_cache) = if let Some(stripped) = resolved_url.strip_prefix("file:") {
+                        let file_path = stripped.trim();
                         if file_path.contains('\0') {
                             return Err(anyhow!(
                                 "Resolved file URL contains null bytes: {resolved_url}"
@@ -10783,6 +11163,30 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let ready_to_commit_live =
             all_direct_materialized || remaining_to_materialize.is_empty() || warm_packs_verified;
         if ready_to_commit_live {
+            for (_, target_dir, pkg_key) in &pending_links {
+                if !target_dir.exists() {
+                    return Err(anyhow!(
+                        "Cannot link workspace/local package '{pkg_key}': target directory '{}' does not exist",
+                        target_dir.display()
+                    ));
+                }
+            }
+            for (src, _, _) in &pending_packed_dirs {
+                if !src.is_dir() {
+                    return Err(anyhow!(
+                        "Cannot copy local directory dependency: '{}' does not exist",
+                        src.display()
+                    ));
+                }
+            }
+            for (checkout_dir, _, pkg_key, is_opt, _) in &pending_git_materializations {
+                if !*is_opt && !checkout_dir.is_dir() {
+                    return Err(anyhow!(
+                        "Cannot materialize git dependency '{pkg_key}': checkout '{}' does not exist",
+                        checkout_dir.display()
+                    ));
+                }
+            }
             for rel_dir in &deferred_incremental_removals {
                 remove_validated_nm_package(
                     &loc_base_dir,
@@ -11085,21 +11489,25 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         if save_hidden_needed {
                             let t_lock = std::time::Instant::now();
                             if self.options.omit_dev || self.options.omit_optional || self.options.omit_peer {
-                                let _ = lockfile_ref.save_hidden_with_filter(
-                                    project_dir_ref,
-                                    true,
-                                    |key, info| {
-                                        key.is_empty()
-                                            || !lockfile_entry_omitted(
-                                                &self.options,
-                                                lockfile_ref,
-                                                key,
-                                                info,
-                                            )
-                                    },
-                                );
+                                lockfile_ref
+                                    .save_hidden_with_filter(
+                                        project_dir_ref,
+                                        true,
+                                        |key, info| {
+                                            key.is_empty()
+                                                || !lockfile_entry_omitted(
+                                                    &self.options,
+                                                    lockfile_ref,
+                                                    key,
+                                                    info,
+                                                )
+                                        },
+                                    )
+                                    .context("Failed to write hidden lockfile node_modules/.package-lock.json")?;
                             } else {
-                                let _ = lockfile_ref.save_hidden(project_dir_ref);
+                                lockfile_ref
+                                    .save_hidden(project_dir_ref)
+                                    .context("Failed to write hidden lockfile node_modules/.package-lock.json")?;
                             }
                             collector.record_phase(Phase::Lockfile, t_lock.elapsed());
                         }
@@ -11320,8 +11728,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     }
 
                     // 2. Local archive or registry download
-                    let (bytes, was_hit) = if resolved_url.starts_with("file:") {
-                        let file_path = resolved_url.strip_prefix("file:").unwrap().trim();
+                    let (bytes, was_hit) = if let Some(stripped) = resolved_url.strip_prefix("file:") {
+                        let file_path = stripped.trim();
                         if file_path.contains('\0') {
                             return Err(anyhow!(
                                 "Resolved file URL contains null bytes: {resolved_url}"
@@ -12855,7 +13263,14 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                         ));
                     }
                     matching.sort_by(|a, b| a.0.cmp(&b.0));
-                    matching.last().unwrap().1.clone()
+                    let Some((_, best)) = matching.last() else {
+                        return Err(anyhow!(
+                            "No matching version found for {}@{}",
+                            lookup_name,
+                            range
+                        ));
+                    };
+                    best.clone()
                 }
             }
             _ => {
@@ -13238,8 +13653,8 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             ));
         }
 
-        let manifest =
-            Manifest::from_file(&manifest_path).context("Failed to parse project package.json")?;
+        let manifest = Manifest::from_file_readonly(&manifest_path)
+            .context("Failed to parse project package.json")?;
 
         let lockfile_path = project_lockfile_path(&self.options.project_dir);
         let existing_lockfile_opt = if lockfile_path.exists() {
@@ -13295,7 +13710,15 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
         let install_summary = self.install().await?;
 
         // Compare old lockfile with newly written lockfile to construct UpdateSummary
-        let new_lockfile = LockfileV3::load_from_file_readonly(&install_summary.lockfile_path)?;
+        let new_lockfile_owned;
+        let new_lockfile = match self.last_lockfile() {
+            Some(lf) => lf,
+            None => {
+                new_lockfile_owned =
+                    LockfileV3::load_from_file_readonly(&install_summary.lockfile_path)?;
+                &new_lockfile_owned
+            }
+        };
         let mut updated_packages = Vec::new();
         let mut old_versions = HashMap::new();
         let mut new_versions = HashMap::new();
@@ -13832,7 +14255,9 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
                     .packages
                     .retain(|k, _| k != &pkg_key && !k.starts_with(&nested_prefix));
             }
-            let _ = lockfile.save_hidden(&loc_base_dir);
+            lockfile
+                .save_hidden(&loc_base_dir)
+                .context("Failed to update hidden lockfile node_modules/.package-lock.json")?;
         }
 
         // Clean up .bin if empty
@@ -13937,23 +14362,64 @@ pub struct UninstallSummary {
 ///
 /// If `dest_dir` is an NTFS junction or symlink (e.g. leftover from `--install-strategy=linked`),
 /// it is unlinked/removed immediately to prevent writing through into the linked store.
-fn clean_stale_package_dir(dest_dir: &Path, loc: &str, tree_diff_opt: Option<&TreeDiff>) {
-    if rnpm_fs::is_junction(dest_dir).unwrap_or(false) {
-        let _ = rnpm_fs::remove_junction(dest_dir);
+fn remove_stale_entry_path(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if rnpm_fs::is_reparse_or_symlink_meta(&meta) || rnpm_fs::is_junction(path).unwrap_or(false) {
+        #[cfg(windows)]
+        {
+            if rnpm_fs::remove_junction(path).is_err() && std::fs::remove_dir(path).is_err() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(path);
+        }
         return;
     }
-    if !dest_dir.is_dir() {
+    if meta.is_dir() {
+        let _ = rnpm_fs::remove_dir_all_safe(path);
+    } else {
+        #[cfg(windows)]
+        {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn clean_stale_package_dir(dest_dir: &Path, loc: &str, tree_diff_opt: Option<&TreeDiff>) {
+    let Ok(meta) = std::fs::symlink_metadata(dest_dir) else {
+        return;
+    };
+    if rnpm_fs::is_reparse_or_symlink_meta(&meta)
+        || rnpm_fs::is_junction(dest_dir).unwrap_or(false)
+        || !meta.is_dir()
+    {
+        remove_stale_entry_path(dest_dir);
         return;
     }
 
     let nested_nm = dest_dir.join("node_modules");
-    if nested_nm.is_dir() {
+    let nested_nm_is_real_dir = std::fs::symlink_metadata(&nested_nm)
+        .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m));
+    if nested_nm_is_real_dir {
         if let Ok(entries) = std::fs::read_dir(&nested_nm) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 let sub_path = entry.path();
-                if name_str.starts_with('@') && sub_path.is_dir() {
+                if name_str.starts_with('@')
+                    && std::fs::symlink_metadata(&sub_path)
+                        .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m))
+                {
                     // Scoped package directory
                     if let Ok(scoped_entries) = std::fs::read_dir(&sub_path) {
                         for scoped_entry in scoped_entries.flatten() {
@@ -13966,12 +14432,7 @@ fn clean_stale_package_dir(dest_dir: &Path, loc: &str, tree_diff_opt: Option<&Tr
                                 .map(|action| action.is_unchanged())
                                 .unwrap_or(false);
                             if !is_unchanged {
-                                let child_path = scoped_entry.path();
-                                if rnpm_fs::is_junction(&child_path).unwrap_or(false) {
-                                    let _ = rnpm_fs::remove_junction(&child_path);
-                                } else {
-                                    let _ = rnpm_fs::remove_dir_all_safe(&child_path);
-                                }
+                                remove_stale_entry_path(&scoped_entry.path());
                             }
                         }
                     }
@@ -13987,11 +14448,7 @@ fn clean_stale_package_dir(dest_dir: &Path, loc: &str, tree_diff_opt: Option<&Tr
                         .map(|action| action.is_unchanged())
                         .unwrap_or(false);
                     if !is_unchanged {
-                        if rnpm_fs::is_junction(&sub_path).unwrap_or(false) {
-                            let _ = rnpm_fs::remove_junction(&sub_path);
-                        } else {
-                            let _ = rnpm_fs::remove_dir_all_safe(&sub_path);
-                        }
+                        remove_stale_entry_path(&sub_path);
                     }
                 }
             }
@@ -14001,30 +14458,14 @@ fn clean_stale_package_dir(dest_dir: &Path, loc: &str, tree_diff_opt: Option<&Tr
     // Remove all non-node_modules files and directories in dest_dir
     if let Ok(entries) = std::fs::read_dir(dest_dir) {
         for entry in entries.flatten() {
-            if entry.file_name() == "node_modules" {
+            if nested_nm_is_real_dir && entry.file_name() == "node_modules" {
                 continue;
             }
-            let path = entry.path();
-            if rnpm_fs::is_junction(&path).unwrap_or(false) {
-                let _ = rnpm_fs::remove_junction(&path);
-            } else if path.is_dir() {
-                let _ = rnpm_fs::remove_dir_all_safe(&path);
-            } else {
-                #[cfg(windows)]
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    let mut perms = meta.permissions();
-                    if perms.readonly() {
-                        #[allow(clippy::permissions_set_readonly_false)]
-                        perms.set_readonly(false);
-                        let _ = std::fs::set_permissions(&path, perms);
-                    }
-                }
-                let _ = std::fs::remove_file(&path);
-            }
+            remove_stale_entry_path(&entry.path());
         }
     }
 
-    if nested_nm.is_dir() {
+    if nested_nm_is_real_dir {
         clean_empty_bin_dirs(&nested_nm);
         if let Ok(mut remaining) = std::fs::read_dir(&nested_nm) {
             if remaining.next().is_none() {
