@@ -8,7 +8,8 @@
 #![allow(clippy::upper_case_acronyms, clippy::not_unsafe_ptr_arg_deref)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 #[cfg(windows)]
 pub type RawFileHandle = *mut std::ffi::c_void;
@@ -742,40 +743,37 @@ pub fn clone_file_from_pack(
         .chain(Some(0))
         .collect();
 
-    let mut dst_handle = unsafe {
-        CreateFileW(
-            path_wide.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ,
-            std::ptr::null_mut(),
-            CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        )
-    };
-
-    if dst_handle == INVALID_HANDLE_VALUE {
+    let mut dst_handle = INVALID_HANDLE_VALUE;
+    for attempt in 1..=6 {
+        dst_handle = unsafe {
+            CreateFileW(
+                path_wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ,
+                std::ptr::null_mut(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if dst_handle != INVALID_HANDLE_VALUE {
+            break;
+        }
         let err = unsafe { GetLastError() };
         if err == ERROR_ACCESS_DENIED {
             unsafe {
                 SetFileAttributesW(path_wide.as_ptr(), FILE_ATTRIBUTE_NORMAL);
             }
-            dst_handle = unsafe {
-                CreateFileW(
-                    path_wide.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ,
-                    std::ptr::null_mut(),
-                    CREATE_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL,
-                    std::ptr::null_mut(),
-                )
-            };
         }
-        if dst_handle == INVALID_HANDLE_VALUE {
-            let final_err = unsafe { GetLastError() };
-            return Err(std::io::Error::from_raw_os_error(final_err as i32));
+        if attempt >= 6 || !crate::atomic::is_transient_lock_code(err) {
+            return Err(std::io::Error::from_raw_os_error(err as i32));
         }
+        crate::atomic::retry_sleep_bounded(attempt, 2, 40);
+    }
+
+    if dst_handle == INVALID_HANDLE_VALUE {
+        let final_err = unsafe { GetLastError() };
+        return Err(std::io::Error::from_raw_os_error(final_err as i32));
     }
 
     struct HandleGuard(*mut std::ffi::c_void);
@@ -914,9 +912,11 @@ pub fn materialize_pack_entries(
     writer_config: Option<&crate::writer::ParallelWriterConfig>,
 ) -> Result<crate::tarball::ExtractionSummary, crate::error::FsError> {
     let start_time = std::time::Instant::now();
+    let verbatim_dest = crate::path::to_verbatim_path(dest_dir);
     let clean_target_dir = path_clean::clean(dest_dir);
 
     // Security check: validate entry paths and ensure strict containment
+    let mut full_paths: Vec<PathBuf> = Vec::with_capacity(entries.len());
     for entry in entries {
         let p = Path::new(entry.path);
         crate::tarball::validate_entry_path(p)?;
@@ -926,18 +926,18 @@ pub fn materialize_pack_entries(
                 path: PathBuf::from(entry.path),
             });
         }
+        full_paths.push(verbatim_dest.join(entry.path));
     }
 
     // 1. Precreate directories breadth-first
-    let mut dirs = std::collections::HashSet::with_capacity(entries.len() / 2 + 1);
-    dirs.insert(dest_dir.to_path_buf());
-    for entry in entries {
-        let full_path = dest_dir.join(entry.path);
+    let mut dirs = crate::fast_hash::fx_set(entries.len() / 2 + 1);
+    dirs.insert(verbatim_dest.as_path());
+    for full_path in &full_paths {
         if let Some(parent) = full_path.parent() {
-            dirs.insert(parent.to_path_buf());
+            dirs.insert(parent);
         }
     }
-    let dir_refs: Vec<&Path> = dirs.iter().map(|p| p.as_path()).collect();
+    let dir_refs: Vec<&Path> = dirs.into_iter().collect();
     crate::writer::precreate_directories(dir_refs).map_err(crate::error::FsError::Io)?;
 
     let default_cfg = crate::writer::ParallelWriterConfig::default();
@@ -970,70 +970,84 @@ pub fn materialize_pack_entries(
         total_uncompressed_bytes += entry.size;
     }
 
-    let num_threads = cfg.worker_threads.clamp(1, 32).min(entries.len());
+    #[cfg(windows)]
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, 8))
+        .unwrap_or(6);
+    #[cfg(not(windows))]
+    let max_threads = 32usize;
+
+    let requested = if cfg.worker_threads == 0 {
+        max_threads
+    } else {
+        cfg.worker_threads
+    };
+    let num_threads = requested.clamp(1, max_threads).min(entries.len());
+
     if num_threads > 1 && entries.len() > 1 {
-        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let cursor = AtomicUsize::new(0);
         let chunk = (entries.len() / (num_threads * 4)).clamp(1, 16);
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(num_threads);
-            for _ in 0..num_threads {
-                handles.push(scope.spawn(|| -> Result<(), crate::error::FsError> {
-                    let mut wide_buf = Vec::with_capacity(260);
-                    loop {
-                        let start = cursor.fetch_add(chunk, Ordering::Relaxed);
-                        if start >= entries.len() {
-                            break;
-                        }
-                        let end = (start + chunk).min(entries.len());
-                        for entry in &entries[start..end] {
-                            let full_path = dest_dir.join(entry.path);
+        let has_err = AtomicBool::new(false);
+        let first_err: Mutex<Option<crate::error::FsError>> = Mutex::new(None);
 
-                            #[cfg(windows)]
-                            let src_h = raw_handle.map(|h| h as RawFileHandle);
-                            #[cfg(not(windows))]
-                            let src_h = None;
+        crate::pool::run_parallel(num_threads, &|| {
+            let mut wide_buf = Vec::with_capacity(260);
+            loop {
+                if has_err.load(Ordering::Relaxed) {
+                    break;
+                }
+                let start = cursor.fetch_add(chunk, Ordering::Relaxed);
+                if start >= entries.len() {
+                    break;
+                }
+                let end = (start + chunk).min(entries.len());
+                for (entry, full_path) in entries[start..end].iter().zip(&full_paths[start..end]) {
+                    #[cfg(windows)]
+                    let src_h = raw_handle.map(|h| h as RawFileHandle);
+                    #[cfg(not(windows))]
+                    let src_h = None;
 
-                            if src_h.is_none() {
-                                crate::writer::write_file_fast_buf(
-                                    &full_path,
-                                    entry.data,
-                                    entry.mode,
-                                    prealloc_thresh,
-                                    &mut wide_buf,
-                                    true,
-                                )
-                                .map_err(crate::error::FsError::Io)?;
-                            } else {
-                                clone_or_write_pack_file(
-                                    src_h,
-                                    &full_path,
-                                    entry.data,
-                                    entry.offset,
-                                    entry.size,
-                                    entry.mode,
-                                    prealloc_thresh,
-                                )
-                                .map_err(crate::error::FsError::Io)?;
-                            }
+                    let res = if src_h.is_none() {
+                        crate::writer::write_file_fast_buf(
+                            full_path,
+                            entry.data,
+                            entry.mode,
+                            prealloc_thresh,
+                            &mut wide_buf,
+                            true,
+                        )
+                        .map_err(crate::error::FsError::Io)
+                    } else {
+                        clone_or_write_pack_file(
+                            src_h,
+                            full_path,
+                            entry.data,
+                            entry.offset,
+                            entry.size,
+                            entry.mode,
+                            prealloc_thresh,
+                        )
+                        .map(|_| ())
+                        .map_err(crate::error::FsError::Io)
+                    };
+                    if let Err(e) = res {
+                        has_err.store(true, Ordering::Relaxed);
+                        let mut guard = first_err.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(e);
                         }
+                        return;
                     }
-                    Ok(())
-                }));
+                }
             }
-            for handle in handles {
-                handle.join().map_err(|_| {
-                    crate::error::FsError::Io(std::io::Error::other(
-                        "Pack materialization thread panicked",
-                    ))
-                })??;
-            }
-            Ok::<(), crate::error::FsError>(())
-        })?;
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(err);
+        }
     } else {
         let mut wide_buf = Vec::with_capacity(260);
-        for entry in entries {
-            let full_path = dest_dir.join(entry.path);
-
+        for (entry, full_path) in entries.iter().zip(&full_paths) {
             #[cfg(windows)]
             let src_h = raw_handle.map(|h| h as RawFileHandle);
             #[cfg(not(windows))]
@@ -1041,7 +1055,7 @@ pub fn materialize_pack_entries(
 
             if src_h.is_none() {
                 crate::writer::write_file_fast_buf(
-                    &full_path,
+                    full_path,
                     entry.data,
                     entry.mode,
                     prealloc_thresh,
@@ -1052,7 +1066,7 @@ pub fn materialize_pack_entries(
             } else {
                 clone_or_write_pack_file(
                     src_h,
-                    &full_path,
+                    full_path,
                     entry.data,
                     entry.offset,
                     entry.size,
