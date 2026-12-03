@@ -5629,13 +5629,6 @@ async fn run_audit_fix(
     let config = rnpm_config::Config::load(Some(project_dir)).unwrap_or_default();
     if initial_vulns == 0 {
         let parsed_lock = rnpm_lockfile::load_and_migrate(&lock_path).ok();
-        let (post_report, _) = audit::build_audit_report_with_config_and_lockfile(
-            project_dir,
-            registry.clone(),
-            Some(&config),
-            parsed_lock.as_ref(),
-        )
-        .await?;
         let inventory = if let Some(ref lockfile) = parsed_lock {
             lockfile.packages.keys().filter(|k| !k.is_empty()).count() + 1
         } else {
@@ -5660,13 +5653,13 @@ async fn run_audit_fix(
             reify_output::print(
                 project_dir,
                 &report,
-                Some(&post_report),
+                Some(&initial_report),
                 funding,
                 &opts,
                 started.elapsed(),
             )?;
         }
-        return audit::check_report_threshold(&post_report, audit_level);
+        return audit::check_report_threshold(&initial_report, audit_level);
     }
 
     // Parse package.json to identify declared dependency ranges

@@ -192,6 +192,57 @@ fn isolated_rnpm(dir: &std::path::Path) -> Command {
     cmd
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_clean_audit_fix_requests_advisories_once() {
+    let server = TestMockRegistry::start(|req| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/-/npm/v1/security/advisories/bulk");
+        assert_eq!(req.json(), serde_json::json!({"clean-dep": ["1.0.0"]}));
+        (200, vec![], b"{}".to_vec())
+    })
+    .await;
+    let tmp = tempdir().unwrap();
+    let project = tmp.path();
+    let manifest = serde_json::json!({
+        "name": "clean-audit", "version": "1.0.0",
+        "dependencies": {"clean-dep": "1.0.0"}
+    });
+    let lockfile = serde_json::json!({
+        "lockfileVersion": 3,
+        "packages": {"": manifest, "node_modules/clean-dep": {"version": "1.0.0"}}
+    });
+    let manifest_path = project.join("package.json");
+    let lockfile_path = project.join("package-lock.json");
+    std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+    std::fs::write(&lockfile_path, lockfile.to_string()).unwrap();
+
+    let mut command = isolated_rnpm(project);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let output = command
+        .args(["audit", "fix", "--no-fund", "--registry", &server.url()])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("audited 2 packages"), "{stdout}");
+    assert!(stdout.contains("found 0 vulnerabilities"), "{stdout}");
+    assert_eq!(server.requests.lock().await.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(manifest_path).unwrap(),
+        manifest.to_string()
+    );
+    assert_eq!(
+        std::fs::read_to_string(lockfile_path).unwrap(),
+        lockfile.to_string()
+    );
+    server.stop();
+}
+
 #[test]
 fn test_cli_publish_dry_run() {
     let tmp = tempdir().unwrap();
