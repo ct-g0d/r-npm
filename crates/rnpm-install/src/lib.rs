@@ -5782,11 +5782,13 @@ npm error Unsupported URL Type \"{protocol}\": {spec}"
             let peer_warnings = self
                 .peer_conflict_warnings(&graph, existing_lockfile_for_merge.as_deref())
                 .await;
+            let inventory = lockfile.packages.len();
+            self.last_lockfile = Some(lockfile);
             flush_pending_packument_writes(&pending_packument_writes).await;
             return Ok(InstallSummary {
                 reify: (!peer_warnings.is_empty()).then_some(ReifyReport {
                     peer_warnings,
-                    inventory: lockfile.packages.len(),
+                    inventory,
                     ..Default::default()
                 }),
                 packages_installed: 0,

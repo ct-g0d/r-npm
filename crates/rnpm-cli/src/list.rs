@@ -492,37 +492,37 @@ impl<'b, M: serde::ser::SerializeMap> LongNodeEmitter<'b, M> {
         }
         match key {
             "version" => {
-                if let Some(v) = &self.node.version {
+                if let Some(v) = self.raw_obj.and_then(|r| r.get("version")) {
                     return self.map.serialize_entry("version", v);
                 }
-                if let Some(v) = self.raw_obj.and_then(|r| r.get("version")) {
+                if let Some(v) = &self.node.version {
                     return self.map.serialize_entry("version", v);
                 }
             }
             "resolved" => {
+                if let Some(v) = self.raw_obj.and_then(|r| r.get("resolved")) {
+                    return self.map.serialize_entry("resolved", v);
+                }
                 if !self.is_root {
                     if let Some(r) = &self.node.resolved {
                         return self.map.serialize_entry("resolved", r);
                     }
                 }
-                if let Some(v) = self.raw_obj.and_then(|r| r.get("resolved")) {
-                    return self.map.serialize_entry("resolved", v);
-                }
             }
             "overridden" => {
-                if !self.is_root {
-                    return self.map.serialize_entry("overridden", &self.node.overridden);
-                }
                 if let Some(v) = self.raw_obj.and_then(|r| r.get("overridden")) {
                     return self.map.serialize_entry("overridden", v);
                 }
+                if !self.is_root {
+                    return self.map.serialize_entry("overridden", &self.node.overridden);
+                }
             }
             "name" => {
-                if self.is_root {
-                    return self.map.serialize_entry("name", &self.node.name);
-                }
                 if let Some(v) = self.raw_obj.and_then(|r| r.get("name")) {
                     return self.map.serialize_entry("name", v);
+                }
+                if self.is_root || self.node.from_lockfile {
+                    return self.map.serialize_entry("name", &self.node.name);
                 }
             }
             "_id" => {
@@ -563,21 +563,21 @@ impl<'b, M: serde::ser::SerializeMap> LongNodeEmitter<'b, M> {
                 }
             }
             "invalid" => {
+                if let Some(v) = self.raw_obj.and_then(|r| r.get("invalid")) {
+                    return self.map.serialize_entry("invalid", v);
+                }
                 if !self.is_root {
                     if let Some(inv) = &self.node.invalid {
                         return self.map.serialize_entry("invalid", inv);
                     }
                 }
-                if let Some(v) = self.raw_obj.and_then(|r| r.get("invalid")) {
-                    return self.map.serialize_entry("invalid", v);
-                }
             }
             "deduped" => {
-                if !self.is_root && self.node.deduped {
-                    return self.map.serialize_entry("deduped", &true);
-                }
                 if let Some(v) = self.raw_obj.and_then(|r| r.get("deduped")) {
                     return self.map.serialize_entry("deduped", v);
+                }
+                if !self.is_root && self.node.deduped {
+                    return self.map.serialize_entry("deduped", &true);
                 }
             }
             "description" => {
@@ -650,7 +650,7 @@ fn serialize_long_node<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeMap;
     let (max_depth, next_depth, first_missing) = deps_ctx;
-    let loaded_raw: Option<Value> = if node.raw_manifest.is_some() {
+    let loaded_raw: Option<Value> = if node.raw_manifest.is_some() || node.from_lockfile {
         None
     } else if let Some(p) = &node.path {
         std::fs::read_to_string(p.join("package.json"))
@@ -1303,6 +1303,8 @@ pub fn format_tree_json(root: &InspectedNode, max_depth: usize, long: bool) -> V
 fn augment_long_json(map: &mut serde_json::Map<String, Value>, node: &InspectedNode) {
     let raw_val: Option<Value> = if let Some(raw) = &node.raw_manifest {
         Some(raw.clone())
+    } else if node.from_lockfile {
+        None
     } else if let Some(p) = &node.path {
         let manifest_path = p.join("package.json");
         std::fs::read_to_string(&manifest_path)
@@ -2294,6 +2296,104 @@ mod tests {
         assert_eq!(
             String::from_utf8(actual).unwrap(),
             String::from_utf8(expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_long_json_manifest_fields_override_computed_resolved_and_overridden() {
+        let tmp = tempdir().unwrap();
+        let root_dir = tmp.path();
+        std::fs::write(
+            root_dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"foo":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root_dir.join("package-lock.json"),
+            r#"{
+              "name": "app",
+              "version": "1.0.0",
+              "lockfileVersion": 3,
+              "requires": true,
+              "packages": {
+                "": { "name": "app", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } },
+                "node_modules/foo": {
+                  "version": "1.0.0",
+                  "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+                  "license": "MIT"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let foo_dir = root_dir.join("node_modules").join("foo");
+        std::fs::create_dir_all(&foo_dir).unwrap();
+        std::fs::write(
+            foo_dir.join("package.json"),
+            r#"{
+              "name": "foo",
+              "version": "1.0.0",
+              "description": "stale-disk-desc",
+              "custom": "disk-custom",
+              "resolved": "https://manifest.example/foo.tgz",
+              "overridden": "manifest-val"
+            }"#,
+        )
+        .unwrap();
+
+        // S11: normal `ls --json --long` gives manifest `resolved` and `overridden` precedence
+        let disk_tree = crate::inspect_tree::build_dependency_tree_with_raw(
+            root_dir,
+            &TreeOptions::default(),
+            true,
+        )
+        .unwrap();
+        let expected_disk = serde_json::to_string_pretty(&ordered_node_json(
+            format_tree_json(&disk_tree, usize::MAX, true),
+            &disk_tree,
+        ))
+        .unwrap();
+        let mut streamed_disk = Vec::new();
+        write_tree_json(&mut streamed_disk, &disk_tree, usize::MAX, true).unwrap();
+        let actual_disk = String::from_utf8(streamed_disk).unwrap();
+        assert_eq!(actual_disk, expected_disk);
+        let parsed_disk: Value = serde_json::from_str(&actual_disk).unwrap();
+        assert_eq!(
+            parsed_disk["dependencies"]["foo"]["resolved"],
+            "https://manifest.example/foo.tgz"
+        );
+        assert_eq!(
+            parsed_disk["dependencies"]["foo"]["overridden"],
+            "manifest-val"
+        );
+
+        // S12: `ls --json --long --package-lock-only` must NOT leak disk `description` or `custom`
+        let lock_tree = crate::inspect_tree::build_dependency_tree_with_raw(
+            root_dir,
+            &TreeOptions {
+                package_lock_only: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        let mut streamed_lock = Vec::new();
+        write_tree_json(&mut streamed_lock, &lock_tree, usize::MAX, true).unwrap();
+        let parsed_lock: Value = serde_json::from_slice(&streamed_lock).unwrap();
+        let foo_lock = &parsed_lock["dependencies"]["foo"];
+        assert_eq!(
+            foo_lock["resolved"],
+            "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz"
+        );
+        assert_eq!(foo_lock["overridden"], false);
+        assert_eq!(foo_lock["license"], "MIT");
+        assert!(
+            foo_lock.get("description").is_none(),
+            "package-lock-only must not read disk description: {foo_lock}"
+        );
+        assert!(
+            foo_lock.get("custom").is_none(),
+            "package-lock-only must not read arbitrary disk fields: {foo_lock}"
         );
     }
 }

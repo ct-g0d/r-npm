@@ -22,6 +22,8 @@ pub struct PruneOptions {
     pub project_dir: PathBuf,
     /// If true, omit devDependencies regardless of NODE_ENV.
     pub omit_dev: bool,
+    /// If true, explicitly include devDependencies even when NODE_ENV=production.
+    pub include_dev: bool,
     /// If true, omit optionalDependencies.
     pub omit_optional: bool,
     /// If true, omit peerDependencies.
@@ -33,6 +35,7 @@ impl Default for PruneOptions {
         Self {
             project_dir: PathBuf::from("."),
             omit_dev: false,
+            include_dev: false,
             omit_optional: false,
             omit_peer: false,
         }
@@ -52,6 +55,11 @@ impl PruneOptions {
         self
     }
 
+    pub fn with_include_dev(mut self, include: bool) -> Self {
+        self.include_dev = include;
+        self
+    }
+
     pub fn with_omit_optional(mut self, omit: bool) -> Self {
         self.omit_optional = omit;
         self
@@ -63,10 +71,13 @@ impl PruneOptions {
     }
 
     /// Whether devDependencies should be omitted.
-    /// Returns true if `omit_dev` is true or environment variable `NODE_ENV=production`.
+    /// Returns true if `omit_dev` is true or (unless `include_dev` is true) `NODE_ENV=production`.
     pub fn should_omit_dev(&self) -> bool {
         if self.omit_dev {
             return true;
+        }
+        if self.include_dev {
+            return false;
         }
         if let Ok(env_val) = std::env::var("NODE_ENV") {
             env_val.trim().eq_ignore_ascii_case("production")
@@ -263,6 +274,9 @@ impl SlimPruneManifest {
                         .filter_map(|item| item.as_str().map(str::to_string))
                         .collect(),
                 )),
+                serde_json::Value::Object(map) => Some(
+                    rnpm_core::manifest::BundledDependencies::List(map.keys().cloned().collect()),
+                ),
                 _ => None,
             });
         Some(Self {
@@ -311,6 +325,9 @@ fn push_slim_manifest_deps(
     deps: &mut HashSet<String>,
 ) {
     for name in m.dependencies.keys() {
+        if omit_optional && m.optional_dependencies.contains_key(name) {
+            continue;
+        }
         deps.insert(name.clone());
     }
     if !omit_optional {
@@ -374,6 +391,14 @@ fn collect_transitive_dependencies(
 
             if let Some(d) = &lock_pkg.dependencies {
                 for name in d.keys() {
+                    if omit_optional
+                        && lock_pkg
+                            .optional_dependencies
+                            .as_ref()
+                            .is_some_and(|od| od.contains_key(name))
+                    {
+                        continue;
+                    }
                     deps.insert(name.clone());
                 }
             }
@@ -426,14 +451,20 @@ fn analyze_reachability_internal(
     // 1. Collect direct dependencies from root manifest
     let mut root_dep_names = HashSet::new();
 
-    // Always include production dependencies
+    // Always include production dependencies unless overridden by optionalDependencies when omitted
     for name in manifest.dependencies.keys() {
+        if omit_optional && manifest.optional_dependencies.contains_key(name) {
+            continue;
+        }
         root_dep_names.insert(name.clone());
     }
 
     // Include devDependencies unless omitted
     if !omit_dev {
         for name in manifest.dev_dependencies.keys() {
+            if omit_optional && manifest.optional_dependencies.contains_key(name) {
+                continue;
+            }
             root_dep_names.insert(name.clone());
         }
     }
@@ -464,6 +495,10 @@ fn analyze_reachability_internal(
         }
     }
 
+    let platform_skipped = lockfile.map(|lf| {
+        crate::lockfile_platform_skipped_packages(lf, &rnpm_solver::Platform::current())
+    });
+
     // 2. BFS traversal to build the reachability set of expected node_modules paths
     let mut reachable_packages = HashSet::new();
     let mut queue = VecDeque::new();
@@ -478,6 +513,12 @@ fn analyze_reachability_internal(
             discovered_idx,
             junction_prefixes,
         );
+        if platform_skipped
+            .as_ref()
+            .is_some_and(|skipped| skipped.contains(&expected_key))
+        {
+            continue;
+        }
         if reachable_packages.insert(expected_key.clone()) {
             queue.push_back(expected_key);
         }
@@ -503,6 +544,12 @@ fn analyze_reachability_internal(
                 discovered_idx,
                 junction_prefixes,
             );
+            if platform_skipped
+                .as_ref()
+                .is_some_and(|skipped| skipped.contains(&child_pkg_path))
+            {
+                continue;
+            }
             if reachable_packages.insert(child_pkg_path.clone()) {
                 queue.push_back(child_pkg_path);
             }
@@ -952,6 +999,82 @@ pub fn discover_extraneous_packages_with_inputs(
     )
 }
 
+/// Checks internal lockfile consistency: every active entry's required `dependencies`
+/// must resolve inside `lockfile.packages` to an active, non-extraneous entry whose version
+/// satisfies the declared range (or defer to `Installer::run()` on unresolved/complex specs).
+fn lockfile_transitive_deps_consistent(
+    lockfile: &LockfileV3,
+    options: &PruneOptions,
+    platform_skipped: &HashSet<String>,
+) -> bool {
+    let omit_optional = options.should_omit_optional();
+    for (pkg_key, pkg_info) in &lockfile.packages {
+        if pkg_info.is_extraneous()
+            || platform_skipped.contains(pkg_key)
+            || (!pkg_key.is_empty() && is_lockfile_pkg_omitted(options, lockfile, pkg_info))
+        {
+            continue;
+        }
+        let (scope_key, effective_info) = match pkg_info.resolved.as_deref() {
+            Some(target) if pkg_info.link == Some(true) && !target.is_empty() => {
+                if let Some(target_pkg) = lockfile.packages.get(target) {
+                    (target, target_pkg)
+                } else {
+                    (pkg_key.as_str(), pkg_info)
+                }
+            }
+            _ => (pkg_key.as_str(), pkg_info),
+        };
+        let Some(deps) = &effective_info.dependencies else {
+            continue;
+        };
+        for (dep_name, range_str) in deps {
+            let is_optional_dep = effective_info
+                .optional_dependencies
+                .as_ref()
+                .is_some_and(|od| od.contains_key(dep_name));
+            let mut found: Option<(&str, &rnpm_lockfile::LockfilePackage)> = None;
+            for scope in rnpm_solver::hoisting::iter_ancestor_scopes(scope_key) {
+                let candidate_key = if scope.is_empty() {
+                    format!("node_modules/{dep_name}")
+                } else {
+                    format!("{scope}/node_modules/{dep_name}")
+                };
+                if let Some((k, p)) = lockfile.packages.get_key_value(&candidate_key) {
+                    found = Some((k.as_str(), p));
+                    break;
+                }
+            }
+            if is_optional_dep {
+                if omit_optional || found.is_none() {
+                    continue;
+                }
+                if let Some((cand_key, cand_pkg)) = found {
+                    if platform_skipped.contains(cand_key)
+                        || is_lockfile_pkg_omitted(options, lockfile, cand_pkg)
+                    {
+                        continue;
+                    }
+                }
+            }
+            let Some((cand_key, resolved_pkg)) = found else {
+                return false;
+            };
+            if !is_optional_dep
+                && (resolved_pkg.is_extraneous()
+                    || platform_skipped.contains(cand_key)
+                    || is_lockfile_pkg_omitted(options, lockfile, resolved_pkg))
+            {
+                return false;
+            }
+            if !crate::lockfile_node_satisfies_spec(lockfile, dep_name, resolved_pkg, range_str) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Single-pass prune check: scans `node_modules` once and verifies whether all non-omitted,
 /// platform-compatible lockfile packages exist on disk with matching versions.
 /// Returns `Ok(Some(analysis))` when no install/reify is needed, or `Ok(None)` when
@@ -974,6 +1097,12 @@ pub fn try_single_pass_prune_analysis(
         return Ok(None);
     }
 
+    let platform_skipped =
+        crate::lockfile_platform_skipped_packages(lockfile, &rnpm_solver::Platform::current());
+    if !lockfile_transitive_deps_consistent(lockfile, options, &platform_skipped) {
+        return Ok(None);
+    }
+
     let inventory = scan_and_load_prune_inventory(project_dir)?;
     let discovered_idx: HashMap<&str, usize> = inventory
         .discovered_normalized
@@ -987,8 +1116,6 @@ pub fn try_single_pass_prune_analysis(
         .iter()
         .map(String::as_str)
         .collect();
-    let platform_skipped =
-        crate::lockfile_platform_skipped_packages(lockfile, &rnpm_solver::Platform::current());
     for (key, pkg) in &lockfile.packages {
         if key.is_empty() {
             continue;
@@ -1010,17 +1137,52 @@ pub fn try_single_pass_prune_analysis(
             if !is_link_on_disk || inventory.discovered_manifests[idx].is_none() {
                 return Ok(None);
             }
-        } else if is_link_on_disk
-            || !inventory.discovered_manifests[idx]
-                .as_ref()
-                .is_some_and(|m| {
-                    m.version == pkg.version
-                        && pkg
-                            .name
-                            .as_deref()
-                            .is_none_or(|ln| m.name.as_deref() == Some(ln))
-                })
-        {
+            let link_matches = pkg.resolved.as_deref().is_some_and(|target_rel| {
+                let link_path = project_dir.join(key);
+                let target_path = project_dir.join(target_rel);
+                matches!(
+                    (
+                        std::fs::canonicalize(&link_path),
+                        std::fs::canonicalize(&target_path)
+                    ),
+                    (Ok(actual), Ok(expected)) if actual == expected
+                )
+            });
+            if !link_matches {
+                return Ok(None);
+            }
+        } else if is_link_on_disk {
+            return Ok(None);
+        } else if let Some(disk_manifest) = inventory.discovered_manifests[idx].as_ref() {
+            let version_and_name_match = disk_manifest.version == pkg.version
+                && pkg
+                    .name
+                    .as_deref()
+                    .is_none_or(|ln| disk_manifest.name.as_deref() == Some(ln));
+            if !version_and_name_match {
+                return Ok(None);
+            }
+            for dep_name in disk_manifest.dependencies.keys() {
+                if disk_manifest.optional_dependencies.contains_key(dep_name) {
+                    continue;
+                }
+                let mut resolved_on_disk = false;
+                for scope in rnpm_solver::hoisting::iter_ancestor_scopes(key) {
+                    let cand = if scope.is_empty() {
+                        format!("node_modules/{dep_name}")
+                    } else {
+                        format!("{scope}/node_modules/{dep_name}")
+                    };
+                    if discovered_idx.contains_key(cand.as_str()) {
+                        resolved_on_disk = true;
+                        break;
+                    }
+                }
+                if !resolved_on_disk {
+                    return Ok(None);
+                }
+            }
+        } else {
             return Ok(None);
         }
     }
@@ -1060,32 +1222,205 @@ pub fn extract_package_name_from_path(posix_path: &str) -> String {
     }
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn path_starts_with_pkg(target: &Path, pkg_dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let t = to_posix_path(&target.to_string_lossy()).to_ascii_lowercase();
+        let p = to_posix_path(&pkg_dir.to_string_lossy()).to_ascii_lowercase();
+        let t = t.strip_prefix("//?/").unwrap_or(&t);
+        let p = p.strip_prefix("//?/").unwrap_or(&p).trim_end_matches('/');
+        t == p || (t.starts_with(p) && t.as_bytes().get(p.len()) == Some(&b'/'))
+    }
+    #[cfg(not(windows))]
+    {
+        target.starts_with(pkg_dir)
+    }
+}
+
+/// Checks whether a `.bin` shim file or symlink actually targets a file inside `pkg_full_path`.
+/// Prevents pruning an extraneous package from deleting a working shim owned by a retained package
+/// that declares the same binary name.
+fn shim_belongs_to_package(
+    shim_path: &Path,
+    enclosing_bin_dir: &Path,
+    pkg_full_path: &Path,
+    pkg_rel_from_nm: &str,
+) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(shim_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        let Ok(raw_target) = std::fs::read_link(shim_path) else {
+            return false;
+        };
+        let resolved = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            enclosing_bin_dir.join(raw_target)
+        };
+        if let (Ok(canon_target), Ok(canon_pkg)) =
+            (std::fs::canonicalize(&resolved), std::fs::canonicalize(pkg_full_path))
+        {
+            return path_starts_with_pkg(&canon_target, &canon_pkg);
+        }
+        let norm_target = normalize_lexical_path(&resolved);
+        let norm_pkg = normalize_lexical_path(pkg_full_path);
+        return path_starts_with_pkg(&norm_target, &norm_pkg);
+    }
+
+    let Ok(content) = std::fs::read_to_string(shim_path) else {
+        return false;
+    };
+    let normalized = content.replace('\\', "/");
+    #[cfg(windows)]
+    let haystack = normalized.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let haystack = normalized;
+
+    #[cfg(windows)]
+    let pkg_prefix = format!("{}/", pkg_rel_from_nm.to_ascii_lowercase());
+    #[cfg(not(windows))]
+    let pkg_prefix = format!("{pkg_rel_from_nm}/");
+
+    for marker in ["$basedir/../", "%dp0%/../", "%dp0%../"] {
+        let mut rest = haystack.as_str();
+        while let Some(pos) = rest.find(marker) {
+            let after = &rest[pos + marker.len()..];
+            if after.starts_with(&pkg_prefix) {
+                return true;
+            }
+            rest = after;
+        }
+    }
+
+    // Fallback for simple text shims that reference `../<pkg>/...` directly without `$basedir`/`%dp0%`
+    let needle = format!("../{pkg_prefix}");
+    let bytes = haystack.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel_pos) = haystack[search_from..].find(&needle) {
+        let abs_pos = search_from + rel_pos;
+        let boundary_ok = abs_pos == 0
+            || matches!(
+                bytes[abs_pos - 1],
+                b'"' | b'\'' | b' ' | b'\t' | b'\n' | b'\r' | b'='
+            );
+        if boundary_ok {
+            return true;
+        }
+        search_from = abs_pos + 1;
+    }
+
+    false
+}
+
+fn hidden_lock_pkg_matches(
+    existing: &rnpm_lockfile::LockfilePackage,
+    expected: &rnpm_lockfile::LockfilePackage,
+) -> bool {
+    let extra_matches = existing
+        .extra
+        .iter()
+        .filter(|(k, _)| k.as_str() != "directories")
+        .eq(expected
+            .extra
+            .iter()
+            .filter(|(k, _)| k.as_str() != "directories"));
+
+    existing.name == expected.name
+        && existing.version == expected.version
+        && existing.resolved == expected.resolved
+        && existing.integrity == expected.integrity
+        && existing.link == expected.link
+        && existing.dev == expected.dev
+        && existing.optional == expected.optional
+        && existing.dev_optional == expected.dev_optional
+        && existing.peer == expected.peer
+        && existing.peer_optional == expected.peer_optional
+        && existing.in_bundle == expected.in_bundle
+        && existing.has_install_script == expected.has_install_script
+        && existing.has_shrinkwrap == expected.has_shrinkwrap
+        && existing.extraneous == expected.extraneous
+        && existing.license == expected.license
+        && existing.os == expected.os
+        && existing.cpu == expected.cpu
+        && existing.libc == expected.libc
+        && existing.dependencies == expected.dependencies
+        && existing.bin == expected.bin
+        && existing.dev_dependencies == expected.dev_dependencies
+        && existing.engines == expected.engines
+        && existing.optional_dependencies == expected.optional_dependencies
+        && existing.peer_dependencies == expected.peer_dependencies
+        && existing.peer_dependencies_meta == expected.peer_dependencies_meta
+        && existing.bundle_dependencies == expected.bundle_dependencies
+        && existing.workspaces == expected.workspaces
+        && extra_matches
+}
+
+fn lockfile_needs_reformat(lockfile_path: &Path, format_package_lock: bool) -> bool {
+    let Ok(content) = std::fs::read_to_string(lockfile_path) else {
+        return false;
+    };
+    let trimmed = content.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let is_multiline = trimmed.contains('\n');
+    if format_package_lock {
+        !is_multiline
+    } else {
+        is_multiline
+    }
+}
+
 /// Executes pruning: removes all extraneous packages from disk, cleans shims from `.bin`,
 /// cleans empty scope folders, and updates `package-lock.json` if present.
 pub fn execute_prune(project_dir: &Path, extraneous: &[ExtraneousPackage]) -> Result<PruneSummary> {
-    let (summary, _) = execute_prune_with_inputs(project_dir, extraneous, None, None, false)?;
+    let (summary, _) =
+        execute_prune_with_inputs(project_dir, extraneous, None, None, None, true, false)?;
     Ok(summary)
 }
 
 /// Executes pruning while reusing preloaded root manifest and lockfile state.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_prune_with_inputs(
     project_dir: &Path,
     extraneous: &[ExtraneousPackage],
     preloaded_manifest: Option<&Manifest>,
     preloaded_lockfile: Option<&LockfileV3>,
+    omit_options: Option<&PruneOptions>,
+    write_lockfile: bool,
     skip_writable_check: bool,
 ) -> Result<(PruneSummary, Option<LockfileV3>)> {
     if !skip_writable_check {
-        check_lockfile_writable(project_dir)?;
+        check_lockfile_writable_with_policy(project_dir, write_lockfile)?;
     }
     let (lockfile_path, _) = crate::resolve_lockfile_path(project_dir);
-    let existing_lockfile = match preloaded_lockfile {
-        Some(lf) => Some(lf.clone()),
-        None => lockfile_path
-            .is_file()
-            .then(|| LockfileV3::load_from_file_readonly(&lockfile_path))
-            .transpose()
-            .with_context(|| format!("Failed to load {}", lockfile_path.display()))?,
+    let existing_lockfile = if write_lockfile {
+        match preloaded_lockfile {
+            Some(lf) => Some(lf.clone()),
+            None => lockfile_path
+                .is_file()
+                .then(|| LockfileV3::load_from_file_readonly(&lockfile_path))
+                .transpose()
+                .with_context(|| format!("Failed to load {}", lockfile_path.display()))?,
+        }
+    } else {
+        None
     };
     let node_modules_dir = project_dir.join("node_modules");
     let bin_dir = node_modules_dir.join(".bin");
@@ -1099,36 +1434,63 @@ pub fn execute_prune_with_inputs(
         let is_symlink = meta_opt.as_ref().is_some_and(|m| m.file_type().is_symlink());
         if meta_opt.is_some() || is_junc {
             info!("Pruning package {}", pkg.path);
-            // Remove binary shims from enclosing .bin if package had bin entries
+            // Remove binary shims from enclosing .bin only if they actually target this package
             let pkg_manifest = pkg.full_path.join("package.json");
             if let Ok(m) = Manifest::from_file_readonly(&pkg_manifest) {
-                let enclosing_bin_dir = if let Some(parent) = pkg.full_path.parent() {
+                let (enclosing_nm_dir, enclosing_bin_dir) = if let Some(parent) =
+                    pkg.full_path.parent()
+                {
                     let maybe_scoped = parent
                         .file_name()
                         .and_then(|n| n.to_str())
                         .map(|n| n.starts_with('@'))
                         .unwrap_or(false);
                     if maybe_scoped {
-                        parent
-                            .parent()
-                            .map(|p| p.join(".bin"))
-                            .unwrap_or_else(|| bin_dir.clone())
+                        let nm = parent.parent().unwrap_or(node_modules_dir.as_path());
+                        (nm.to_path_buf(), nm.join(".bin"))
                     } else {
-                        parent.join(".bin")
+                        (parent.to_path_buf(), parent.join(".bin"))
                     }
                 } else {
-                    bin_dir.clone()
+                    (node_modules_dir.clone(), bin_dir.clone())
                 };
+                let pkg_rel_from_nm = pkg
+                    .full_path
+                    .strip_prefix(&enclosing_nm_dir)
+                    .ok()
+                    .map(|p| to_posix_path(&p.to_string_lossy()))
+                    .unwrap_or_else(|| extract_package_name_from_path(&pkg.path));
 
                 for (bin_name, _) in m.bin_entries() {
                     let shim_path = enclosing_bin_dir.join(&bin_name);
-                    let _ = std::fs::remove_file(&shim_path);
+                    if shim_belongs_to_package(
+                        &shim_path,
+                        &enclosing_bin_dir,
+                        &pkg.full_path,
+                        &pkg_rel_from_nm,
+                    ) {
+                        let _ = std::fs::remove_file(&shim_path);
+                    }
                     #[cfg(windows)]
                     {
-                        let _ =
-                            std::fs::remove_file(enclosing_bin_dir.join(format!("{bin_name}.cmd")));
-                        let _ =
-                            std::fs::remove_file(enclosing_bin_dir.join(format!("{bin_name}.ps1")));
+                        let cmd_path = enclosing_bin_dir.join(format!("{bin_name}.cmd"));
+                        if shim_belongs_to_package(
+                            &cmd_path,
+                            &enclosing_bin_dir,
+                            &pkg.full_path,
+                            &pkg_rel_from_nm,
+                        ) {
+                            let _ = std::fs::remove_file(&cmd_path);
+                        }
+                        let ps1_path = enclosing_bin_dir.join(format!("{bin_name}.ps1"));
+                        if shim_belongs_to_package(
+                            &ps1_path,
+                            &enclosing_bin_dir,
+                            &pkg.full_path,
+                            &pkg_rel_from_nm,
+                        ) {
+                            let _ = std::fs::remove_file(&ps1_path);
+                        }
                     }
                 }
             }
@@ -1220,9 +1582,30 @@ pub fn execute_prune_with_inputs(
         }
     }
 
-    // Update lockfile if present
+    let removed_set: HashSet<&str> = removed_packages.iter().map(String::as_str).collect();
+
+    // Update lockfile if allowed by policy
     let mut updated_lockfile = None;
-    let updated_lockfile_path = if let Some(mut lockfile) = existing_lockfile {
+    let updated_lockfile_path = if !write_lockfile {
+        // Respect package-lock=false: never create or modify package-lock.json,
+        // but keep node_modules/.package-lock.json consistent with removed packages.
+        if node_modules_dir.is_dir() && !removed_packages.is_empty() {
+            let hidden_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+            if hidden_path.is_file() {
+                if let Ok(hidden_lock) = LockfileV3::load_from_file_readonly(&hidden_path) {
+                    let _ = hidden_lock.save_hidden_with_filter(project_dir, true, |key, pkg| {
+                        !key.is_empty()
+                            && !removed_set.contains(key)
+                            && !pkg.is_extraneous()
+                            && !omit_options
+                                .is_some_and(|opts| is_lockfile_pkg_omitted(opts, &hidden_lock, pkg))
+                            && std::fs::symlink_metadata(project_dir.join(key)).is_ok()
+                    });
+                }
+            }
+        }
+        None
+    } else if let Some(mut lockfile) = existing_lockfile {
         let owned_manifest;
         let manifest_opt = match preloaded_manifest {
             Some(m) => Some(m),
@@ -1234,20 +1617,55 @@ pub fn execute_prune_with_inputs(
         };
         if let Some(manifest) = manifest_opt {
             let pruned_keys = crate::prune_lockfile(&mut lockfile, manifest);
-            let hidden_exists = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH).is_file();
-            if !removed_packages.is_empty() || !pruned_keys.is_empty() {
+            let format_enabled = rnpm_lockfile::get_format_package_lock().unwrap_or(true);
+            let needs_reformat = lockfile_needs_reformat(&lockfile_path, format_enabled);
+            if !removed_packages.is_empty() || !pruned_keys.is_empty() || needs_reformat {
                 lockfile
                     .save_to_file(&lockfile_path)
                     .with_context(|| format!("Failed to save {}", lockfile_path.display()))?;
-                if node_modules_dir.is_dir() {
+            }
+            if node_modules_dir.is_dir() {
+                let platform_skipped = crate::lockfile_platform_skipped_packages(
+                    &lockfile,
+                    &rnpm_solver::Platform::current(),
+                );
+                let retained_hidden_keys: HashSet<&str> = lockfile
+                    .packages
+                    .iter()
+                    .filter(|(key, pkg)| {
+                        !key.is_empty()
+                            && !platform_skipped.contains(*key)
+                            && !pkg.is_extraneous()
+                            && !removed_set.contains(key.as_str())
+                            && !omit_options
+                                .is_some_and(|opts| is_lockfile_pkg_omitted(opts, &lockfile, pkg))
+                            && std::fs::symlink_metadata(project_dir.join(key)).is_ok()
+                    })
+                    .map(|(key, _)| key.as_str())
+                    .collect();
+                let hidden_path = project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH);
+                let hidden_up_to_date = hidden_path.is_file()
+                    && removed_packages.is_empty()
+                    && pruned_keys.is_empty()
+                    && LockfileV3::load_from_file_readonly(&hidden_path)
+                        .ok()
+                        .is_some_and(|existing| {
+                            existing.packages.len() == retained_hidden_keys.len()
+                                && retained_hidden_keys.iter().all(|key| {
+                                    existing
+                                        .packages
+                                        .get(*key)
+                                        .zip(lockfile.packages.get(*key))
+                                        .is_some_and(|(ep, lp)| hidden_lock_pkg_matches(ep, lp))
+                                })
+                        });
+                if !hidden_up_to_date {
                     lockfile
-                        .save_hidden(project_dir)
+                        .save_hidden_with_filter(project_dir, true, |key, _| {
+                            retained_hidden_keys.contains(key)
+                        })
                         .context("Failed to save hidden lockfile after pruning")?;
                 }
-            } else if !hidden_exists && node_modules_dir.is_dir() {
-                lockfile
-                    .save_hidden(project_dir)
-                    .context("Failed to save hidden lockfile after pruning")?;
             }
             updated_lockfile = Some(lockfile);
             Some(lockfile_path)
@@ -1291,8 +1709,21 @@ pub fn execute_prune_with_inputs(
 
 /// Check before reifying or deleting packages so a read-only lockfile leaves the project intact.
 pub fn check_lockfile_writable(project_dir: &Path) -> Result<()> {
-    let (path, _) = crate::resolve_lockfile_path(project_dir);
-    for path in [path, project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH)] {
+    check_lockfile_writable_with_policy(project_dir, true)
+}
+
+/// Check lockfile writability according to whether project lockfile writes are enabled.
+pub fn check_lockfile_writable_with_policy(
+    project_dir: &Path,
+    check_project_lock: bool,
+) -> Result<()> {
+    let mut paths = Vec::with_capacity(2);
+    if check_project_lock {
+        let (path, _) = crate::resolve_lockfile_path(project_dir);
+        paths.push(path);
+    }
+    paths.push(project_dir.join(LockfileV3::HIDDEN_LOCKFILE_PATH));
+    for path in paths {
         match std::fs::metadata(&path) {
             Ok(_) => crate::save::check_file_writable(&path)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1792,5 +2223,220 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn test_single_pass_prune_detects_missing_transitive_lock_dep_and_link_drift() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"consistency-root","version":"1.0.0","dependencies":{"pkg-a":"1.0.0","linked-b":"file:./target-b"}}"#,
+        )
+        .unwrap();
+        let manifest = Manifest::from_file_readonly(root.join("package.json")).unwrap();
+
+        let target_b = root.join("target-b");
+        let wrong_b = root.join("wrong-b");
+        fs::create_dir_all(&target_b).unwrap();
+        fs::create_dir_all(&wrong_b).unwrap();
+        fs::write(target_b.join("package.json"), r#"{"name":"linked-b","version":"1.0.0"}"#).unwrap();
+        fs::write(wrong_b.join("package.json"), r#"{"name":"linked-b","version":"1.0.0"}"#).unwrap();
+
+        let nm = root.join("node_modules");
+        fs::create_dir_all(nm.join("pkg-a")).unwrap();
+        fs::write(
+            nm.join("pkg-a/package.json"),
+            r#"{"name":"pkg-a","version":"1.0.0","dependencies":{"missing-sub":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        rnpm_fs::create_junction(&nm.join("linked-b"), &wrong_b).unwrap();
+
+        // Case 1: internally inconsistent lockfile (pkg-a declares missing-sub not in lockfile)
+        let inconsistent_lock = LockfileV3::from_json_str_readonly(
+            r#"{
+              "name": "consistency-root",
+              "version": "1.0.0",
+              "lockfileVersion": 3,
+              "requires": true,
+              "packages": {
+                "": { "name": "consistency-root", "version": "1.0.0", "dependencies": { "pkg-a": "1.0.0", "linked-b": "file:./target-b" } },
+                "node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "missing-sub": "^1.0.0" } },
+                "node_modules/linked-b": { "link": true, "resolved": "target-b" }
+              }
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &inconsistent_lock)
+                .unwrap()
+                .is_none()
+        );
+
+        // Case 2: consistent lockfile, but junction points to wrong-b instead of target-b -> fallback
+        fs::create_dir_all(nm.join("missing-sub")).unwrap();
+        fs::write(nm.join("missing-sub/package.json"), r#"{"name":"missing-sub","version":"1.0.0"}"#).unwrap();
+        let consistent_lock = LockfileV3::from_json_str_readonly(
+            r#"{
+              "name": "consistency-root",
+              "version": "1.0.0",
+              "lockfileVersion": 3,
+              "requires": true,
+              "packages": {
+                "": { "name": "consistency-root", "version": "1.0.0", "dependencies": { "pkg-a": "1.0.0", "linked-b": "file:./target-b" } },
+                "node_modules/pkg-a": { "version": "1.0.0", "dependencies": { "missing-sub": "^1.0.0" } },
+                "node_modules/missing-sub": { "version": "1.0.0" },
+                "node_modules/linked-b": { "link": true, "resolved": "target-b" }
+              }
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &consistent_lock)
+                .unwrap()
+                .is_none()
+        );
+
+        // Case 3: junction points to expected target-b -> single-pass succeeds
+        rnpm_fs::remove_junction(&nm.join("linked-b")).unwrap();
+        rnpm_fs::create_junction(&nm.join("linked-b"), &target_b).unwrap();
+        assert!(
+            try_single_pass_prune_analysis(root, &PruneOptions::new(root), &manifest, &consistent_lock)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_execute_prune_preserves_colliding_bin_shim_owned_by_retained_package() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"bin-collision","version":"1.0.0","dependencies":{"keep":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let nm = root.join("node_modules");
+        let bin_dir = nm.join(".bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let keep_dir = nm.join("keep");
+        fs::create_dir_all(keep_dir.join("bin")).unwrap();
+        fs::write(
+            keep_dir.join("package.json"),
+            r#"{"name":"keep","version":"1.0.0","bin":{"shared":"bin/keep.js"}}"#,
+        )
+        .unwrap();
+        fs::write(keep_dir.join("bin/keep.js"), "#!/usr/bin/env node\nconsole.log('keep');\n")
+            .unwrap();
+
+        let extra_dir = nm.join("extra");
+        fs::create_dir_all(extra_dir.join("bin")).unwrap();
+        fs::write(
+            extra_dir.join("package.json"),
+            r#"{"name":"extra","version":"1.0.0","bin":{"shared":"bin/extra.js","extra-only":"bin/only.js"}}"#,
+        )
+        .unwrap();
+        fs::write(extra_dir.join("bin/extra.js"), "#!/usr/bin/env node\nconsole.log('extra');\n")
+            .unwrap();
+        fs::write(extra_dir.join("bin/only.js"), "#!/usr/bin/env node\nconsole.log('only');\n")
+            .unwrap();
+
+        // Create shims: `shared` points to `keep`, `extra-only` points to `extra`
+        fs::write(
+            bin_dir.join("shared"),
+            "#!/bin/sh\nexec node \"$basedir/../keep/bin/keep.js\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::write(
+            bin_dir.join("extra-only"),
+            "#!/bin/sh\nexec node \"$basedir/../extra/bin/only.js\" \"$@\"\n",
+        )
+        .unwrap();
+        #[cfg(windows)]
+        {
+            fs::write(
+                bin_dir.join("shared.cmd"),
+                "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\..\\keep\\bin\\keep.js\" %*\r\n",
+            )
+            .unwrap();
+            fs::write(
+                bin_dir.join("shared.ps1"),
+                "& \"node$exe\"  \"$basedir/../keep/bin/keep.js\" $args\r\n",
+            )
+            .unwrap();
+            fs::write(
+                bin_dir.join("extra-only.cmd"),
+                "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\..\\extra\\bin\\only.js\" %*\r\n",
+            )
+            .unwrap();
+            fs::write(
+                bin_dir.join("extra-only.ps1"),
+                "& \"node$exe\"  \"$basedir/../extra/bin/only.js\" $args\r\n",
+            )
+            .unwrap();
+        }
+
+        let analysis = discover_extraneous_packages(root, &PruneOptions::new(root)).unwrap();
+        assert_eq!(analysis.extraneous_paths(), vec!["node_modules/extra"]);
+        execute_prune(root, &analysis.extraneous_packages).unwrap();
+
+        assert!(!extra_dir.exists());
+        assert!(bin_dir.join("shared").is_file(), "retained shared shim must survive");
+        assert!(!bin_dir.join("extra-only").exists(), "extra-owned shim must be removed");
+        #[cfg(windows)]
+        {
+            assert!(bin_dir.join("shared.cmd").is_file(), "retained shared.cmd must survive");
+            assert!(bin_dir.join("shared.ps1").is_file(), "retained shared.ps1 must survive");
+            assert!(!bin_dir.join("extra-only.cmd").exists());
+            assert!(!bin_dir.join("extra-only.ps1").exists());
+        }
+    }
+
+    #[test]
+    fn test_prune_omit_optional_precedence_over_dependencies() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{
+              "name": "opt-prec",
+              "version": "1.0.0",
+              "dependencies": { "both-root": "1.0.0", "parent": "1.0.0" },
+              "optionalDependencies": { "both-root": "1.0.0" }
+            }"#,
+        )
+        .unwrap();
+        let nm = root.join("node_modules");
+        for (name, pkg_json) in [
+            ("both-root", r#"{"name":"both-root","version":"1.0.0"}"#),
+            (
+                "parent",
+                r#"{"name":"parent","version":"1.0.0","dependencies":{"both-trans":"1.0.0"},"optionalDependencies":{"both-trans":"1.0.0"}}"#,
+            ),
+            ("both-trans", r#"{"name":"both-trans","version":"1.0.0"}"#),
+        ] {
+            fs::create_dir_all(nm.join(name)).unwrap();
+            fs::write(nm.join(name).join("package.json"), pkg_json).unwrap();
+        }
+
+        let opts = PruneOptions::new(root).with_omit_optional(true);
+        let analysis = discover_extraneous_packages(root, &opts).unwrap();
+        let mut ext = analysis.extraneous_paths();
+        ext.sort();
+        assert_eq!(ext, vec!["node_modules/both-root", "node_modules/both-trans"]);
+    }
+
+    #[test]
+    fn test_slim_prune_manifest_from_value_supports_object_bundled_dependencies() {
+        let val = serde_json::json!({
+            "name": "quirky",
+            "version": "1.0.0",
+            "dependencies": { "bad": null, "real": "^1.0.0" },
+            "bundledDependencies": { "b1": true, "b2": true }
+        });
+        let slim = SlimPruneManifest::from_value(&val).unwrap();
+        assert_eq!(slim.bundled_package_names(), vec!["b1", "b2"]);
     }
 }
