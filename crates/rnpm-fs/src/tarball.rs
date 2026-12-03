@@ -2442,6 +2442,7 @@ fn is_strictly_excluded(rel_path: &str, is_dir: bool) -> bool {
         || filename == ".npmignore"
         || filename == ".npmrc"
         || filename == ".rnpm_checkout_done"
+        || filename == ".rnpm-recovery.lock"
         || rel_path == "node_modules"
         || rel_path.starts_with("node_modules/")
         || filename == "package-lock.json"

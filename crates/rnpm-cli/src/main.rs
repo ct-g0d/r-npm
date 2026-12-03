@@ -6156,7 +6156,7 @@ fn prepare_command_execution(
 ) -> anyhow::Result<()> {
     if should_cleanup_trash(cmd) {
         let trash_dir = command_prefix_dir(cmd, current_dir);
-        rnpm_install::trash::cleanup_leftover_trash(&trash_dir);
+        rnpm_install::trash::cleanup_leftover_trash(&trash_dir)?;
     }
     if checks_dev_engines(cmd) {
         let dev_engines_dir = command_prefix_dir(cmd, current_dir);
@@ -9360,7 +9360,9 @@ fn execute_sync_command_inner(
         } => {
             if run_prechecks {
                 if !*dry_run {
-                    rnpm_install::trash::cleanup_leftover_trash(current_dir);
+                    if let Err(e) = rnpm_install::trash::cleanup_leftover_trash(current_dir) {
+                        return Some(Err(e.into()));
+                    }
                     init_cli_request_context("prune", config);
                 }
                 if let Err(e) = enforce_dev_engines_with_config(current_dir, config) {
@@ -9402,7 +9404,9 @@ fn execute_sync_command_inner(
         } => {
             if run_prechecks {
                 if !*dry_run {
-                    rnpm_install::trash::cleanup_leftover_trash(current_dir);
+                    if let Err(e) = rnpm_install::trash::cleanup_leftover_trash(current_dir) {
+                        return Some(Err(e.into()));
+                    }
                     init_cli_request_context("dedupe", config);
                 }
                 if let Err(e) = enforce_dev_engines_with_config(current_dir, config) {
@@ -9571,7 +9575,9 @@ fn execute_sync_command_inner(
             dry_run,
         } => {
             if run_prechecks {
-                rnpm_install::trash::cleanup_leftover_trash(current_dir);
+                if let Err(e) = rnpm_install::trash::cleanup_leftover_trash(current_dir) {
+                    return Some(Err(e.into()));
+                }
             }
             Some(commands::allow_scripts::run_install_scripts_with_config(
                 current_dir,
@@ -9697,7 +9703,9 @@ fn execute_sync_command_inner(
                         }
                 );
             if needs_trash_cleanup {
-                rnpm_install::trash::cleanup_leftover_trash(current_dir);
+                if let Err(e) = rnpm_install::trash::cleanup_leftover_trash(current_dir) {
+                    return Some(Err(e.into()));
+                }
             }
             commands::cache::run_sync_with_config(action, cache.as_deref(), current_dir, config)
         }

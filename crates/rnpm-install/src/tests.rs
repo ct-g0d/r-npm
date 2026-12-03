@@ -42,6 +42,40 @@ fn staged_junction_scan_detaches_only_links_into_staging() {
 }
 
 #[test]
+fn staged_publish_preserves_children_of_a_renamed_directory() {
+    let temp = tempdir().unwrap();
+    let project = temp.path();
+    let nm = project.join("node_modules");
+    let package = nm.join("parent");
+    let child = package.join("node_modules/child");
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("index.js"), b"preserve me").unwrap();
+    let stage = tempfile::tempdir_in(&nm).unwrap();
+    fs::write(stage.path().join("index.js"), b"replacement").unwrap();
+    let preserved = ["node_modules/parent/node_modules/child".to_owned()].into();
+    let cleanup = crate::ExtractionCleanupGuard::with_nm_existed(&nm, true);
+
+    crate::publish_staged_package_dir(
+        stage,
+        &package,
+        "node_modules/parent",
+        None,
+        Some(&preserved),
+        None,
+        project,
+        &nm,
+        &nm.join(".bin"),
+        true,
+        false,
+        &cleanup.state,
+    )
+    .unwrap();
+
+    assert_eq!(fs::read(package.join("index.js")).unwrap(), b"replacement");
+    assert_eq!(fs::read(child.join("index.js")).unwrap(), b"preserve me");
+}
+
+#[test]
 fn packument_freshness_honors_http_policy_and_age() {
     let mut entry = rnpm_cache::IndexEntry::new("test".into(), "".into(), "".into(), 0, None);
     assert!(!crate::is_packument_fresh(&entry, false, false));

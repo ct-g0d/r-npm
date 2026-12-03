@@ -406,6 +406,7 @@ fn test_pack_directory_tarball_generation_and_integrity() {
     fs::write(pkg_dir.join(".git/config"), "secret").unwrap();
     fs::write(pkg_dir.join("package-lock.json"), "{}").unwrap();
     fs::write(pkg_dir.join(".npmrc"), "//token").unwrap();
+    fs::write(pkg_dir.join(".rnpm-recovery.lock"), "").unwrap();
 
     let dest_tarball = dir.path().join("output.tgz");
     let (summary, compressed_bytes) =
@@ -436,6 +437,7 @@ fn test_pack_directory_tarball_generation_and_integrity() {
     assert!(!extract_dir.join(".git").exists());
     assert!(!extract_dir.join("package-lock.json").exists());
     assert!(!extract_dir.join(".npmrc").exists());
+    assert!(!extract_dir.join(".rnpm-recovery.lock").exists());
 
     assert_eq!(extraction.entries_extracted, summary.entry_count);
 }
