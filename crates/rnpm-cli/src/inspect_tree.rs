@@ -86,6 +86,9 @@ pub struct InspectedNode {
     /// Raw package.json source text (cached during parallel scan so `query` avoids re-reading disk)
     #[serde(skip)]
     pub raw_manifest_text: Option<String>,
+    /// True when this node was constructed purely from a virtual lockfile (`--package-lock-only`).
+    #[serde(skip)]
+    pub from_lockfile: bool,
 }
 
 impl InspectedNode {
@@ -128,6 +131,7 @@ impl InspectedNode {
             dependencies: BTreeMap::new(),
             raw_manifest: None,
             raw_manifest_text: None,
+            from_lockfile: false,
         }
     }
 
@@ -911,7 +915,7 @@ pub fn build_dependency_tree_with_raw(
     if options.package_lock_only {
         // Build purely from lockfile
         if let Some(InspectedLockfile::Full(lock)) = lockfile {
-            build_tree_from_lockfile(&mut root, project_dir, &lock, options)?;
+            build_tree_from_lockfile(&mut root, project_dir, &lock, options, include_raw_json)?;
         }
         overrides::apply(&mut root);
         return Ok(root);
@@ -1402,6 +1406,7 @@ fn create_node_from_disk(
         dependencies: BTreeMap::new(),
         raw_manifest: disk_pkg.raw_json.clone(),
         raw_manifest_text: disk_pkg.raw_text.clone(),
+        from_lockfile: false,
     }
 }
 
@@ -1450,6 +1455,7 @@ fn create_missing_node(
         dependencies: BTreeMap::new(),
         raw_manifest: None,
         raw_manifest_text: None,
+        from_lockfile: false,
     }
 }
 
@@ -1458,6 +1464,7 @@ fn build_tree_from_lockfile(
     project_dir: &Path,
     lockfile: &LockfileV3,
     options: &TreeOptions,
+    include_raw_json: bool,
 ) -> anyhow::Result<()> {
     let root_lock = lockfile.packages.get("");
     let mut direct_deps: BTreeMap<String, String> = BTreeMap::new();
@@ -1509,7 +1516,13 @@ fn build_tree_from_lockfile(
         root.to.push(loc.clone());
 
         if let Some(pkg) = lockfile.packages.get(&loc) {
-            let mut node = create_node_from_lock(project_dir, &loc, dep_name.clone(), pkg);
+            let mut node = create_node_from_lock(
+                project_dir,
+                &loc,
+                dep_name.clone(),
+                pkg,
+                include_raw_json,
+            );
             node.from.push(String::new());
             node.required = Some(req);
             root.dependencies.insert(dep_name, node);
@@ -1523,11 +1536,60 @@ fn build_tree_from_lockfile(
     Ok(())
 }
 
+fn build_virtual_lock_raw_manifest(
+    name: &str,
+    pkg: &rnpm_lockfile::LockfilePackage,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "name".to_string(),
+        Value::String(pkg.name.clone().unwrap_or_else(|| name.to_string())),
+    );
+    if let Some(v) = &pkg.version {
+        map.insert("version".to_string(), Value::String(v.clone()));
+    }
+    if let Some(lic) = &pkg.license {
+        map.insert("license".to_string(), Value::String(lic.clone()));
+    }
+    if let Some(deps) = &pkg.dependencies {
+        map.insert(
+            "dependencies".to_string(),
+            serde_json::to_value(deps).unwrap_or_default(),
+        );
+    }
+    if let Some(opt_deps) = &pkg.optional_dependencies {
+        map.insert(
+            "optionalDependencies".to_string(),
+            serde_json::to_value(opt_deps).unwrap_or_default(),
+        );
+    }
+    if let Some(dev_deps) = &pkg.dev_dependencies {
+        map.insert(
+            "devDependencies".to_string(),
+            serde_json::to_value(dev_deps).unwrap_or_default(),
+        );
+    }
+    if let Some(peer_deps) = &pkg.peer_dependencies {
+        map.insert(
+            "peerDependencies".to_string(),
+            serde_json::to_value(peer_deps).unwrap_or_default(),
+        );
+    }
+    if let Some(engines) = pkg.engines_map() {
+        map.insert(
+            "engines".to_string(),
+            serde_json::to_value(engines).unwrap_or_default(),
+        );
+    }
+    Value::Object(map)
+}
+
 fn create_node_from_lock(
     project_dir: &Path,
     location: &str,
     name: String,
     pkg: &rnpm_lockfile::LockfilePackage,
+    include_raw_json: bool,
 ) -> InspectedNode {
     let version = pkg.version.clone();
     let pkgid = match &version {
@@ -1535,6 +1597,12 @@ fn create_node_from_lock(
         None => name.clone(),
     };
     let path = project_dir.join(location);
+    let raw_manifest = include_raw_json.then(|| build_virtual_lock_raw_manifest(&name, pkg));
+    let overridden = pkg
+        .extra
+        .get("overridden")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     InspectedNode {
         name,
         version,
@@ -1557,7 +1625,7 @@ fn create_node_from_lock(
         dev: pkg.is_dev(),
         in_bundle: pkg.is_in_bundle(),
         deduped: false,
-        overridden: false,
+        overridden,
         optional: pkg.is_optional(),
         peer: pkg.is_peer(),
         extraneous: false,
@@ -1567,8 +1635,9 @@ fn create_node_from_lock(
         query_context: BTreeMap::new(),
         problems: Vec::new(),
         dependencies: BTreeMap::new(),
-        raw_manifest: None,
+        raw_manifest,
         raw_manifest_text: None,
+        from_lockfile: true,
     }
 }
 
