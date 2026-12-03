@@ -4796,7 +4796,7 @@ impl Installer {
         }
 
         if !self.options.dry_run {
-            crate::trash::cleanup_leftover_trash(&self.options.project_dir);
+            crate::trash::cleanup_leftover_trash(&self.options.project_dir)?;
         }
 
         let readonly_manifest_opt: Option<Manifest> = if !self.options.is_global {
@@ -16045,7 +16045,8 @@ fn publish_staged_package_dir(
         .ok_or_else(|| anyhow!("Invalid staging directory '{}'", stage_root.display()))?
         .to_string();
 
-    let mut backup_entry: Option<(PathBuf, PathBuf, Option<String>)> = None;
+    let mut backup_entry: Option<(PathBuf, PathBuf, String)> = None;
+    let mut backup_is_real_dir = false;
     let mut journal_written = false;
     // Pairs of (relative_path_under_pkg, path_inside_backup)
     let mut moved_preserved: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -16062,13 +16063,18 @@ fn publish_staged_package_dir(
             let orig_rel = orig_path
                 .strip_prefix(nm_dir)
                 .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"));
+                .and_then(Path::to_str)
+                .map(|p| p.replace(std::path::MAIN_SEPARATOR, "/"))
+                .filter(|rel| crate::trash::is_safe_nm_rel_path(rel))
+                .ok_or_else(|| {
+                    anyhow!("Invalid backup restore path for {loc}: '{}'", orig_path.display())
+                })?;
             let backup_name = format!(".rnpm-backup-{tx_id}");
             let backup_path = parent.join(&backup_name);
             let pre_journal = crate::trash::PublishTransactionJournal {
                 pid,
                 backup_name: Some(backup_name),
-                orig_rel_path: orig_rel.clone(),
+                orig_rel_path: Some(orig_rel.clone()),
                 dest_name: dest_name.clone(),
                 stage_name: stage_name.clone(),
                 preserved_moves: Vec::new(),
@@ -16080,7 +16086,8 @@ fn publish_staged_package_dir(
             journal_written = true;
             // Rename junctions/symlinks/files directly without following targets; use directory
             // rename retries for real directories.
-            let moved_to_backup = if !is_junc && meta.is_dir() {
+            backup_is_real_dir = !is_junc && meta.is_dir();
+            let moved_to_backup = if backup_is_real_dir {
                 rnpm_fs::replace_dir_with_retries(&orig_path, &backup_path, 10)
                     .map_err(|e| anyhow!("{e}"))
             } else {
@@ -16099,7 +16106,7 @@ fn publish_staged_package_dir(
 
     let rollback = |stage_dir: tempfile::TempDir,
                     moved: &[(PathBuf, PathBuf)],
-                    backup: &Option<(PathBuf, PathBuf, Option<String>)>,
+                    backup: &Option<(PathBuf, PathBuf, String)>,
                     published_dest: bool,
                     has_journal: bool| {
         let active_root = if published_dest { dest_dir } else { &stage_root };
@@ -16158,8 +16165,6 @@ fn publish_staged_package_dir(
     // journal BEFORE moving any child, then perform the moves.
     let mut planned_move_rels: Vec<String> = Vec::new();
     if let Some((ref backup_path, _, ref orig_rel)) = backup_entry {
-        let backup_is_real_dir = std::fs::symlink_metadata(backup_path)
-            .is_ok_and(|m| m.is_dir() && !rnpm_fs::is_reparse_or_symlink_meta(&m));
         let backup_nm = backup_path.join("node_modules");
         let backup_nm_meta = if !backup_is_real_dir {
             None
@@ -16312,7 +16317,7 @@ fn publish_staged_package_dir(
                 let moves_journal = crate::trash::PublishTransactionJournal {
                     pid,
                     backup_name: Some(format!(".rnpm-backup-{tx_id}")),
-                    orig_rel_path: orig_rel.clone(),
+                    orig_rel_path: Some(orig_rel.clone()),
                     dest_name: dest_name.clone(),
                     stage_name: stage_name.clone(),
                     preserved_moves: planned_move_rels.clone(),
@@ -16390,7 +16395,7 @@ fn publish_staged_package_dir(
                 .and_then(|(b, _, _)| b.file_name())
                 .and_then(|n| n.to_str())
                 .map(ToString::to_string),
-            orig_rel_path: backup_entry.as_ref().and_then(|(_, _, r)| r.clone()),
+            orig_rel_path: backup_entry.as_ref().map(|(_, _, r)| r.clone()),
             dest_name,
             stage_name,
             preserved_moves: planned_move_rels,
