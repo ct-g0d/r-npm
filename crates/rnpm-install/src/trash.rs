@@ -21,6 +21,7 @@ static ACTIVE_TRASH_PATHS: LazyLock<Mutex<HashSet<PathBuf>>> =
 struct ActiveTrashPathGuard(PathBuf);
 
 impl ActiveTrashPathGuard {
+    // Register before rename makes the trash path visible to a concurrent cleanup sweep.
     fn register(path: PathBuf) -> Self {
         let mut set = ACTIVE_TRASH_PATHS
             .lock()
@@ -37,13 +38,6 @@ impl Drop for ActiveTrashPathGuard {
             .unwrap_or_else(|e| e.into_inner());
         set.remove(&self.0);
     }
-}
-
-fn is_active_trash_path(path: &Path) -> bool {
-    ACTIVE_TRASH_PATHS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(path)
 }
 
 fn unlink_reparse_or_symlink(path: &Path) -> std::io::Result<()> {
@@ -130,6 +124,10 @@ pub fn wait_all_trash_deletions() {
 /// On Windows, this creates a detached process with `DETACHED_PROCESS` and `CREATE_NEW_PROCESS_GROUP`,
 /// allowing the deletion to outlive the calling `rnpm` process without blocking exit.
 pub fn spawn_detached_worker(trash_path: &Path) -> bool {
+    spawn_detached_worker_for_paths(std::iter::once(trash_path))
+}
+
+fn spawn_detached_worker_for_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -145,7 +143,7 @@ pub fn spawn_detached_worker(trash_path: &Path) -> bool {
     }
 
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("__internal_clean_trash").arg(trash_path);
+    cmd.arg("__internal_clean_trash").args(paths);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
@@ -163,18 +161,22 @@ pub fn spawn_detached_worker(trash_path: &Path) -> bool {
 /// Scans `project_dir` (skipping `node_modules`, which `ci` is about to replace wholesale)
 /// for any leftover `.rnpm-trash-*` directories from previous runs and removes them.
 pub fn cleanup_leftover_trash_root_only(project_dir: &Path) {
-    clean_trash_in_dir(project_dir);
+    let mut paths = Vec::new();
+    collect_stale_trash_paths(project_dir, &mut paths);
+    clean_stale_trash_paths(paths);
 }
 
 /// Scans `project_dir` and `project_dir/node_modules` for any leftover `.rnpm-trash-*` directories
 /// from previous runs, recovers any interrupted `.rnpm-restore-*` package backups, and removes stale trash.
 pub fn cleanup_leftover_trash(project_dir: &Path) -> std::io::Result<()> {
     let nm = project_dir.join("node_modules");
+    let mut paths = Vec::new();
     if nm.is_dir() {
         recover_interrupted_package_backups(&nm)?;
-        clean_trash_in_dir(&nm);
+        collect_stale_trash_paths(&nm, &mut paths);
     }
-    clean_trash_in_dir(project_dir);
+    collect_stale_trash_paths(project_dir, &mut paths);
+    clean_stale_trash_paths(paths);
     Ok(())
 }
 
@@ -597,30 +599,53 @@ pub fn recover_interrupted_package_backups(node_modules_dir: &Path) -> std::io::
     Ok(())
 }
 
-fn remove_stale_trash_entry(path: &Path) {
-    if is_active_trash_path(path) {
+fn clean_stale_trash_paths(mut paths: Vec<PathBuf>) {
+    if paths.is_empty() {
         return;
     }
-    if !spawn_detached_worker(path) {
-        let _ = rnpm_fs::remove_dir_all_safe(path);
+    {
+        let active = ACTIVE_TRASH_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        paths.retain(|path| !active.contains(path));
+    }
+    // Leave room for the executable and argument quoting in Windows' command-line limit.
+    const ARGUMENT_BUDGET: usize = 16 * 1024;
+    let mut start = 0;
+    let mut argument_length = 0;
+    for (index, path) in paths.iter().enumerate() {
+        let path_length = path.as_os_str().len().saturating_mul(2).saturating_add(3);
+        if index > start && argument_length + path_length > ARGUMENT_BUDGET {
+            clean_stale_trash_batch(&paths[start..index]);
+            start = index;
+            argument_length = 0;
+        }
+        argument_length += path_length;
+    }
+    if start < paths.len() {
+        clean_stale_trash_batch(&paths[start..]);
     }
 }
 
-fn clean_trash_in_dir(parent: &Path) {
+fn clean_stale_trash_batch(paths: &[PathBuf]) {
+    if !spawn_detached_worker_for_paths(paths.iter().map(PathBuf::as_path)) {
+        for path in paths {
+            let _ = rnpm_fs::remove_dir_all_safe(path);
+        }
+    }
+}
+
+fn collect_stale_trash_paths(parent: &Path, paths: &mut Vec<PathBuf>) {
     if let Ok(entries) = std::fs::read_dir(parent) {
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let name_str = file_name.to_string_lossy();
             if name_str.starts_with(".rnpm-trash") {
-                remove_stale_trash_entry(&entry.path());
-            } else if name_str.starts_with('@')
-                && entry.file_type().is_ok_and(|t| t.is_dir())
-            {
+                paths.push(entry.path());
+            } else if name_str.starts_with('@') && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 if let Ok(scoped_entries) = std::fs::read_dir(entry.path()) {
                     for scoped_entry in scoped_entries.flatten() {
                         let s_name = scoped_entry.file_name();
                         if s_name.to_string_lossy().starts_with(".rnpm-trash") {
-                            remove_stale_trash_entry(&scoped_entry.path());
+                            paths.push(scoped_entry.path());
                         }
                     }
                 }
@@ -752,6 +777,7 @@ pub fn fast_trash_delete(
 
     let trash_name = format!(".rnpm-trash-{}", generate_trash_id());
     let trash_path = trash_parent.join(&trash_name);
+    let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
 
     // Atomically rename target -> trash_path on the same volume with retry backoff
     let mut attempt = 0;
@@ -792,7 +818,6 @@ pub fn fast_trash_delete(
     // Only fall back to background deletion thread if detached worker spawn fails.
     if !spawn_detached_worker(&trash_path) {
         let trash_to_delete = trash_path.clone();
-        let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
         let thread_handle = std::thread::spawn(move || {
             let _guard = active_guard;
             let _ = rnpm_fs::remove_dir_all_safe(&trash_to_delete);
@@ -823,11 +848,11 @@ pub fn fast_trash_delete_with_handle(
 
     let trash_name = format!(".rnpm-trash-{}", generate_trash_id());
     let trash_path = trash_parent.join(&trash_name);
+    let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
 
     std::fs::rename(target, &trash_path)?;
 
     let trash_to_delete = trash_path.clone();
-    let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
     let thread_handle = std::thread::spawn(move || {
         let _guard = active_guard;
         let _ = rnpm_fs::remove_dir_all_safe(&trash_to_delete);
@@ -856,6 +881,7 @@ pub fn fast_trash_wipe_dir(dir: &Path) -> std::io::Result<Option<TrashHandle>> {
     let parent = dir.parent().unwrap_or_else(|| Path::new("."));
     let trash_name = format!(".rnpm-trash-{}", generate_trash_id());
     let trash_path = parent.join(&trash_name);
+    let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
 
     let mut attempt = 0;
     let mut delay = std::time::Duration::from_millis(5);
@@ -894,7 +920,6 @@ pub fn fast_trash_wipe_dir(dir: &Path) -> std::io::Result<Option<TrashHandle>> {
     // Only fall back to background deletion thread if detached worker spawn fails.
     if !spawn_detached_worker(&trash_path) {
         let trash_to_delete = trash_path.clone();
-        let active_guard = ActiveTrashPathGuard::register(trash_path.clone());
         let thread_handle = std::thread::spawn(move || {
             let _guard = active_guard;
             let _ = rnpm_fs::remove_dir_all_safe(&trash_to_delete);
@@ -1061,8 +1086,10 @@ mod tests {
         std::fs::create_dir_all(&stale2).unwrap();
         std::fs::write(stale2.join("leftover2.txt"), b"stale data 2").unwrap();
 
-        assert!(stale1.exists());
-        assert!(stale2.exists());
+        let scope = nm.join("@scope");
+        let scoped_trash = scope.join(".rnpm-trash-scoped");
+        std::fs::create_dir_all(&scoped_trash).unwrap();
+        std::fs::write(scoped_trash.join("leftover.txt"), b"scoped stale data").unwrap();
 
         cleanup_leftover_trash(project_dir).unwrap();
 
@@ -1074,6 +1101,8 @@ mod tests {
             !stale2.exists(),
             "Stale trash in node_modules should be removed"
         );
+        assert!(!scoped_trash.exists());
+        assert!(scope.is_dir());
     }
 
     #[test]
